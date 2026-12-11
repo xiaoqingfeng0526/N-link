@@ -1,6 +1,7 @@
 package com.nikonlink.app.camera.liveview
 
 import android.graphics.BitmapFactory
+import com.nikonlink.app.device.connect.ConnFlags
 import com.nikonlink.app.device.ptp.PtpConstants
 import com.nikonlink.app.device.ptp.PtpSessionManager
 import com.nikonlink.app.device.usb.UsbPtpManager
@@ -72,6 +73,15 @@ class LiveViewManager @Inject constructor(
          * 每敲一次就占一格命令串行锁，把真正出帧的那一轮往后挤，表现就是画面持续顿挫。
          */
         private const val AP_EMPTY_FRAME_INTERVAL_MS = 100L
+
+        /**
+         * USB 侧拿到帧后的空档：与 AP 同一个量级。
+         *
+         * USB 单帧只有 640×424 量级的 JPEG（实测中位 58.7 KB），30fps 也只要约 1.7 MB/s，
+         * 而实测链路能跑 28 MB/s —— 一帧的搬运+往返在 10ms 内，66ms 的空等属于纯浪费，
+         * 相机实际出帧率才是上限。这里给 8ms 让链路保持忙碌、由 [dedupeFrames] 挡重复帧。
+         */
+        private const val USB_FRAME_INTERVAL_MS = 8L
         private const val MAX_CONSECUTIVE_ERRORS = 5
 
         /**
@@ -695,7 +705,7 @@ class LiveViewManager @Inject constructor(
                         // 拍摄窗口内的近全黑帧不上屏：保留上一帧，避免快门瞬间整屏黑框
                         val blackout = shouldDropCaptureBlackout(imageData, System.currentTimeMillis())
                         if (!blackout) trackFrameSize(imageData.size)
-                        val duplicate = isApChannel() && isSameFrame(imageData)
+                        val duplicate = dedupeFrames() && isSameFrame(imageData)
                         if (!duplicate && !blackout && _latestFrame.tryEmit(frame)) {
                             baselineMetrics.lvFrameDelivered()
                         }
@@ -750,7 +760,7 @@ class LiveViewManager @Inject constructor(
                 // 指标口径不变：`lvRound` 仍以 66ms 判「这一轮取帧是否超时」。
                 val elapsed = System.currentTimeMillis() - frameStart
                 baselineMetrics.lvRound(elapsed)
-                val target = apFrameIntervalMs(frameArrived)
+                val target = frameIntervalMs(frameArrived)
                 if (elapsed < target) {
                     delay(target - elapsed)
                 }
@@ -1283,19 +1293,35 @@ class LiveViewManager @Inject constructor(
     private fun isApChannel(): Boolean = apConnection.isConnected()
 
     /**
-     * AP 侧帧间隔：连续拉取档（闸门 [ConnFlags.AP_LV_CONTINUOUS_PULL]）或 66ms 档。
+     * 帧间隔：连续拉取档（AP / USB 各一把闸门）或 66ms 档。
      *
      * 连续拉取分两档 —— 拿到帧 8ms、没拿到帧退到 [AP_EMPTY_FRAME_INTERVAL_MS]，
      * 与参考实现的 `delay(frame == null ? 100 : 10)` 同形。
+     *
+     * **USB 此前不在这个分支里**：上一条闸门（[ConnFlags.AP_LV_CONTINUOUS_PULL]）的注释
+     * 写得很明白——「STA/USB 一直是 66ms，不受本闸门影响」。于是 USB 这条唯一带宽
+     * 充裕的链路反而被 66ms 钉在 15.15fps 上限。66ms 当初是为「预留保活通道余量防断联」
+     * 定的（见 `LV_TARGET_INTERVAL_MS` 注释），而 USB 监看期间保活本来就已
+     * `setKeepAlivePaused(true)`（见 startLiveView），那条理由在 USB 上不成立。
      */
-    private fun apFrameIntervalMs(frameArrived: Boolean): Long =
-        if (isApChannel() &&
-            connFlags.isEnabled(com.nikonlink.app.device.connect.ConnFlags.AP_LV_CONTINUOUS_PULL)
-        ) {
-            if (frameArrived) AP_FRAME_INTERVAL_MS else AP_EMPTY_FRAME_INTERVAL_MS
-        } else {
-            FRAME_INTERVAL_MS
+    private fun frameIntervalMs(frameArrived: Boolean): Long {
+        val continuous = when {
+            isApChannel() -> connFlags.isEnabled(ConnFlags.AP_LV_CONTINUOUS_PULL)
+            usbPtpManager.isConnected() -> connFlags.isEnabled(ConnFlags.USB_LV_CONTINUOUS_PULL)
+            else -> false
         }
+        if (!continuous) return FRAME_INTERVAL_MS
+        val arrived = if (isApChannel()) AP_FRAME_INTERVAL_MS else USB_FRAME_INTERVAL_MS
+        return if (frameArrived) arrived else AP_EMPTY_FRAME_INTERVAL_MS
+    }
+
+    /**
+     * 是否做重复帧去重。连续拉取会把同一帧反复取回，不去重就等于每轮都多解一次码、
+     * 多刷一次全屏 —— USB 打开连续拉取后必须同步打开。
+     */
+    private fun dedupeFrames(): Boolean =
+        isApChannel() ||
+            (usbPtpManager.isConnected() && connFlags.isEnabled(ConnFlags.USB_LV_CONTINUOUS_PULL))
 
     /**
      * 连续拉取下相机会把**同一帧**重复回给我们（0x9203 是"取最新一帧"，不是队列）。
@@ -1303,7 +1329,7 @@ class LiveViewManager @Inject constructor(
      *
      * 为什么不用全量哈希：一帧数百 KB，每帧算一遍哈希等于把省下来的拷贝又花回去；
      * JPEG 的头尾（SOI/量化表开头与 EOI 前的扫描数据结尾）已足以区分两帧。
-     * 只在 AP 通道调用（[isSameFrame] 会更新指纹）。
+     * 只在走连续拉取的通道调用（见 [dedupeFrames]；[isSameFrame] 会更新指纹）。
      */
     private fun isSameFrame(data: ByteArray): Boolean {
         val head = edgeLong(data, fromHead = true)

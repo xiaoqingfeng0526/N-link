@@ -653,6 +653,24 @@ class ConnFlags @Inject constructor(
         const val AP_LV_CONTINUOUS_PULL = "v340_ap_lv_continuous_pull"
 
         /**
+         * USB 取帧改为**连续拉取**（帧间隔 66ms → 8ms）。
+         *
+         * 与 [AP_LV_CONTINUOUS_PULL] 同形，但作用在 USB 有线通道 —— 那条链路此前
+         * **一直是 66ms 档**（见上一条关闸说明），即被 App 自己钉死在 15.15fps 上限。
+         *
+         * 为什么这不是「带宽不够」：Z 系列监看帧是 640×424 量级的 JPEG（实测单帧中位
+         * 58.7 KB），30fps 也只要约 1.7 MB/s，而实测 USB 链路能跑 28 MB/s ——
+         * 占用不到 1%。链路上限远没碰到，66ms 的空等是纯浪费。
+         * 也就是说 USB 侧「10 多帧」里没有一帧是被带宽卡住的，全是这 66ms 空等
+         * 加上取帧失败退避（120ms/300ms）叠加出来的。
+         *
+         * 打开后：取到帧空档压到 8ms，链路持续有流量；相机回重复帧由 `isSameFrame`
+         * 挡掉（USB 侧同步启用去重，否则重复帧会重复解码与上屏）。
+         * 关闸 = 回到 66ms 档（现状）。
+         */
+        const val USB_LV_CONTINUOUS_PULL = "v350_usb_lv_continuous_pull"
+
+        /**
          * AP 监看**不再硬写尼康监看图像档位 0xD1AC=3**，对齐参考实现。
          *
          * 依据（2026-10-19）：参考实现 `_ref/NikonLink`（github.com/shixisheng6174-cmyk/NikonLink，
@@ -863,6 +881,9 @@ class ConnFlags @Inject constructor(
             // 第四项（2026-10-19 续）：前三项 + 连续拉取都没动到「每帧多少字节」，
             // 而参考实现在 AP 下流畅恰恰是因为它不写 0xD1AC。单独一条，可独立关闸。
             AP_LV_PROFILE_ALIGN to true,
+            // USB 取帧连续拉取（66ms → 8ms）。只作用于取帧节奏与重复帧去重，
+            // 不碰 USB 握手 / 事务模型 / 超时口径，可单独关闸二分。
+            USB_LV_CONTINUOUS_PULL to true,
             // ── 以下四条默认关：AP / STA 连接方式回退到 v3.0.0 正式版行为 ──
             // 2026-10-07 用户决策：连接方式先退回 v3.0.0 观察，不带新逻辑上线，
             // 优化留待后续单独一轮。代码一行未动，只改默认值 —— 随时可拨回 true。
