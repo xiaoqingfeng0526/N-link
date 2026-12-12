@@ -236,6 +236,21 @@ class LiveViewHeaderTest {
     }
 
     @Test
+    fun z6iiUsbPrefixMapsTheRealSensorAreaAndReportsTheSelectedPoint() {
+        for ((height, jpegHeight) in listOf(3400 to 576, 4024 to 680)) {
+            val data = java.nio.ByteBuffer.allocate(376 + 100).putInt(376).putInt(100)
+            listOf(1024, jpegHeight, 6048, height, 6048, height, 3024, height / 2,
+                285, 308, 1980, 1444).forEach { data.putShort(it.toShort()) }
+            val info = requireNotNull(LiveViewHeader.parse(data.array()))
+            assertEquals(3024 to height / 2, info.afCoordFromNormalized(.5f, .5f))
+            assertEquals(4536 to height / 4, info.afCoordFromNormalized(.75f, .25f))
+            assertEquals(1980, info.activeAfArea()?.centerX)
+            assertEquals(1444, info.activeAfArea()?.centerY)
+            assertNull(LiveViewHeader.parse(data.array().copyOf(75)))
+        }
+    }
+
+    @Test
     fun `rejects invalid major whole size or short data`() {
         assertNull(LiveViewHeader.parse(header(major = 9)))
         assertNull(LiveViewHeader.parse(header(wholeW = 0)))

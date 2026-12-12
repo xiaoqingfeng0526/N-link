@@ -57,6 +57,19 @@ class LvFrameDecoder(
     private val submitted = AtomicInteger(0)
     private val delivered = AtomicInteger(0)
 
+    @Volatile var transform: ((Bitmap) -> Bitmap)? = null
+
+    private fun preview(bitmap: Bitmap): Bitmap {
+        val filter = transform ?: return bitmap
+        val scale = minOf(1f, 720f / maxOf(bitmap.width, bitmap.height))
+        val small = if (scale == 1f) bitmap else Bitmap.createScaledBitmap(bitmap,
+            (bitmap.width * scale).toInt().coerceAtLeast(1), (bitmap.height * scale).toInt().coerceAtLeast(1), true)
+        val result = runCatching { filter(small) }.getOrDefault(small)
+        if (result !== small) small.recycle()
+        if (small !== bitmap) bitmap.recycle()
+        return result
+    }
+
     fun start() {
         if (consumer?.isActive == true) return
         if (dispatcherClosed) {
@@ -66,7 +79,7 @@ class LvFrameDecoder(
         consumer = scope.launch(dispatcher) {
             for (data in pending) {
                 if (!isActive) break
-                val bitmap = runCatching { decode(data) }.getOrNull() ?: continue
+                val bitmap = runCatching { decode(data)?.let(::preview) }.getOrNull() ?: continue
                 // 上屏必须回主线程：ImageView 只能在 Main 上被触碰
                 withContext(Dispatchers.Main.immediate) {
                     delivered.incrementAndGet()

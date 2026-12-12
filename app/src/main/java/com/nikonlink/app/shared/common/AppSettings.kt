@@ -1,6 +1,8 @@
 package com.nikonlink.app.shared.common
 
 import android.content.Context
+import com.nikonlink.app.camera.liveview.GuideGrid
+import com.nikonlink.app.camera.liveview.GuideOpacity
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -53,9 +55,44 @@ class AppSettings @Inject constructor(
 
         /** STA 架构 B：FTP 推送收图（PRD §4.5 备选；相机主动推给本机，无需注册） */
         const val STA_ARCH_FTP = "ftp"
+
+        // ── 取景帧率档位（USB 提速）────────────────────────────────────────
+        // 取景取帧的节奏从「只有 66ms 一档」变成用户可选两档，见 LiveViewFramePacing。
+        // 这里只存**档位**（15 / 30），具体多少毫秒由 LiveViewFramePacing 单一真源给出。
+
+        /** 15 帧档（省电）：沿用 66ms 节流，与改动前行为逐位一致，是回退档。 */
+        const val LIVE_VIEW_FPS_15 = 15
+
+        /** 30 帧档（流畅）：USB 走连续拉取（有帧 8ms / 无帧沿用 100ms 退避）。默认。 */
+        const val LIVE_VIEW_FPS_30 = 30
+
+        const val LIVE_VIEW_FPS_DEFAULT = LIVE_VIEW_FPS_30
+
+        const val LIVE_VIEW_FPS_15_LABEL = "15 帧（省电）"
+        const val LIVE_VIEW_FPS_30_LABEL = "30 帧（流畅）"
+
+        /** 档位 → 设置页显示文案；非法值按默认档显示，与实际生效的节奏一致。 */
+        fun liveViewFpsLabelOf(fps: Int): String =
+            if (normalizeLiveViewFps(fps) == LIVE_VIEW_FPS_15) {
+                LIVE_VIEW_FPS_15_LABEL
+            } else {
+                LIVE_VIEW_FPS_30_LABEL
+            }
+
+        /** 只认 15 / 30，其它值（0、负数、20、旧版本残留）一律回退默认 30。 */
+        fun normalizeLiveViewFps(raw: Int): Int =
+            if (raw == LIVE_VIEW_FPS_15 || raw == LIVE_VIEW_FPS_30) raw else LIVE_VIEW_FPS_DEFAULT
     }
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    var cameraOsdEnabled: Boolean
+        get() = prefs.getBoolean("camera_osd", false)
+        set(value) = prefs.edit().putBoolean("camera_osd", value).apply()
+
+    var appOsdEnabled: Boolean
+        get() = prefs.getBoolean("app_osd", true)
+        set(value) = prefs.edit().putBoolean("app_osd", value).apply()
 
     /** 下载画质：原图 / 压缩（仅对 JPG 重编码，RAW 原样） */
     var downloadQuality: String
@@ -94,6 +131,41 @@ class AppSettings @Inject constructor(
     var histogramEnabled: Boolean
         get() = prefs.getBoolean("histogram_enabled", false)
         set(value) = prefs.edit().putBoolean("histogram_enabled", value).apply()
+
+    var startOnShooting: Boolean
+        get() = prefs.getBoolean("start_on_shooting", false)
+        set(value) = prefs.edit().putBoolean("start_on_shooting", value).apply()
+
+    var usbChunkMiB: Int
+        get() = prefs.getInt("usb_chunk_mib", 4).takeIf { it in listOf(1, 4, 8) } ?: 4
+        set(value) = prefs.edit().putInt("usb_chunk_mib", value).apply()
+
+    var usbOpenShooting: Boolean
+        get() = prefs.getBoolean("usb_open_shooting", true)
+        set(value) = prefs.edit().putBoolean("usb_open_shooting", value).apply()
+
+    var guideWidth: Int
+        get() = prefs.getInt("guide_width", 2).coerceIn(1, 8)
+        set(value) = prefs.edit().putInt("guide_width", value.coerceIn(1, 8)).apply()
+
+    var lastGrid: GuideGrid
+        get() = GuideGrid.entries.firstOrNull { it.name == prefs.getString("last_grid", "") && it != GuideGrid.OFF }
+            ?: GuideGrid.THIRDS
+        set(value) = prefs.edit().putString("last_grid", value.name).apply()
+
+    var guideGrid: GuideGrid
+        get() {
+            val name = prefs.getString("guide_grid", null)
+            return GuideGrid.entries.find { it.name == name } ?: GuideGrid.THIRDS
+        }
+        set(value) = prefs.edit().putString("guide_grid", value.name).apply()
+
+    var guideOpacity: GuideOpacity
+        get() {
+            val name = prefs.getString("guide_opacity", null)
+            return GuideOpacity.entries.find { it.name == name } ?: GuideOpacity.NORMAL
+        }
+        set(value) = prefs.edit().putString("guide_opacity", value.name).apply()
 
     /**
      * 伪彩色开关（v2.5 FR-13）：取景画面上按亮度分档上色。
@@ -157,6 +229,15 @@ class AppSettings @Inject constructor(
         get() = prefs.getBoolean("auto_download", false)
         set(value) = prefs.edit().putBoolean("auto_download", value).apply()
 
+    /** Only applies to new automatic transfers. Manual gallery downloads keep their own policy. */
+    var captureFormat: String
+        get() = prefs.getString("capture_format", "JPEG") ?: "JPEG"
+        set(value) = prefs.edit().putString("capture_format", value).apply()
+
+    var captureUseRecipe: Boolean
+        get() = prefs.getBoolean("capture_recipe", true)
+        set(value) = prefs.edit().putBoolean("capture_recipe", value).apply()
+
     /**
      * 相册排序维度（存 AlbumSortDimension 的枚举名）。
      *
@@ -202,6 +283,49 @@ class AppSettings @Inject constructor(
         get() = prefs.getString("export_lut_name", null)
         set(value) = prefs.edit().putString("export_lut_name", value).apply()
 
+    // ── 出片流水线（处理页）────────────────────────────────────────────
+    var autoFinishEnabled: Boolean
+        get() = prefs.getBoolean("auto_finish", false)
+        set(value) = prefs.edit().putBoolean("auto_finish", value).apply()
+
+    var includeNef: Boolean
+        get() = prefs.getBoolean("finish_nef", false)
+        set(value) = prefs.edit().putBoolean("finish_nef", value).apply()
+
+    /** 流水线第 2 段：下载完成后自动套用当前 LUT（默认关） */
+    var autoApplyLut: Boolean
+        get() = prefs.getBoolean("auto_apply_lut", false)
+        set(value) = prefs.edit().putBoolean("auto_apply_lut", value).apply()
+
+    /** 流水线第 3 段：自动套用当前版式（默认关）。版式值见 [exportStyle] */
+    var autoApplyStyle: Boolean
+        get() = prefs.getBoolean("auto_apply_style", false)
+        set(value) = prefs.edit().putBoolean("auto_apply_style", value).apply()
+
+    /**
+     * 输出规格·尺寸上限（长边像素）。`0` = 原图不缩放（默认）。
+     *
+     * 只写规格不写缩放实现：真正重编码仍由 [com.nikonlink.app.camera.gallery.PreviewShareExporter]
+     * 的固定档（长边 2048）负责，两者合并留给执行链落地时处理。
+     */
+    var processingMaxLongEdge: Int
+        get() = prefs.getInt("processing_max_long_edge", 0)
+        set(value) = prefs.edit().putInt("processing_max_long_edge", value).apply()
+
+    /**
+     * 上次处理批次的成功张数；尚未出片时读出 null。
+     *
+     * 处理页据此显示「上次处理了几张」，null 就是空状态——不编造 0，也不显示假时间。
+     */
+    var lastProcessedCount: Int?
+        get() = prefs.getInt("last_processed_count", -1).takeIf { it >= 0 }
+        set(value) = prefs.edit().putInt("last_processed_count", value ?: -1).apply()
+
+    /** 上次处理批次的时间戳（毫秒）；无人写入时读出 null，理由同 [lastProcessedCount] */
+    var lastProcessedAt: Long?
+        get() = prefs.getLong("last_processed_at", -1L).takeIf { it > 0L }
+        set(value) = prefs.edit().putLong("last_processed_at", value ?: -1L).apply()
+
     /**
      * 向相机发送手机位置（默认关）。
      *
@@ -226,6 +350,16 @@ class AppSettings @Inject constructor(
     var bulbDurationSeconds: Int
         get() = prefs.getInt("bulb_duration_seconds", 30)
         set(value) = prefs.edit().putInt("bulb_duration_seconds", value).apply()
+
+    /**
+     * 相机断电后「等待相机」的上限（秒，默认 10 分钟；0 = 不超时）。
+     *
+     * 到点后待机黑屏停止轮询，只留一行「已停止等待，点击恢复」，
+     * 免得相机整晚不开时手机整夜 5s 一次敲 USB 总线。
+     */
+    var standbyTimeoutSeconds: Int
+        get() = prefs.getInt("standby_timeout_seconds", 600)
+        set(value) = prefs.edit().putInt("standby_timeout_seconds", value).apply()
 
     /** 已登记数据交接的授权现状，供诊断导出与设置页读（v2.5 FR-08c/d） */
     fun dataHandoffs(): List<Pair<com.nikonlink.app.shared.privacy.DataHandoff, Boolean>> =
@@ -281,4 +415,22 @@ class AppSettings @Inject constructor(
     var staArchitecture: String
         get() = prefs.getString("sta_arch", STA_ARCH_PTP) ?: STA_ARCH_PTP
         set(value) = prefs.edit().putString("sta_arch", value).apply()
+
+    /**
+     * 取景帧率档位（USB 提速）：[LIVE_VIEW_FPS_15] 省电 / [LIVE_VIEW_FPS_30] 流畅，默认 30。
+     *
+     * 只存档位不存毫秒：具体节奏由 [com.nikonlink.app.camera.liveview.LiveViewFramePacing]
+     * 单一真源给出。**读写两侧都归一化** —— 存量装机里没有这个键（默认 30）、
+     * 也可能有人手改 prefs 写进 20 或负数，读到的脏值直接当默认处理。
+     *
+     * 帧循环每轮现读本属性（SharedPreferences 是内存缓存，不产生 IO），
+     * 所以用户切档后下一轮就生效，不需要杀进程重进监看。
+     */
+    var liveViewFps: Int
+        get() = normalizeLiveViewFps(prefs.getInt("live_view_fps", LIVE_VIEW_FPS_DEFAULT))
+        set(value) = prefs.edit().putInt("live_view_fps", normalizeLiveViewFps(value)).apply()
+
+    /** 当前档位对应的设置页文案 */
+    val liveViewFpsLabel: String
+        get() = liveViewFpsLabelOf(liveViewFps)
 }

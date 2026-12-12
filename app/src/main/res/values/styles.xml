@@ -5,6 +5,7 @@
     <style name="NlText.Title" parent="TextAppearance.Material3.TitleLarge">
         <item name="android:textColor">@color/text_primary</item>
         <item name="android:textSize">@dimen/font_display</item>
+        <item name="android:lineHeight">32sp</item>
         <item name="android:fontFamily">sans-serif</item>
         <item name="android:textStyle">bold</item>
         <item name="android:maxLines">1</item>
@@ -14,26 +15,28 @@
     <style name="NlText.SectionTitle">
         <item name="android:textColor">@color/text_primary</item>
         <item name="android:textSize">@dimen/font_title</item>
-        <item name="android:fontFamily">sans-serif</item>
-        <item name="android:textStyle">bold</item>
+        <item name="android:lineHeight">22sp</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
     </style>
 
     <style name="NlText.Subtitle">
         <item name="android:textColor">@color/text_primary</item>
         <item name="android:textSize">@dimen/font_body</item>
-        <item name="android:fontFamily">sans-serif</item>
-        <item name="android:textStyle">bold</item>
+        <item name="android:lineHeight">20sp</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
     </style>
 
     <style name="NlText.GroupTitle">
         <item name="android:textColor">@color/text_secondary</item>
         <item name="android:textSize">@dimen/font_caption</item>
-        <item name="android:fontFamily">sans-serif</item>
-        <item name="android:textStyle">bold</item>
+        <item name="android:lineHeight">16sp</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
     </style>
 
     <!-- 排版基类：NlText.* 子样式通过点号隐含继承本样式，不可删除 -->
-    <style name="NlText" parent="TextAppearance.Material3.BodyMedium" />
+    <style name="NlText" parent="TextAppearance.Material3.BodyMedium">
+        <item name="android:lineHeight">20sp</item>
+    </style>
 
     <!-- 主按钮：**尼康黄填充 + 黑字**（v2.6.5 品牌强调色的两处用途之一）。
          黑白灰体系里主按钮原本是纯黑填充，与"对比卡片"（也是黑底白字）撞在同一层级，
@@ -45,9 +48,13 @@
     <style name="NlButton.Primary" parent="Widget.Material3.Button">
         <item name="android:textColor">@color/on_nikon_yellow</item>
         <item name="backgroundTint">@color/nikon_yellow</item>
+        <!-- 产品待定项：浅色模式下黄底配 1dp accent_edge 描边承担 3.24:1 轮廓 -->
+        <item name="strokeColor">@color/accent_edge</item>
+        <item name="strokeWidth">1dp</item>
         <item name="cornerRadius">@dimen/radius_control</item>
         <item name="android:textSize">@dimen/font_body</item>
-        <item name="android:textStyle">bold</item>
+        <item name="android:lineHeight">18sp</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
         <item name="android:insetTop">0dp</item>
         <item name="android:insetBottom">0dp</item>
         <item name="android:stateListAnimator">@null</item>
@@ -60,10 +67,12 @@
          填充=浮起、描边=贴平，这层差别就是主次行动点的区分手段 -->
     <style name="NlButton.Outline" parent="Widget.Material3.Button.OutlinedButton">
         <item name="android:textColor">@color/text_primary</item>
-        <item name="strokeColor">@color/outline</item>
-        <item name="strokeWidth">1dp</item>
+        <item name="strokeColor">@color/border_strong</item>
+        <item name="strokeWidth">@dimen/hairline</item>
         <item name="cornerRadius">@dimen/radius_control</item>
         <item name="android:textSize">@dimen/font_body</item>
+        <item name="android:lineHeight">18sp</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
         <item name="android:insetTop">0dp</item>
         <item name="android:insetBottom">0dp</item>
         <item name="android:stateListAnimator">@null</item>
@@ -78,7 +87,7 @@
     <style name="NlButton.ContrastOutline" parent="NlButton.Outline">
         <item name="android:textColor">@color/on_dark_card</item>
         <item name="strokeColor">@color/on_dark_card_variant</item>
-        <item name="strokeWidth">1dp</item>
+        <item name="strokeWidth">@dimen/hairline</item>
     </style>
 
     <!-- ===== 顶栏统一几何（M2 的可行部分）=====
@@ -114,7 +123,7 @@
         <item name="cardCornerRadius">@dimen/radius_card</item>
         <item name="cardElevation">0dp</item>
         <item name="strokeColor">@color/outline</item>
-        <item name="strokeWidth">1dp</item>
+        <item name="strokeWidth">@dimen/hairline</item>
     </style>
 
     <!-- 滚轮选择器黑白主题 -->

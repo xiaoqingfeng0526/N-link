@@ -2,6 +2,8 @@ package com.nikonlink.app.camera.liveview
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -33,23 +35,71 @@ class LiveViewViewModel @Inject constructor(
      * 后建的把先建的 scope 顶掉；现在改为显式登记宿主，宿主身份可追溯、可交接。
      */
     private var hostId: String? = null
+    private var delayedRelease: Job? = null
+
+    fun keepWarmForTabSwitch() {
+        if (hostId == null || liveViewState.value != LiveViewState.RUNNING) return
+        delayedRelease?.cancel()
+        liveViewManager.setTabIdle(true)
+        delayedRelease = viewModelScope.launch {
+            delay(30_000L)
+            detachFromHost()
+        }
+    }
+
+    fun endTabGracePeriod() {
+        if (delayedRelease != null) detachFromHost()
+    }
+
+    fun onHostViewDestroyed() {
+        if (delayedRelease == null) detachFromHost()
+    }
+
+    private fun cancelDelayedRelease() {
+        delayedRelease?.cancel()
+        delayedRelease = null
+        liveViewManager.setTabIdle(false)
+    }
 
     /**
      * 以 [id] 身份登记为监看宿主。页面每次 `onViewCreated` 都调，幂等：
      * 旋屏重建时 VM 是同一个实例，重复调用不会重复登记，也不会误判成「接管」。
      */
     fun attachAsHost(id: String) {
+        cancelDelayedRelease()
         if (hostId == id) return
         hostId = id
         liveViewManager.attachHost(id)
     }
 
+    private var pendingStart: kotlinx.coroutines.Job? = null
     fun startLiveView() {
-        viewModelScope.launch { liveViewManager.startLiveView() }
+        if (pendingStart?.isActive == true) return
+        pendingStart = viewModelScope.launch { liveViewManager.startLiveView() }
     }
 
+    fun detachFromHost() {
+        cancelDelayedRelease()
+        pendingStart?.cancel()
+        pendingStart = null
+        hostId?.let { liveViewManager.detachHost(it) }
+        hostId = null
+    }
+
+    /**
+     * 页面重新回到前台：把「本该在跑、实际已死」的会话拉回来。
+     *
+     * 修的是真机缺陷「退出全屏页后拍摄页取景不再恢复」：退出全屏时内嵌页并没有停流，
+     * 但会话若死在 ERROR，就没有任何一处再驱动取流。判定口径见 `LvResumePolicy`。
+     */
+    fun resumeIfNeeded() {
+        viewModelScope.launch { liveViewManager.resumeAfterHostReturn() }
+    }
+
+    /** 用户主动点停：`byUser=true` 会让本次会话不再被自动恢复路径拉起。 */
     fun stopLiveView() {
-        liveViewManager.stopLiveView()
+        cancelDelayedRelease()
+        liveViewManager.stopLiveView(byUser = true)
     }
 
     /**
@@ -58,14 +108,11 @@ class LiveViewViewModel @Inject constructor(
      * 「旋屏黑屏 1-2s」的根因。
      */
     override fun onCleared() {
-        hostId?.let { liveViewManager.detachHost(it) }
-        hostId = null
+        detachFromHost()
         super.onCleared()
     }
 
-    fun touchFocus(x: Float, y: Float) {
-        viewModelScope.launch { liveViewManager.touchFocus(x, y) }
-    }
+    suspend fun touchFocus(x: Float, y: Float): Boolean = liveViewManager.touchFocus(x, y)
 
     /** MF 相对驱动（0x9204）：跟焦轮旋转换算成 direction + speed */
     fun manualFocusDrive(direction: Int, speed: Int) {

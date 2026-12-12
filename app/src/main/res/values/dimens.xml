@@ -6,7 +6,8 @@
     <dimen name="module_gap">16dp</dimen>
     <dimen name="group_gap">12dp</dimen>
     <dimen name="group_gap_small">8dp</dimen>
-    <dimen name="divider_height">1dp</dimen>
+    <dimen name="hairline">1px</dimen>
+    <dimen name="divider_height">1px</dimen>
 
     <!-- ══════════════════════════════════════════════════════════════════
          圆角阶梯 · **全工程唯一真相源**
@@ -27,11 +28,12 @@
          在 ~2.75x 密度下不是 1:1，照搬会过圆。此处沿用项目既有的 8/12 档，
          只在浮层与抽屉上放大，保持工具类 App 的克制。
          ══════════════════════════════════════════════════════════════════ -->
+    <dimen name="radius_xs">4dp</dimen>
     <dimen name="radius_control">8dp</dimen>
     <dimen name="radius_card">12dp</dimen>
     <dimen name="radius_overlay">16dp</dimen>
     <dimen name="radius_sheet">20dp</dimen>
-    <dimen name="radius_dialog">28dp</dimen>
+    <dimen name="radius_dialog">24dp</dimen>
     <dimen name="radius_pill">999dp</dimen>
 
     <!-- 历史 token → 唯一阶梯的别名。保留名字是为了 35 处调用点零改动，
@@ -55,7 +57,7 @@
     <dimen name="font_display">24sp</dimen>
     <dimen name="font_title">16sp</dimen>
     <dimen name="font_body">14sp</dimen>
-    <dimen name="font_caption">13sp</dimen>
+    <dimen name="font_caption">12sp</dimen>
     <dimen name="font_nav">12sp</dimen>
     <dimen name="font_foot">11sp</dimen>
 

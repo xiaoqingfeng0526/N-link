@@ -9,6 +9,10 @@ import androidx.exifinterface.media.ExifInterface
 import com.nikonlink.app.camera.gallery.export.CubeLut
 import com.nikonlink.app.camera.gallery.export.ExportFrame
 import com.nikonlink.app.camera.gallery.export.ExportStyle
+import com.nikonlink.app.camera.gallery.export.Np3Curve
+import com.nikonlink.app.camera.gallery.studio.FrameCompiler
+import com.nikonlink.app.camera.gallery.studio.PhotoComposer
+import com.nikonlink.app.camera.gallery.studio.finish.*
 import com.nikonlink.app.shared.common.AppSettings
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
@@ -42,6 +46,32 @@ class PreviewShareExporter @Inject constructor(
         private const val PREVIEW_JPEG_QUALITY = 90
         private const val SHARE_SUB_DIR = "share"
 
+        /** Borrow the scaled source for comparison. The caller owns the new output. */
+        fun renderRecipe(
+            source: Bitmap, recipe: FinishRecipe, photo: FinishPhoto, assets: File, pxScale: Float = 1f,
+        ): Bitmap {
+            val colored = ColorPipeline.apply(source, recipe.color)
+            try {
+                val spec = recipe.layout.frameSpec(recipe.marks.exifPlate)
+                val face = recipe.layout.plateTypeface(photo.exif.camera, assets)
+                val plan = FrameCompiler.compile(
+                    spec, colored.width, colored.height,
+                    photo.text(recipe.layout.infoLevel), pxScale,
+                )
+                val width = if (recipe.layout.formatId == "SIDE_NOTES" && recipe.layout.option("mode") != "free") {
+                    (plan.width - plan.photo.right - plan.photo.left).coerceAtLeast(1) * .8f
+                } else plan.width * .92f
+                val arranged = recipe.layout.arrange(plan, spec, photo, face)
+                val output = PhotoComposer.render(recipe.layout.withLoupe(arranged), colored, face, width)
+                return runCatching {
+                    MarkComposer(output, assets, plan.photo).draw(recipe, photo)
+                    output
+                }.onFailure { output.recycle() }.getOrThrow()
+            } finally {
+                if (colored !== source) colored.recycle()
+            }
+        }
+
         /**
          * 复制到副本的拍摄参数 EXIF 白名单（重新编码后位图不携带 EXIF，需显式回写）。
          * GPS 系列标签一律不在名单内：默认剥离位置信息的实现就是「不复制它们」；
@@ -71,9 +101,10 @@ class PreviewShareExporter @Inject constructor(
      */
     data class ExportOptions(
         val style: ExportStyle = ExportStyle.NONE,
-        val lut: CubeLut? = null
+        val lut: CubeLut? = null,
+        val curve: Np3Curve? = null,
     ) {
-        val isPlain: Boolean get() = style == ExportStyle.NONE && lut == null
+        val isPlain: Boolean get() = style == ExportStyle.NONE && lut == null && curve == null
     }
 
     /** 源图位置信息三态（PRD FR-08b）：已有 / 缺失 / 读不出。 */
@@ -269,9 +300,8 @@ class PreviewShareExporter @Inject constructor(
         val scaled = downscale(bitmap)
         if (scaled !== bitmap) bitmap.recycle()
 
-        // 出片：LUT → 版式。任一步失败都回退到上一步的位图，不让整次导出失败。
+        // 缩放 → LUT → NP3 亮度曲线 → 版式 → JPEG。
         val styled = applyStyle(scaled, options, source)
-        if (styled !== scaled) scaled.recycle()
 
         val baseName = displayName.substringAfterLast('/').substringBeforeLast('.')
             .ifBlank { "image" }
@@ -291,7 +321,7 @@ class PreviewShareExporter @Inject constructor(
     }
 
     /**
-     * 应用出片选项：先 LUT、后版式。每一步都 runCatching ——
+     * 每一步成功后释放上一张位图。曲线只处理照片像素，版式文字和边框保持原色。
      * 用户导入的 .cube 可能损坏、EXIF 可能读不出，这些都不该让「分享」整单失败。
      */
     private fun applyStyle(src: Bitmap, options: ExportOptions, sourceFile: File): Bitmap {
@@ -306,6 +336,16 @@ class PreviewShareExporter @Inject constructor(
             }
         }
 
+        options.curve?.let { curve ->
+            val mapped = runCatching { applyCurve(current, curve) }
+                .onFailure { Timber.tag(TAG).w(it, "NP3 curve skipped") }
+                .getOrNull()
+            if (mapped != null) {
+                current.recycle()
+                current = mapped
+            }
+        }
+
         if (options.style != ExportStyle.NONE) {
             val framed = runCatching {
                 ExportFrame.apply(current, options.style, ExportFrame.readExif(sourceFile))
@@ -317,6 +357,9 @@ class PreviewShareExporter @Inject constructor(
         }
         return current
     }
+
+    private fun applyCurve(source: Bitmap, curve: Np3Curve) =
+        ColorPipeline.transform(source) { curve.mapArgb(it) }
 
     private fun downscale(bitmap: Bitmap): Bitmap {
         val longEdge = maxOf(bitmap.width, bitmap.height)

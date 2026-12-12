@@ -358,6 +358,7 @@ object PtpConstants {
     const val PROP_FLASH_MODE = 0x500C
     const val PROP_EXPOSURE_TIME = 0x500D
     const val PROP_EXPOSURE_PROGRAM_MODE = 0x500E
+    const val PROP_NIKON_ISO_AUTO = 0xD054 // UINT8, 0 = manual, 1 = auto
     const val PROP_EXPOSURE_INDEX = 0x500F  // ISO
     const val PROP_EXPOSURE_BIAS_COMPENSATION = 0x5010
     const val PROP_DATE_TIME = 0x5011

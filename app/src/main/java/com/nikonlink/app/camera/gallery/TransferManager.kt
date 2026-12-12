@@ -75,7 +75,9 @@ class TransferManager @Inject constructor(
     private val settings: AppSettings,
     private val eventLogger: AppEventLogger,
     private val connFlags: ConnFlags,
-    private val baselineMetrics: BaselineMetrics
+    private val baselineMetrics: BaselineMetrics,
+    private val finishStore: com.nikonlink.app.camera.gallery.studio.finish.FinishStore,
+    private val shooting: com.nikonlink.app.capture.RemoteShootingManager,
 ) {
     companion object {
         private const val TAG = "TransferMgr"
@@ -290,7 +292,52 @@ class TransferManager @Inject constructor(
 
     fun start(scope: CoroutineScope) {
         this.scope = scope
+        captureDownloads?.cancel()
+        captureDownloads = scope.launch { observeNewPhotos() }
         Timber.tag(TAG).i("TransferManager started")
+    }
+
+    private var captureDownloads: Job? = null
+
+    // This scope also lives while the gallery tab is hidden or has never been opened.
+    private suspend fun observeNewPhotos() = coroutineScope {
+        val signals = kotlinx.coroutines.channels.Channel<Int>(256)
+        suspend fun signal(code: Int, args: List<Int>) {
+            if (!settings.autoDownload) return
+            when (code) {
+                PtpConstants.EVENT_OBJECT_ADDED, PtpConstants.EVENT_NIKON_OBJECT_ADDED_IN_SDRAM ->
+                    signals.send(args.firstOrNull() ?: 0)
+                PtpConstants.EVENT_CAPTURE_COMPLETE, PtpConstants.EVENT_NIKON_CAPTURE_COMPLETE_REC_IN_SDRAM ->
+                    signals.send(0)
+            }
+        }
+        launch { usbPtpManager.events.collect { signal(it.eventCode, it.parameters) } }
+        launch { ptpSession.events.collect { signal(it.eventCode, it.parameters) } }
+        launch { shooting.captureEvents.collect { if (settings.autoDownload) signals.send(0) } }
+        for (first in signals) {
+            val since = System.currentTimeMillis() - 15_000L
+            val handles = linkedSetOf(first)
+            delay(800)
+            shooting.shootingState.first { it == com.nikonlink.app.capture.ShootingState.IDLE }
+            while (true) handles.add(signals.tryReceive().getOrNull() ?: break)
+            if (!settings.autoDownload || !hasActiveSession() || isPaused) continue
+            try {
+                val ids = handles.filter { it > 0 && it != PtpConstants.NIKON_EVENT_HANDLE_NONE }
+                val direct = ids.mapNotNull { fetchPhotoByHandle(it) }
+                val photos = if (direct.isNotEmpty() && direct.size == ids.size) direct else {
+                    // A completion without an object handle must not import the entire card.
+                    val recent = fetchPhotoList().filter {
+                        it.handle in handles || (it.captureTimeMillis ?: 0L) in since..System.currentTimeMillis() + 2000
+                    }
+                    (direct + recent).distinctBy { it.handle }
+                }
+                if (photos.isNotEmpty() && settings.autoDownload && hasActiveSession()) enqueueAuto(photos)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Timber.tag(TAG).w(e, "New photo sync failed")
+            }
+        }
     }
 
     /**
@@ -310,7 +357,8 @@ class TransferManager @Inject constructor(
                 val photos = fetchPhotoList()
                 if (photos.isEmpty()) return@launch
                 // 按 handle 倒序取最新照片，过滤掉已传输过的
-                val newestFirst = photos.sortedByDescending { it.handle }
+                val outputs = autoOutputs(photos)
+                val newestFirst = photos.filter { it.handle in outputs }.sortedByDescending { it.handle }
                 val newFiles = mutableListOf<CameraFile>()
                 for (photo in newestFirst) {
                     if (newFiles.size >= AUTO_SYNC_MAX_FILES) break
@@ -321,7 +369,7 @@ class TransferManager @Inject constructor(
                 }
                 if (newFiles.isNotEmpty()) {
                     Timber.tag(TAG).i("Auto sync: ${newFiles.size} new photos")
-                    enqueue(newFiles)
+                    enqueueInternal(newFiles, outputs)
                     postMessage("自动下载：同步 ${newFiles.size} 张新照片")
                 }
             } catch (e: CancellationException) {
@@ -335,6 +383,7 @@ class TransferManager @Inject constructor(
     }
 
     fun stop() {
+        captureDownloads?.cancel()
         cancelAll()
         scope = null
     }
@@ -850,7 +899,8 @@ class TransferManager @Inject constructor(
     suspend fun downloadPhoto(
         file: CameraFile,
         onProgress: ((Long, Long) -> Unit)? = null,
-        targetFile: File? = null
+        targetFile: File? = null,
+        automatic: AutoOutput? = null,
     ): TransferResult {
         if (!hasActiveSession()) {
             postMessage("相机未连接，无法下载")
@@ -867,7 +917,7 @@ class TransferManager @Inject constructor(
             val tempFile = targetFile ?: File(tempDir, "tmp_${file.handle}.bin")
 
             // 主通道尝试
-            var result = downloadVia(currentTransport(), file, tempFile, onProgress)
+            var result = downloadVia(currentTransport(), file, tempFile, onProgress, targetFile != null, automatic)
 
             // 通道回退: 主通道失败且另一通道在线时自动切换（如 USB 拔出后回退 WiFi）
             if (result !is TransferResult.Success) {
@@ -881,7 +931,7 @@ class TransferManager @Inject constructor(
                         "handle" to file.handle
                     )
                     delay(500)
-                    result = downloadVia(fallback, file, tempFile, onProgress)
+                    result = downloadVia(fallback, file, tempFile, onProgress, targetFile != null, automatic)
                 }
             }
 
@@ -939,7 +989,9 @@ class TransferManager @Inject constructor(
         transport: CameraTransport,
         file: CameraFile,
         tempFile: File,
-        onProgress: ((Long, Long) -> Unit)?
+        onProgress: ((Long, Long) -> Unit)?,
+        batched: Boolean,
+        automatic: AutoOutput?,
     ): TransferResult {
         if (!transport.isConnected) {
             return TransferResult.Failed("相机未连接")
@@ -995,9 +1047,13 @@ class TransferManager @Inject constructor(
             } else {
                 file.fileName
             }
-            val prepared = prepareFileToSave(tempFile, file)
-            val save = saveFileToMediaStore(prepared, saveName, file.format)
-            if (prepared !== tempFile) runCatching { prepared.delete() }  // 压缩副本已进相册，别留在缓存目录里累积
+            val save = if (automatic != null) {
+                saveAutomatic(tempFile, file, saveName, automatic)
+            } else {
+                val prepared = prepareFileToSave(tempFile, file)
+                try { saveFileToMediaStore(prepared, saveName, file.format) }
+                finally { if (prepared !== tempFile) prepared.delete() }
+            }
             val savedPath = (save as? SaveOutcome.Saved)?.path
             if (savedPath != null) {
                 // 已下载原图 → 用原图生成高清缩略图回填缓存（0x90C4/0x100A 的小图从此不再展示）。
@@ -1009,11 +1065,18 @@ class TransferManager @Inject constructor(
                     thumbSource.delete()
                 }
                 if (thumbJob == null) tempFile.delete()
-                transferRepository.recordTransfer(file.handle, file.fileName, file.size, savedPath)
+                val storedName = if (automatic?.jpeg == true && !automatic.nef)
+                    saveName.substringBeforeLast('.') + ".JPG" else file.fileName
+                transferRepository.recordTransfer(file.handle, storedName, file.size, savedPath)
+                if (automatic == null) runCatching {
+                    finishStore.pipeline.onPhotoDownloaded(
+                        Uri.parse(savedPath), saveName, file.captureTimeMillis, batched,
+                    )
+                }.onFailure { Timber.tag(TAG).w(it, "Studio admission failed") }
                 _transferState.value = TransferState.Completed(file)
                 resetTransferSpeed()
                 recordTransfer("ok")
-                var msg = "已保存: $saveName"
+                var msg = "已保存: $storedName"
                 eventLogger.event(
                     "download_done",
                     "handle" to file.handle,
@@ -1170,7 +1233,11 @@ class TransferManager @Inject constructor(
      * 不为了"看起来更快"去赌机身上限。
      */
     private fun initialChunkSize(transport: CameraTransport): Int {
-        if (transport === usbTransport) return PARTIAL_CHUNK_SIZE
+        if (transport === usbTransport) return when (settings.usbChunkMiB) {
+            1 -> MIN_PARTIAL_CHUNK_SIZE
+            8 -> PARTIAL_CHUNK_SIZE_5G
+            else -> PARTIAL_CHUNK_SIZE
+        }
         val freq = runCatching { wifiManager.currentFrequencyMhz() }.getOrDefault(0)
         val highBand = freq in 4900..5895 || freq >= 5925
         val size = if (highBand) PARTIAL_CHUNK_SIZE_5G else PARTIAL_CHUNK_SIZE
@@ -1371,7 +1438,19 @@ class TransferManager @Inject constructor(
      * 2. transfer_history 中已成功传输的 handle → 丢弃，不发起任何 PTP 传输
      * 3. 全部被过滤时给出明确提示，不静默返回
      */
-    private suspend fun enqueueInternal(files: List<CameraFile>) {
+    private fun autoOutputs(files: List<CameraFile>) = AutoOutput.plan(files,
+        AutoOutput.mode(settings.captureFormat), finishStore.recipe.value.takeIf { settings.captureUseRecipe })
+
+    private suspend fun enqueueAuto(files: List<CameraFile>) {
+        val outputs = autoOutputs(files)
+        if (outputs.isEmpty()) {
+            postMessage("新照片没有所选格式，请检查自动出片设置")
+            return
+        }
+        enqueueInternal(files.filter { it.handle in outputs }, outputs)
+    }
+
+    private suspend fun enqueueInternal(files: List<CameraFile>, outputs: Map<Int, AutoOutput> = emptyMap()) {
         // 数据库查询放在锁外，避免长时间占锁
         val transferred = withContext(Dispatchers.IO) {
             queryTransferredHandles(files.map { it.handle })
@@ -1400,6 +1479,7 @@ class TransferManager @Inject constructor(
                 accepted += file
             }
             revived.forEach { task ->
+                task.automatic = outputs[task.file.handle]
                 task.status = TransferTaskStatus.PENDING
                 task.failReason = null
                 // 重新排到队尾，和新点的文件一起按点击顺序下载
@@ -1409,7 +1489,7 @@ class TransferManager @Inject constructor(
             val revivedHandles = revived.mapTo(HashSet()) { it.file.handle }
             val fresh = accepted.filter { it.handle !in revivedHandles }
             if (accepted.isNotEmpty()) {
-                transferQueue.addAll(fresh.map { TransferTask(it, TransferTaskStatus.PENDING) })
+                transferQueue.addAll(fresh.map { TransferTask(it, TransferTaskStatus.PENDING, automatic = outputs[it.handle]) })
                 publishQueue()   // S3: 快照在锁内生成
             }
         }
@@ -1614,6 +1694,7 @@ class TransferManager @Inject constructor(
      * 取消所有传输
      */
     fun cancelAll() {
+        finishStore.pipeline.endTransferBatch()
         val scope = this.scope
         if (scope == null) {
             transferQueue.clear()
@@ -1841,7 +1922,8 @@ class TransferManager @Inject constructor(
                 )
                 updateTransferSpeed(received)
             },
-            targetFile = task.tempFile
+            targetFile = task.tempFile,
+            automatic = task.automatic,
         )
     } catch (e: CancellationException) {
         TransferResult.Cancelled
@@ -1874,7 +1956,10 @@ class TransferManager @Inject constructor(
             }
         }
         // F5：队列排空时聚合发一条完成通知（通知本身有 IO，放锁外）
-        if (drained) notifyBatchCompleted()
+        if (drained) {
+            finishStore.pipeline.endTransferBatch()
+            notifyBatchCompleted()
+        }
         scope?.launch { processQueue() }   // 处理下一个
     }
 
@@ -1992,10 +2077,83 @@ class TransferManager @Inject constructor(
                 bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, COMPRESS_JPEG_QUALITY, out)
             }
             bitmap.recycle()
+            // Keep orientation and exposure in the temporary compressed download for the studio.
+            // Never copy GPS, body/lens serial numbers or MakerNote.
+            if (target.length() > 0) runCatching {
+                val original = ExifInterface(source)
+                val compressed = ExifInterface(target)
+                listOf(
+                    ExifInterface.TAG_ORIENTATION, ExifInterface.TAG_DATETIME, ExifInterface.TAG_DATETIME_ORIGINAL,
+                    ExifInterface.TAG_MODEL, ExifInterface.TAG_LENS_MODEL, ExifInterface.TAG_FOCAL_LENGTH,
+                    ExifInterface.TAG_F_NUMBER, ExifInterface.TAG_EXPOSURE_TIME,
+                    ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY,
+                ).forEach { tag ->
+                    original.getAttribute(tag)?.let { compressed.setAttribute(tag, it) }
+                }
+                compressed.saveAttributes()
+            }.onFailure { Timber.tag(TAG).d(it, "Compressed download EXIF unavailable") }
             if (target.length() > 0) target else source
         } catch (e: Exception) {
             Timber.tag(TAG).w(e, "JPEG re-encode failed, saving original")
             source
+        }
+    }
+
+    /** Commit automatic outputs from the transfer cache. Never publish an NEF as a
+     * temporary stepping stone to JPEG, or silently substitute an unfiltered file. */
+    private suspend fun saveAutomatic(source: File, file: CameraFile, name: String, plan: AutoOutput): SaveOutcome {
+        val job = currentCoroutineContext().job
+        val jpegName = name.substringBeforeLast('.') + ".JPG"
+        var temp: File? = null
+        var jpeg: SaveOutcome.Saved? = null
+        try {
+            if (plan.jpeg) {
+                val output = when {
+                    plan.recipe != null -> {
+                        if (plan.recipe.color.source == com.nikonlink.app.camera.gallery.studio.finish.ColorSource.NP3 &&
+                            plan.recipe.color.np3?.hasCurve != true) error("纯参数 NP3 没有可套用的曲线，请选择带曲线的 NP3")
+                        finishStore.io.renderJpeg(Uri.fromFile(source), name, plan.recipe,
+                            file.captureTimeMillis, finishStore::onWarning) { job.ensureActive() }.also { temp = it }
+                    }
+                    name.endsWith(".nef", true) -> {
+                        val data = source.inputStream().use {
+                            com.nikonlink.app.camera.gallery.studio.finish.NefEmbeddedPreview.extract(it.channel)
+                        } ?: error("NEF 不含可用的 JPEG，原片仍在相机中")
+                        File.createTempFile("capture-", ".jpg", context.cacheDir).also {
+                            temp = it
+                            it.writeBytes(data)
+                        }
+                    }
+                    else -> prepareFileToSave(source, file).also { if (it !== source) temp = it }
+                }
+                job.ensureActive()
+                val saved = saveFileToMediaStore(output, jpegName, CameraFileFormat.JPEG)
+                if (saved is SaveOutcome.Failed) error(saved.reason)
+                jpeg = saved as SaveOutcome.Saved
+            }
+            val result = if (plan.nef) {
+                val raw = saveFileToMediaStore(source, name, file.format)
+                if (raw is SaveOutcome.Failed) {
+                    // Roll back only the JPEG just inserted by this attempt.
+                    jpeg?.let { runCatching { context.contentResolver.delete(Uri.parse(it.path), null, null) } }
+                    error(raw.reason)
+                }
+                raw
+            } else checkNotNull(jpeg)
+            val savedAs = listOfNotNull(jpegName.takeIf { plan.jpeg }, name.takeIf { plan.nef })
+            val status = if (plan.recipe != null) "已套用配方" else "已保存"
+            finishStore.captureResult("$status · ${savedAs.joinToString(" + ")}")
+            eventLogger.event("auto_output", "jpeg" to plan.jpeg, "nef" to plan.nef,
+                "recipe" to (plan.recipe != null), "color" to plan.recipe?.color?.source?.name)
+            return result
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val reason = e.message ?: "自动出片失败"
+            finishStore.captureResult("$name · $reason", failed = true)
+            return SaveOutcome.Failed(reason)
+        } finally {
+            temp?.delete()
         }
     }
 
@@ -2241,7 +2399,8 @@ data class TransferTask(
     var status: TransferTaskStatus,
     var tempFile: File? = null,
     /** 最近一次失败的原因（队列页展示用）；重新排队时清空。 */
-    var failReason: String? = null
+    var failReason: String? = null,
+    var automatic: AutoOutput? = null,
 )
 
 enum class TransferTaskStatus {

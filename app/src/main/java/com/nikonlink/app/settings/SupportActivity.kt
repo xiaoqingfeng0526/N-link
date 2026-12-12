@@ -1,6 +1,5 @@
 package com.nikonlink.app.settings
 
-import com.nikonlink.app.shared.ui.NlFeedback
 import android.app.Dialog
 import android.content.ContentValues
 import android.content.Intent
@@ -12,57 +11,54 @@ import android.provider.MediaStore
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.ImageView
+import androidx.activity.compose.setContent
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
+import androidx.lifecycle.lifecycleScope
 import com.nikonlink.app.R
-import com.nikonlink.app.databinding.ActivitySupportBinding
+import com.nikonlink.app.shared.ui.NlFeedback
+import com.nikonlink.app.ui.support.SupportScreen
+import com.nikonlink.app.ui.theme.NLinkTheme
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import androidx.lifecycle.lifecycleScope
 import timber.log.Timber
 import java.io.File
 import java.io.FileOutputStream
 
 /**
- * 打赏支持页（PRD v0.2.0 主题 F / F7）
- *
- * 定位与红线：
- * - N-Link 为开源免费项目，本页只是「自愿请开发者喝杯咖啡」的入口；
- * - 文案不得出现「解锁 / 付费 / 会员 / 配额 / 权益」——打赏不附带任何回报（与同类产品的
- *   配额付费体系形成差异，开源项目现阶段不做付费墙）；
- * - 纯静态页面：二维码打包进 APK（drawable-nodpi），无网络请求、不引入支付 SDK。
+ * 打赏支持页（P2-2a Compose 迁移：setContent 承载 SupportScreen，纯静态开源支持页）。
  */
 @AndroidEntryPoint
 class SupportActivity : AppCompatActivity() {
 
     companion object {
-        private const val TAG = "Support"
         private const val GITHUB_URL = "https://github.com/Wan-1230/N-link"
         private const val QR_FILE_NAME = "n-link-donate-wechat.png"
     }
 
-    private lateinit var binding: ActivitySupportBinding
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        binding = ActivitySupportBinding.inflate(layoutInflater)
-        setContentView(binding.root)
-
-        binding.btnZoomQr.setOnClickListener { showZoomDialog() }
-        binding.btnSaveQr.setOnClickListener { saveQrImage() }
-        binding.btnShareQr.setOnClickListener { shareQrImage() }
-        binding.btnGithub.setOnClickListener {
-            runCatching {
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(GITHUB_URL)))
-            }.onFailure {
-                NlFeedback.show(this, "未找到可打开网页的应用")
+        setContent {
+            NLinkTheme {
+                SupportScreen(
+                    onBack = { finish() },
+                    onZoomQr = { showZoomDialog() },
+                    onSaveQr = { saveQrImage() },
+                    onShareQr = { shareQrImage() },
+                    onOpenGithub = {
+                        runCatching {
+                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(GITHUB_URL)))
+                        }.onFailure {
+                            NlFeedback.show(this@SupportActivity, "未找到可打开网页的应用")
+                        }
+                    },
+                )
             }
         }
     }
 
-    /** 全屏放大二维码（方便另一台手机扫码） */
     private fun showZoomDialog() {
         val dialog = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
         val imageView = ImageView(this).apply {
@@ -74,22 +70,20 @@ class SupportActivity : AppCompatActivity() {
             imageView,
             ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
         )
         dialog.window?.setLayout(
             WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT
+            WindowManager.LayoutParams.MATCH_PARENT,
         )
         dialog.show()
     }
 
-    /** 二维码位图（从打包资源解码，保存/分享共用同一份） */
     private suspend fun loadQrBitmap(): Bitmap = withContext(Dispatchers.IO) {
         BitmapFactory.decodeResource(resources, R.drawable.ic_donate_wechat_qr)
     }
 
-    /** 把二维码写到 cache/share 下的临时文件，供保存与分享复用 */
     private suspend fun materializeQrFile(): File = withContext(Dispatchers.IO) {
         val dir = File(cacheDir, "share").apply { mkdirs() }
         val file = File(dir, QR_FILE_NAME)
@@ -99,7 +93,6 @@ class SupportActivity : AppCompatActivity() {
         file
     }
 
-    /** 保存二维码到系统相册（Pictures/N-Link），供用户用别的设备扫码 */
     private fun saveQrImage() {
         lifecycleScope.launch {
             runCatching {
@@ -109,7 +102,7 @@ class SupportActivity : AppCompatActivity() {
                     put(MediaStore.Images.Media.MIME_TYPE, "image/png")
                     put(
                         MediaStore.Images.Media.RELATIVE_PATH,
-                        android.os.Environment.DIRECTORY_PICTURES + "/N-Link"
+                        android.os.Environment.DIRECTORY_PICTURES + "/N-Link",
                     )
                     put(MediaStore.Images.Media.IS_PENDING, 1)
                 }
@@ -131,7 +124,6 @@ class SupportActivity : AppCompatActivity() {
         }
     }
 
-    /** 分享二维码图（FileProvider，仅暴露 cache/share 子目录） */
     private fun shareQrImage() {
         lifecycleScope.launch {
             runCatching {
@@ -139,7 +131,7 @@ class SupportActivity : AppCompatActivity() {
                 val uri = FileProvider.getUriForFile(
                     this@SupportActivity,
                     "${packageName}.fileprovider",
-                    file
+                    file,
                 )
                 val intent = Intent(Intent.ACTION_SEND).apply {
                     type = "image/png"

@@ -31,7 +31,14 @@ class BaselineMetrics @Inject constructor(
         /** BK-05：连接域事件窗口。与连接样本同量级，避免导出文本过长。 */
         const val CONN_EVENT_LIMIT = 200
 
-        /** 监看取帧的目标间隔：`LiveViewManager` 的帧间隔直接引用本常量，二者不会漂移。口径见文档 §3。 */
+        /**
+         * 15 帧档的名义取帧间隔：**回退档**（66ms ≈ 15.15fps）。
+         *
+         * 口径见文档 §3。它现在是「15 帧档」的名义值，而不是唯一的生效值 ——
+         * 用户可以在设置里切到 30 帧档，此时「超轮」判定要跟着变成 30fps 的帧周期（33ms）。
+         * 生效值走 [setLvTargetInterval] / [lvTargetInterval]，**本常量不许删**：
+         * 15 帧档与改动前的统计口径都锚在它上面。
+         */
         const val LV_TARGET_INTERVAL_MS = 66L
 
         private const val MB = 1024.0 * 1024.0
@@ -84,6 +91,15 @@ class BaselineMetrics @Inject constructor(
 
     /** 已交付帧的总字节数（口径见 [lvFrameBytes]）。 */
     @Volatile private var lvBytes = 0L
+
+    /**
+     * **当前生效**的监看目标间隔（ms）：15 帧档 66、30 帧档 33。
+     *
+     * 由 `LiveViewManager` 在取帧循环里按当前档位同步（每轮一次 volatile 写，可忽略），
+     * 判「超轮」用这个而不是常量 [LV_TARGET_INTERVAL_MS] —— 否则选了 30 帧档之后
+     * 统计仍按 66ms 判，超轮率就失去意义。
+     */
+    @Volatile private var lvTargetMs = LV_TARGET_INTERVAL_MS
 
     @Volatile
     private var lvStartedAtMs = 0L
@@ -144,10 +160,22 @@ class BaselineMetrics @Inject constructor(
         if (lvStartedAtMs == 0L) lvStartedAtMs = System.currentTimeMillis()
     }
 
+    /** 当前生效的目标间隔（ms）。默认 [LV_TARGET_INTERVAL_MS]（15 帧档）；非法值忽略。 */
+    fun lvTargetInterval(): Long = lvTargetMs
+
+    /**
+     * 同步「当前生效的目标间隔」（取景帧率档位切换后由取帧循环调用）。
+     *
+     * 只接受正数：0 / 负数会把「超轮」判成恒真，属于脏数据。
+     */
+    fun setLvTargetInterval(ms: Long) {
+        if (ms > 0) lvTargetMs = ms
+    }
+
     /** 一轮取帧的耗时；[late] 由调用方在间隔控制点判定（含失败轮）。 */
     fun lvRound(elapsedMs: Long) {
         lvRounds++
-        if (elapsedMs >= LV_TARGET_INTERVAL_MS) lvLateRounds++
+        if (elapsedMs >= lvTargetMs) lvLateRounds++
     }
 
     fun lvFrameDelivered() {
@@ -283,15 +311,16 @@ class BaselineMetrics @Inject constructor(
     }
 
     private fun StringBuilder.appendLvSection() {
-        appendLine("【监看】目标间隔 ${LV_TARGET_INTERVAL_MS}ms（≈${1000 / LV_TARGET_INTERVAL_MS}fps）")
+        val target = lvTargetMs
+        appendLine("【监看】目标间隔 ${target}ms（≈${1000 / target}fps；15 帧档 66ms / 30 帧档 33ms）")
         if (lvRounds == 0L) {
             appendLine("  本次启动未开启监看")
             return
         }
         appendLine("  轮次=$lvRounds 交付=$lvFrames 超轮=$lvLateRounds 失败=$lvFailures")
         // 真机上出现过 frames==rounds 而超轮 21.7% 的情况：帧一张没丢，是每一轮取帧
-        // 本身就超过了 66ms。所以这里叫"超轮率"，不叫掉帧率 —— 名字骗人比数字难看更糟。
-        appendLine("  超轮率=${fmt(lvDropRate())}%（该轮取帧耗时 ≥${LV_TARGET_INTERVAL_MS}ms 的比例，帧没丢也算在内）")
+        // 本身就超过了目标间隔。所以这里叫"超轮率"，不叫掉帧率 —— 名字骗人比数字难看更糟。
+        appendLine("  超轮率=${fmt(lvDropRate())}%（该轮取帧耗时 ≥${target}ms 的比例，帧没丢也算在内）")
     }
 
     /**

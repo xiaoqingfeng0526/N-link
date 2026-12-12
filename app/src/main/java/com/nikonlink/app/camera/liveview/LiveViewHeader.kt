@@ -230,10 +230,36 @@ object LiveViewHeader {
     private const val ROTATION_OFFSET_V1 = 403
     private const val ROTATION_OFFSET_V2 = 839
 
+    // Z 6II USB sends a 376-byte prefix without the version words. Its first
+    // two integers are byte counts, followed by JPEG, whole and display sizes.
+    private fun parseZ6II(buf: ByteBuffer): Info? {
+        val length = u32(buf, 4)
+        if (length !in 1..(buf.limit() - 376)) return null
+        val jw = u16(buf, 8)
+        val jh = u16(buf, 10)
+        val w = u16(buf, 12)
+        val h = u16(buf, 14)
+        val dw = u16(buf, 16)
+        val dh = u16(buf, 18)
+        if (jw !in 1..20000 || jh !in 1..20000 || w !in 1..20000 || h !in 1..20000 ||
+            dw !in 1..w || dh !in 1..h) return null
+        val area = AfArea(u16(buf, 24), u16(buf, 26), u16(buf, 28), u16(buf, 30), AfRole.PRIMARY_CONTROL)
+        val areas = listOfNotNull(area.takeIf { it.fitsWhole(w, h) })
+        return Info(
+            majorVersion = 0, minorVersion = 0, headerBytes = 376,
+            jpegWidth = jw, jpegHeight = jh, wholeWidth = w, wholeHeight = h,
+            displayWidth = dw, displayHeight = dh, displayCenterX = u16(buf, 20), displayCenterY = u16(buf, 22),
+            rotation = 0, focusAbilityState = -1, focusDrive = -1, focusState = -1, afMode = -1,
+            afAreaCount = areas.size, selectedAfIndex = if (areas.isEmpty()) -1 else 0,
+            trackingState = -1, afAreas = areas,
+        ).takeIf { it.hasUsableDisplayArea }
+    }
+
     fun parse(data: ByteArray): Info? {
         if (data.size < AF_AREA_OFFSET + 8) return null
         return runCatching {
             val buf = ByteBuffer.wrap(data).order(ByteOrder.BIG_ENDIAN)
+            if (u32(buf, 0) == 376) return parseZ6II(buf)
             val major = u16(buf, 0)
             val minor = u16(buf, 2)
             if (major !in 1..2) return null

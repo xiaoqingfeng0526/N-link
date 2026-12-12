@@ -98,12 +98,12 @@ object UiFlags {
     const val RAW_PAIR = "v25_raw_pair"
 
     private val DEFAULTS = mapOf(
-        CLASSIC to false,
+        CLASSIC to true,
         REDUCE_TRANSPARENCY to false,
         BLUR to true,
         MOTION to true,
-        LENS to true,
-        DISPERSION to true,
+        LENS to false,
+        DISPERSION to false,
         ALBUM_INCR to true,
         SHUTTER_XCHECK to true,
         PROTECT_SELECT to true,

@@ -16,7 +16,6 @@ import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
 import com.nikonlink.app.R
 import com.nikonlink.app.shared.ui.glass.NlGlass
-import com.nikonlink.app.shared.ui.pressEffect
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 
@@ -100,7 +99,10 @@ internal class TransferQueueSheet(
         val rowH = dp(52)
 
         val job = owner.lifecycleScope.launch {
-            combine(viewModel.queue, viewModel.transferState) { q, s -> q to s }.collect { (q, state) ->
+            var previousQueue: List<TransferTask>? = null
+            combine(viewModel.queue, viewModel.transferState, viewModel.transferSpeedBps) { q, s, speed ->
+                Triple(q, s, speed)
+            }.collect { (q, state, speed) ->
                 val s = TransferQueueSummary.of(q)
                 val paused = state is TransferState.Paused
                 summary.text = when {
@@ -110,6 +112,14 @@ internal class TransferQueueSheet(
                         if (s.failed > 0) append(" · 失败 ${s.failed}")
                         if (s.active > 0) append(" · 剩余 ${s.active}")
                         if (paused) append(" · 已暂停")
+                        if (state is TransferState.Downloading) {
+                            val rate = android.text.format.Formatter.formatFileSize(context, speed)
+                            append("\n${state.file.fileName}  ·  $rate/s")
+                            if (state.total > 0L) {
+                                val percent = (100.0 * state.received / state.total).toInt().coerceIn(0, 100)
+                                append("  ·  $percent%")
+                            }
+                        }
                     }
                 }
                 btnPause.text = if (paused) "继续" else "暂停"
@@ -121,7 +131,16 @@ internal class TransferQueueSheet(
                 setEnabled(btnRetry, s.failed > 0)
                 setEnabled(btnClear, s.finished > 0)
                 setEnabled(btnCancel, q.isNotEmpty())
-                adapter.submitList(q)
+                if (previousQueue === q) return@collect
+                previousQueue = q
+                adapter.submitList(q.sortedBy {
+                    when (it.status) {
+                        TransferTaskStatus.DOWNLOADING -> 0
+                        TransferTaskStatus.PENDING -> 1
+                        TransferTaskStatus.FAILED -> 2
+                        else -> 3
+                    }
+                })
                 list.layoutParams = (list.layoutParams as LinearLayout.LayoutParams).apply {
                     height = (q.size * rowH).coerceAtMost(maxListH)
                 }
@@ -151,7 +170,6 @@ internal class TransferQueueSheet(
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { marginEnd = dp(8) }
-            pressEffect()
             onClick?.let { cb -> setOnClickListener { cb() } }
         }
 
@@ -209,7 +227,7 @@ internal class TransferQueueSheet(
             val task = getItem(position)
             holder.name.text = task.file.fileName
             holder.status.text = when (task.status) {
-                TransferTaskStatus.PENDING -> "排队中"
+                TransferTaskStatus.PENDING -> "待下载"
                 TransferTaskStatus.DOWNLOADING -> "下载中"
                 TransferTaskStatus.COMPLETED -> "已完成"
                 TransferTaskStatus.FAILED -> "失败" + (task.failReason?.let { "：$it" } ?: "")

@@ -29,6 +29,7 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -562,6 +563,17 @@ class TransferViewModel @Inject constructor(
             transferManager.transferState.collect { state ->
                 GlassBudget.transferring = state is TransferState.Downloading
                 if (state !is TransferState.Downloading) drainDeferredThumbnails()
+            }
+        }
+        // The worker can publish the next file immediately, without an Idle event.
+        viewModelScope.launch {
+            queue.collect { tasks ->
+                val completed = tasks.filter { it.status == TransferTaskStatus.COMPLETED }
+                if (completed.isNotEmpty()) {
+                    val files = _photoList.value.associateBy { it.handle }
+                    val done = completed.filter { files[it.file.handle]?.fileName == it.file.fileName }
+                    _downloadedHandles.update { it + done.map { task -> task.file.handle } }
+                }
             }
         }
         // F2 + F1 批量收尾：下载状态变化时刷新已下载集合；
@@ -1681,6 +1693,27 @@ class TransferViewModel @Inject constructor(
      * 走 [TransferManager.enqueue] 而不是直接调 `downloadPhoto()`：入队后传输挂在
      * 应用级 scope 上，页面销毁不会掐断它，进度/去重/断点也只有一套口径。
      */
+    suspend fun studioCopy(file: CameraFile, cache: java.io.File): Uri? = withContext(Dispatchers.IO) {
+        if (!file.isPhoto) return@withContext null
+        val dir = java.io.File(cache, "studio-source")
+        dir.mkdirs()
+        val suffix = if (file.fileName.endsWith(".nef", true)) ".nef" else ".jpg"
+        val base = file.fileName.substringBeforeLast('.').replace(Regex("[^a-zA-Z0-9_-]"), "_").take(40)
+        val temp = java.io.File.createTempFile("camera-$base-", suffix, dir)
+        var completed = false
+        try {
+            val downloaded = withContext(kotlinx.coroutines.NonCancellable) { transferManager.downloadPhotoToCache(file, temp) }
+            if (!downloaded) return@withContext null
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            dir.listFiles()?.filter { it != temp && it.lastModified() < System.currentTimeMillis() - 86_400_000L }
+                ?.forEach { it.delete() }
+            completed = true
+            Uri.fromFile(temp)
+        } finally {
+            if (!completed) temp.delete()
+        }
+    }
+
     fun downloadPhoto(file: CameraFile) {
         if (!transferManager.hasActiveSession()) {
             _message.value = "相机未连接，无法下载"

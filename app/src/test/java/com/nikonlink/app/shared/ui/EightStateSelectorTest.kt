@@ -1,5 +1,6 @@
 package com.nikonlink.app.shared.ui
 
+import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.StateListDrawable
 import android.util.StateSet
@@ -26,7 +27,7 @@ import org.robolectric.annotation.Config
  * 从而证明「不是声称八态、而是每态真的有样式」。collapse 任意两态到同一 item 会立刻红。
  *
  * 覆盖两条通道：
- *  · selector 层 = default / hover / active（叠层 scrim）/ focus（2dp 换色描边）
+ *  · selector 层 = default / hover / active（单层预混实色）/ focus（2dp 换色描边）
  *  · ControlStates 层 = disabled（三通道）/ loading（预留终态宽度）
  * active 的按压缩放通道由全局 PressEffect 承担，不在本单测范围（动画）。
  */
@@ -93,10 +94,42 @@ class EightStateSelectorTest {
     }
 
     @Test
-    fun `active 态是叠层 scrim 而非换实底`() {
-        // primary/chip 底色随主题翻转，压深会撞纯 #000，故 hover/active 用半透明 scrim 叠层。
-        val act = resolve(R.drawable.bg_cta_primary, active)
-        assertTrue("active 必须是叠层（layer-list）以叠加 scrim", act is LayerDrawable)
+    fun `active 是单层预混实色而非叠层 scrim P0 圆角脏边决定的回归护栏`() {
+        // P0 实测决定（见 res/drawable/bg_cta_primary.xml 头注释）：pressed/hovered 原先是
+        // 「底色 + 半透明 scrim」两层 layer-list，叠绘在圆角处留下 1px 脏边，逐像素验证后改成
+        // 「单层 <shape> + 预混实色」。本用例是这个决定的回归护栏，不是「不崩就算过」：
+        //   1) 任一态退回 LayerDrawable 立刻红；
+        //   2) 每态必须真的设置了实色，且 active/hover 用的是各自的预混令牌、与 default 不同。
+        val selector = ContextCompat.getDrawable(ctx, R.drawable.bg_cta_primary) as StateListDrawable
+
+        fun fillColorOf(stateSet: IntArray, name: String): Int {
+            selector.state = stateSet
+            val perState = selector.current
+            assertNotNull("$name 不可为空", perState)
+            assertFalse(
+                "$name 不得是 layer-list 叠层（P0 已改单层实色，圆角 1px 脏边会回归）",
+                perState is LayerDrawable,
+            )
+            assertTrue("$name 必须是单层 <shape>", perState is GradientDrawable)
+            val solid = (perState as GradientDrawable).color
+            assertNotNull("$name 必须设置实色填充", solid)
+            return solid!!.defaultColor
+        }
+
+        // 四态全部只能是单层 shape：default / pressed(=active) / hovered / disabled
+        val def = fillColorOf(enabledOnly, "default")
+        val act = fillColorOf(active, "active(pressed)")
+        val hov = fillColorOf(hover, "hover")
+        val dis = fillColorOf(disabled, "disabled")
+
+        // 状态可见性仍未丢：active / hover 用各自的预混实色令牌，且与 default 不同
+        val activeColor = ContextCompat.getColor(ctx, R.color.state_active_primary).toLong()
+        val hoverColor = ContextCompat.getColor(ctx, R.color.state_hover_primary).toLong()
+        val primaryColor = ContextCompat.getColor(ctx, R.color.primary).toLong()
+        assertEquals("active 必须用 state_active_primary 预混实色", activeColor, act.toLong())
+        assertTrue("active 填充色必须区别于 default（按下可见）", act != def)
+        assertEquals("hover 必须用 state_hover_primary 预混实色", hoverColor, hov.toLong())
+        assertEquals("disabled 用 primary 实色", primaryColor, dis.toLong())
     }
 
     // ---------------- ControlStates：disabled 三通道 + loading 预留宽度 ----------------

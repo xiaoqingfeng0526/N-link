@@ -34,19 +34,9 @@ enum class FailReason(val message: String, val offerReleasePage: Boolean) {
     PARSE("检查更新失败，请稍后再试", true)
 }
 
-/**
- * 夸克网盘下载链接（PRD「夸克网盘更新通道」§3：每版本新分享）。
- * [url]/[code] 来自 Release body 固定标记（发版流程写入），[versionLabel] 为当时的版本名。
- */
-data class QuarkLink(
-    val url: String,
-    val code: String?,
-    val versionLabel: String?
-)
-
 /** 检查结果：`Failed` 一律代表「没查出来」，调用方不得据此提示有更新 */
 sealed class UpdateResult {
-    /** 已是最新（含：latest 是 prerelease/draft 且未开启预览） */
+    /** 已是最新 */
     object UpToDate : UpdateResult()
 
     /**
@@ -63,14 +53,6 @@ sealed class UpdateResult {
         val versionUnknown: Boolean = false,
         val publishedAtLabel: String? = null,
         val releaseUrl: String? = null,
-        /** 夸克网盘下载链接（Release body 固定标记解析结果，无标记为 null） */
-        val quarkUrl: String? = null,
-        /** 夸克提取码（与 [quarkUrl] 同源，无标记为 null） */
-        val quarkCode: String? = null,
-        /** 百度网盘下载链接（统一网盘镜像解析结果，无标记为 null） */
-        val baiduUrl: String? = null,
-        /** 百度提取码（内嵌于 ?pwd=，无标记为 null） */
-        val baiduCode: String? = null,
         /** 发布页声明的 APK SHA-256（body 标记，无标记为 null；只展示，不下载校验） */
         val sha256: String? = null,
         /** 强制更新（body 标记，无标记为 false）；为真时弹窗不可取消、隐藏「稍后」 */
@@ -83,7 +65,7 @@ sealed class UpdateResult {
 /**
  * 检查更新（PRD 4.4 S1/S3/S5）
  *
- * - 数据源：GitHub Releases latest 接口，只读公开仓库，无需 token
+ * - 数据源：GitHub Releases 列表 接口，只读公开仓库，无需 token
  * - 全程 [Dispatchers.IO]，连接/读取各 8s 超时，UI 不阻塞
  * - 任一失败路径都返回 [UpdateResult.Failed]，**绝不误报新版本**
  * - 所有行为写 AppEventLogger（phase = update_check），可在「导出日志」中回溯
@@ -98,10 +80,10 @@ class UpdateChecker @Inject constructor(
         private const val TAG = "UpdateChecker"
 
         /** 接口地址集中管理：仓库改名/API 变更只改这一处 */
-        const val RELEASES_API_URL = "https://api.github.com/repos/Wan-1230/N-link/releases/latest"
+        const val RELEASES_API_URL = "https://api.github.com/repos/xiaoqingfeng0526/N-link/releases?per_page=30"
 
         /** 兜底地址：不依赖 API，任何失败路径都保证用户有手动获取更新的通路 */
-        const val RELEASES_PAGE_URL = "https://github.com/Wan-1230/N-link/releases"
+        const val RELEASES_PAGE_URL = "https://github.com/xiaoqingfeng0526/N-link/releases"
 
         private const val CONNECT_TIMEOUT_MS = 8_000
         private const val READ_TIMEOUT_MS = 8_000
@@ -109,45 +91,14 @@ class UpdateChecker @Inject constructor(
         /** 更新说明最长展示长度（PRD AC-1：body 前 500 字） */
         private const val NOTES_MAX_LEN = 500
 
-        /**
-         * Release body 中夸克网盘标记的解析规则（发版流程按固定格式写入）：
-         * `夸克网盘：https://pan.quark.cn/s/xxxx 提取码：xxxx`
-         * 解析不到 / 格式变化都返回 null，不影响主流程。
-         */
-        private val QUARK_URL_REGEX = Regex("https?://pan\\.quark\\.cn/s/[A-Za-z0-9]+")
-        private val QUARK_CODE_REGEX = Regex("提取码[:：\\s]*([A-Za-z0-9]{4})")
-
-        /** 百度网盘链接（与 QUARK_URL_REGEX 同构，配合按行解析）：id 可含 `-` 与 `_`；pwd 内嵌提取码，可选 */
-        private val BAIDU_LINK_REGEX = Regex("""(https://pan\.baidu\.com/s/[\w-]+(\?pwd=[\w]+)?)""")
-
-        /** 网盘链接缓存：GitHub 不可达时设置页网盘入口的离线兜底（夸克/百度共用此 prefs，按 key 区分） */
-        private const val QUARK_PREFS = "update_channel"
-        private const val QUARK_KEY_URL = "quark_url"
-        private const val QUARK_KEY_CODE = "quark_code"
-        private const val QUARK_KEY_VERSION = "quark_version"
-        private const val BAIDU_KEY_URL = "baidu_url"
-        private const val BAIDU_KEY_CODE = "baidu_code"
-        private const val BAIDU_KEY_VERSION = "baidu_version"
+        /** 本仓库使用预发布版分发，跳过草稿及没有 APK 的发布。 */
+        internal fun latestInstallable(raw: String): ReleaseInfo? =
+            Gson().fromJson(raw, Array<ReleaseInfo>::class.java)
+                ?.filter { !it.draft && it.apkDownloadUrl() != null && SemVer.parse(it.tagName) != null }
+                ?.maxByOrNull { requireNotNull(SemVer.parse(it.tagName)) }
     }
 
-    private val gson = Gson()
-
-    /**
-     * 检查最新版本。
-     * @param currentVersion 本地版本号（BuildConfig.VERSION_NAME，可为 `0.1.2-debug`）
-     *
-     * @param includePreRelease 是否把 prerelease/draft 视为可更新版本。
-     *
-     * **恒为 false 是有意设计，不是漏接开关**（2026-08-31 由用户拍板）：
-     * 普通用户只应收到正式版提示，beta 之类的预发布不打扰他们。
-     * PRD 的 AC-11 原文为「默认不提示；打开设置开关后提示」，后半句明确不做，
-     * 所以本参数没有任何调用方传入 —— 保留形参是为了将来若要做内测分发，
-     * 接上一个开关即可，不必动这里的过滤逻辑。
-     *
-     * 注意 GitHub 的 `/releases/latest` **会把 prerelease 一并算入**，
-     * 因此这一层过滤必须在客户端做，不能指望接口。
-     */
-    suspend fun check(currentVersion: String, includePreRelease: Boolean = false): UpdateResult =
+    suspend fun check(currentVersion: String): UpdateResult =
         withContext(Dispatchers.IO) {
             eventLogger.event("update_check", "action" to "start", "current" to currentVersion)
             val startedAt = System.currentTimeMillis()
@@ -159,19 +110,11 @@ class UpdateChecker @Inject constructor(
                 val raw = requestLatestJson()
                     ?: return@runCatching UpdateResult.Failed(FailReason.PARSE)
 
-                val release = parseRelease(raw)
-                    ?: return@runCatching UpdateResult.Failed(FailReason.PARSE)
-
-                if ((release.prerelease || release.draft) && !includePreRelease) {
-                    eventLogger.event(
-                        "update_check",
-                        "action" to "skip_unstable",
-                        "tag" to release.tagName,
-                        "prerelease" to release.prerelease,
-                        "draft" to release.draft
-                    )
-                    return@runCatching UpdateResult.UpToDate
-                }
+                val release = try {
+                    latestInstallable(raw)
+                } catch (_: JsonSyntaxException) {
+                    return@runCatching UpdateResult.Failed(FailReason.PARSE)
+                } ?: return@runCatching UpdateResult.Failed(FailReason.NOT_FOUND)
                 evaluate(release, currentVersion)
             }.getOrElse { e ->
                 Timber.tag(TAG).w(e, "Check update failed")
@@ -231,18 +174,6 @@ class UpdateChecker @Inject constructor(
         }
         val versionLabel = remote?.let { "v$it" } ?: remoteTag.ifEmpty { release.name ?: "新版本" }
 
-        // 夸克通道（PRD §4.1）：从完整 body 解析固定标记，成功即落缓存供离线兜底；
-        // 解析失败只意味着本版本没有网盘链接，绝不动主结果（实现保持 2.0.1 原样不动）
-        val quark = parseQuarkLink(fullBody)?.let { (url, code) ->
-            QuarkLink(url, code, versionLabel).also(::persistQuarkCache)
-        }
-
-        // 百度通道：与夸克并列的国内直连下载入口，解析/缓存规则与夸克同构（照夸克写法新增）
-        val baidu = parseBaiduMirror(fullBody)?.let { (url, code) ->
-            persistBaiduCache(url, code, versionLabel)
-            url to code
-        }
-
         // BK-25：可选标记。不写 → null/false，弹窗与旧版逐字一致。
         val sha256 = UpdateMarker.sha256(fullBody)
         val forceUpdate = UpdateMarker.forceUpdate(fullBody)
@@ -254,80 +185,10 @@ class UpdateChecker @Inject constructor(
             versionUnknown = remote == null,
             publishedAtLabel = release.publishedAt?.let(::formatPublishDate),
             releaseUrl = release.htmlUrl,
-            quarkUrl = quark?.url,
-            quarkCode = quark?.code,
-            baiduUrl = baidu?.first,
-            baiduCode = baidu?.second,
             sha256 = sha256,
             forceUpdate = forceUpdate
         )
     }
-
-    /**
-     * 最近一次缓存的夸克网盘链接。
-     * 检查更新成功解析到标记时写入；GitHub 不可达时设置页夸克入口靠它兜底，无缓存返回 null。
-     */
-    fun cachedQuarkLink(): QuarkLink? = runCatching {
-        val sp = context.getSharedPreferences(QUARK_PREFS, Context.MODE_PRIVATE)
-        val url = sp.getString(QUARK_KEY_URL, null)?.takeIf { it.isNotBlank() } ?: return null
-        QuarkLink(url, sp.getString(QUARK_KEY_CODE, null), sp.getString(QUARK_KEY_VERSION, null))
-    }.getOrNull()
-
-    /** Release body 固定标记 → (链接, 提取码)；无标记返回 null */
-    private fun parseQuarkLink(body: String): Pair<String, String?>? {
-        val url = QUARK_URL_REGEX.find(body)?.value ?: return null
-        val code = QUARK_CODE_REGEX.find(body)?.groupValues?.getOrNull(1)
-        return url to code
-    }
-
-    /** 夸克链接缓存落盘；缓存失败只影响兜底能力，不影响本次更新结果 */
-    private fun persistQuarkCache(link: QuarkLink) {
-        runCatching {
-            context.getSharedPreferences(QUARK_PREFS, Context.MODE_PRIVATE).edit()
-                .putString(QUARK_KEY_URL, link.url)
-                .putString(QUARK_KEY_CODE, link.code)
-                .putString(QUARK_KEY_VERSION, link.versionLabel)
-                .apply()
-        }.onFailure { e -> Timber.tag(TAG).w(e, "Persist quark cache failed") }
-    }
-
-    /**
-     * Release body 标记行 → (链接, 提取码)；无标记返回 null。
-     * 按行解析：只在含「百度网盘」的那一行里找链接，避免与夸克行的提取码互相误匹配。
-     * 链接形如 `https://pan.baidu.com/s/<id>?pwd=<4位>`，id 可含 `-` 与 `_`；
-     * 提取码内嵌 ?pwd=，点击即自动填充，也兼容不带 pwd 的情况。
-     */
-    private fun parseBaiduMirror(body: String): Pair<String, String?>? {
-        for (line in body.lineSequence()) {
-            if (!line.contains("百度网盘")) continue
-            val m = BAIDU_LINK_REGEX.find(line) ?: continue
-            val url = m.groupValues[1]
-            val code = m.groupValues.getOrNull(2)?.removePrefix("?pwd=")
-            return url to code
-        }
-        return null
-    }
-
-    /** 百度链接缓存落盘（与 [persistQuarkCache] 同构）；缓存失败只影响兜底能力 */
-    private fun persistBaiduCache(url: String, code: String?, versionLabel: String?) {
-        runCatching {
-            context.getSharedPreferences(QUARK_PREFS, Context.MODE_PRIVATE).edit()
-                .putString(BAIDU_KEY_URL, url)
-                .putString(BAIDU_KEY_CODE, code)
-                .putString(BAIDU_KEY_VERSION, versionLabel)
-                .apply()
-        }.onFailure { e -> Timber.tag(TAG).w(e, "Persist baidu cache failed") }
-    }
-
-    /**
-     * 最近一次缓存的百度网盘链接（url + 版本标签）。
-     * 与 [cachedQuarkLink] 并列；GitHub 不可达时设置页百度入口靠它兜底，无缓存返回 null。
-     */
-    fun cachedBaiduShare(): Pair<String, String?>? = runCatching {
-        val sp = context.getSharedPreferences(QUARK_PREFS, Context.MODE_PRIVATE)
-        val url = sp.getString(BAIDU_KEY_URL, null)?.takeIf { it.isNotBlank() } ?: return null
-        url to sp.getString(BAIDU_KEY_VERSION, null)
-    }.getOrNull()
 
     /** ISO8601 时间戳 → yyyy-MM-dd（F6 弹窗日期展示；解析失败返回 null 不阻塞更新流程） */
     private fun formatPublishDate(raw: String): String? = runCatching {
@@ -352,14 +213,6 @@ class UpdateChecker @Inject constructor(
             conn.disconnect()
         }
     }
-
-    /** JSON → ReleaseInfo；结构不符预期一律按解析失败处理 */
-    private fun parseRelease(raw: String): ReleaseInfo? = runCatching {
-        gson.fromJson(raw, ReleaseInfo::class.java)?.takeIf { !it.tagName.isNullOrBlank() }
-    }.onFailure { e ->
-        if (e !is JsonSyntaxException) Timber.tag(TAG).w(e, "Parse release failed")
-        else Timber.tag(TAG).w("Release json syntax error: ${e.message}")
-    }.getOrNull()
 
     /** 网络可用性探测：探测本身失败不阻断请求，交由异常路径处理 */
     private fun hasNetwork(): Boolean = runCatching {

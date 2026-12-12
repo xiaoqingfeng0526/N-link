@@ -328,6 +328,13 @@ class UsbPtpManager @Inject constructor(
         if (usbManager.hasPermission(device)) {
             openConnection(device)
         } else {
+            if (detachGraceJob?.isActive == true) {
+                _usbErrorMessage.value = "USB 设备已重新识别，请在设备页点连接确认授权"
+                _usbState.value = UsbConnectionState.PERMISSION_DENIED
+                detachGraceJob?.cancel()
+                detachGraceJob = null
+                return
+            }
             if (permissionDeviceName == device.deviceName) return
             permissionDeviceName = device.deviceName
             _usbState.value = UsbConnectionState.REQUESTING_PERMISSION
@@ -599,9 +606,8 @@ class UsbPtpManager @Inject constructor(
                     revived = true
                     Timber.tag(TAG).i("Camera returned within grace window, reconnecting")
                     eventLogger.event("usb_grace_revived")
+                    requestPermissionAndConnect(device)
                     detachGraceJob = null
-                    if (usbManager.hasPermission(device)) openConnection(device)
-                    else requestPermissionAndConnect(device)
                     break
                 }
             }
@@ -681,8 +687,11 @@ class UsbPtpManager @Inject constructor(
                 if (usbManager.hasPermission(device)) {
                     openConnection(device)
                 } else {
-                    // 权限弹窗已挂起，用户批准后广播路径会继续连接
-                    requestPermissionAndConnect(device)
+                    // A timed retry must not reopen a system permission dialog.
+                    if (permissionDeviceName == null) {
+                        _usbErrorMessage.value = "USB 授权已失效，请在设备页点连接重新授权"
+                        _usbState.value = UsbConnectionState.PERMISSION_DENIED
+                    }
                     return@launch
                 }
                 // openConnection 为异步会话建立；失败会再次 scheduleReconnect 排队
@@ -871,6 +880,14 @@ class UsbPtpManager @Inject constructor(
                     delay(150)
                 }
                 try {
+                    if (operationCode == PtpConstants.OP_GET_DEVICE_PROP_VALUE ||
+                        operationCode == PtpConstants.OP_GET_DEVICE_PROP_DESC) {
+                        // Mode watch and option sheets can disappear mid-read. Finish
+                        // this small response before releasing the shared endpoint.
+                        return@withContext withContext(NonCancellable) {
+                            executeTransactOnce(operationCode, params, dataOut, sink, onProgress, timeoutMs)
+                        }
+                    }
                     return@withContext executeTransactOnce(
                         operationCode, params, dataOut, sink, onProgress, timeoutMs
                     )
@@ -1031,9 +1048,8 @@ class UsbPtpManager @Inject constructor(
         }
 
         val resp = response!!
-        if (resp.isOk || resp.responseCode == PtpConstants.RESPONSE_DEVICE_BUSY) {
-            lastCommandOkAtMs = System.currentTimeMillis()
-        } else {
+        lastCommandOkAtMs = System.currentTimeMillis()
+        if (!resp.isOk && resp.responseCode != PtpConstants.RESPONSE_DEVICE_BUSY) {
             Timber.tag(TAG).w(
                 "transact rejected: op=0x${operationCode.toString(16)} code=0x${resp.responseCode.toString(16)}"
             )
@@ -1308,7 +1324,7 @@ class UsbPtpManager @Inject constructor(
 
     /**
      * RC-12 链路判活：连接着且最近一次命令尝试已得到成功响应。
-     * 有命令在途（attempt > ok）时视为不可信，调用方应回退 WiFi 通道。
+     * 仅用于诊断，不能根据在途请求改换通道。
      */
     fun isAlive(): Boolean {
         if (!isConnected()) return false

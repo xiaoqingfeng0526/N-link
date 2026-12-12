@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  相机待机黑屏（任务 3）。
+
+  整屏纯黑是**省电手段本身**：OLED 上黑像素不发光，所以这里不调屏幕亮度（用户明确不需要），
+  也不放任何图标/进度条。整屏唯一会亮的是那行极暗的等待文案（@color/lv_standby_text）。
+  点屏幕任意位置 = 立即退出待机并尝试重连，因此根布局是 clickable。
+-->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/standbyRoot"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/black"
+    android:clickable="true"
+    android:focusable="true">
+
+    <TextView
+        android:id="@+id/standbyText"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:gravity="center"
+        android:maxLines="2"
+        android:textColor="@color/lv_standby_text"
+        android:textSize="14sp"
+        android:text="@string/standby_waiting" />
+</FrameLayout>

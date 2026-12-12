@@ -6,22 +6,17 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
-import android.view.Gravity
-import android.view.View
-import android.view.ViewGroup
-import android.widget.GridLayout
-import android.widget.TextView
+import androidx.activity.compose.setContent
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.content.ContextCompat
+import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import com.nikonlink.app.MainActivity
-import com.nikonlink.app.R
 import com.nikonlink.app.camera.location.CameraLocationStatus
 import com.nikonlink.app.camera.location.CameraLocationSyncManager
 import com.nikonlink.app.camera.params.CameraInfo
 import com.nikonlink.app.camera.params.CameraParameterManager
 import com.nikonlink.app.camera.params.ShutterCountState
-import com.nikonlink.app.databinding.ActivityCameraDetailBinding
 import com.nikonlink.app.device.ap.ApConnectionService
 import com.nikonlink.app.device.connect.ConnectionManager
 import com.nikonlink.app.device.model.CameraModelCatalog
@@ -34,7 +29,13 @@ import com.nikonlink.app.device.usb.UsbPtpManager
 import com.nikonlink.app.shared.common.AppSettings
 import com.nikonlink.app.shared.ui.NlFeedback
 import com.nikonlink.app.shared.ui.glass.NlGlass
+import com.nikonlink.app.ui.detail.CameraDetailScreen
+import com.nikonlink.app.ui.detail.CameraDetailUiState
+import com.nikonlink.app.ui.detail.CapabilityItemUi
+import com.nikonlink.app.ui.theme.NLinkTheme
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.text.DateFormat
 import java.util.Date
@@ -42,13 +43,7 @@ import java.util.Locale
 import javax.inject.Inject
 
 /**
- * 相机详情页：把散落在设备页/参数轮询里的相机身份、状态与能力收在一处。
- *
- * 参数选取原则：
- * - 只展示**能从当前链路确认**的值，读不到显示「—」，不猜；
- * - 序列号只露后四位（支持排查/保修询问，又不把完整机身标识复制到剪贴板）；
- * - 操作只做低风险项：刷新、固件清单比对、位置立即同步、复制诊断、跳官方下载页；
- * - **不提供固件刷写**——N-Link 不接管相机升级流程。
+ * 相机详情页（P2-2b Compose 迁移：setContent 承载 CameraDetailScreen）。
  */
 @AndroidEntryPoint
 class CameraDetailActivity : AppCompatActivity() {
@@ -74,7 +69,7 @@ class CameraDetailActivity : AppCompatActivity() {
     @Inject
     lateinit var settings: AppSettings
 
-    private lateinit var binding: ActivityCameraDetailBinding
+    private val uiState = MutableStateFlow(CameraDetailUiState())
     private var info = CameraInfo()
     private var metrics = ConnectionMetrics()
     private var connectionState = ConnectionState.DISCONNECTED
@@ -82,23 +77,27 @@ class CameraDetailActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        binding = ActivityCameraDetailBinding.inflate(layoutInflater)
-        setContentView(binding.root)
-
-        binding.btnBack.setOnClickListener { finish() }
-        binding.btnRefresh.setOnClickListener { refreshInfo() }
-        binding.btnCheckFirmware.setOnClickListener { checkFirmware() }
-        binding.btnOfficialFirmware.setOnClickListener { openOfficialDownloadCenter() }
-        binding.btnCopyInfo.setOnClickListener { copyCameraInfo() }
-        binding.btnSyncLocation.setOnClickListener { syncLocationNow() }
-
+        setContent {
+            NLinkTheme {
+                val state by uiState.collectAsStateWithLifecycle()
+                CameraDetailScreen(
+                    state = state,
+                    onBack = { finish() },
+                    onRefresh = { refreshInfo() },
+                    onCheckFirmware = { checkFirmware() },
+                    onOpenOfficialFirmware = { openOfficialDownloadCenter() },
+                    onSyncLocation = { syncLocationNow() },
+                    onCopyInfo = { copyCameraInfo() },
+                )
+            }
+        }
+        render()
         observe()
     }
 
     override fun onResume() {
         super.onResume()
-        // 从系统设置/设置页返回时，位置开关与权限可能已变
-        if (::binding.isInitialized) render()
+        render()
     }
 
     private fun observe() {
@@ -123,15 +122,14 @@ class CameraDetailActivity : AppCompatActivity() {
         lifecycleScope.launch {
             locationSync.status.collect {
                 locationStatus = it
-                renderLocation()
+                render()
             }
         }
     }
 
     private fun render() {
         val connected = isCameraConnected()
-        binding.tvName.text = displayName()
-        binding.tvStatus.text = when {
+        val statusText = when {
             usbPtpManager.isConnected() -> "已连接 · USB 有线"
             apConnection.isConnected() -> "已连接 · Wi-Fi 直连"
             ptpSession.isConnected() && ptpSession.isStaSession -> "已连接 · Wi-Fi STA"
@@ -143,18 +141,7 @@ class CameraDetailActivity : AppCompatActivity() {
             connectionState == ConnectionState.ERROR_WAITING_RETRY -> "连接异常，等待重试"
             else -> "未连接"
         }
-
-        binding.tvModel.text = info.modelName.ifBlank {
-            connectionManager.sessionCameraModel() ?: "—"
-        }
-        binding.tvFirmware.text = info.firmwareVersion.ifBlank { "—" }
-        binding.tvSerial.text = maskSerial(info.serialNumber)
-        binding.tvLens.text = info.lensName.ifBlank { "—" }
-        binding.tvShutter.text = shutterText()
-        binding.tvBattery.text = if (info.batteryLevel >= 0) "${info.batteryLevel}%" else "—"
-        binding.tvStorage.text = storageText()
-
-        binding.tvTransport.text = when {
+        val transport = when {
             usbPtpManager.isConnected() -> "USB 有线"
             apConnection.isConnected() -> "Wi-Fi 直连（相机热点）"
             ptpSession.isConnected() && ptpSession.isStaSession -> "Wi-Fi（相机连路由器）"
@@ -169,35 +156,67 @@ class CameraDetailActivity : AppCompatActivity() {
             }
             else -> "—"
         }
-        binding.tvFrequency.text = if (metrics.wifiFrequencyMhz > 0) {
+        val frequency = if (metrics.wifiFrequencyMhz > 0) {
             "${bandLabel(metrics.wifiFrequencyMhz)} · ${metrics.wifiFrequencyMhz} MHz"
         } else "—"
-        binding.tvBle.text = if (metrics.bleRssi != 0) "${metrics.bleRssi} dBm" else "—"
-        binding.tvDuration.text = formatDuration(metrics.connectionDuration)
-        binding.tvReconnect.text = "${metrics.reconnectCount} 次"
-
+        val ble = if (metrics.bleRssi != 0) "${metrics.bleRssi} dBm" else "—"
         val firmware = info.firmwareVersion
-        binding.tvFirmwareNote.text = buildString {
+        val firmwareNote = buildString {
             append(if (firmware.isBlank()) "未读到相机固件版本。" else "当前固件：$firmware")
             append('\n')
             append(FirmwareCatalog.NOTE)
         }
-        // 固件读不到时仍允许点开检查：会明确告诉你"未读到版本"，比一颗亮着的禁用按钮更可解释
-        binding.btnCheckFirmware.isEnabled = connected
-        binding.btnSyncLocation.visibility =
-            if (settings.cameraLocationEnabled) View.VISIBLE else View.GONE
-        binding.btnSyncLocation.isEnabled = connected
+        val ops = ptpSession.lastSupportedOperations.takeIf { ptpSession.isConnected() }
+        val capabilities = listOf(
+            "实时取景" to listOf(0x9201, 0x9203),
+            "触控对焦" to listOf(0x9205, 0x90C1),
+            "位置写入" to listOf(PtpConstants.OP_NIKON_UPDATE_LOCATION),
+            "短片录制" to listOf(0x920A, 0x920B),
+            "主机注册" to listOf(0x952B, 0x935A),
+            "存储访问" to listOf(0x1004, 0x1007),
+        ).map { (label, required) ->
+            CapabilityItemUi(
+                label = label,
+                supported = ops?.let { set -> required.all { it in set } },
+            )
+        }
+        val capabilityNote = if (ops == null) {
+            "当前连接没有读到 Wi-Fi 能力表（USB / AP 连接可能如此），能力显示为未知。"
+        } else {
+            "能力表来自本次 Wi-Fi 会话的 GetDeviceInfo。"
+        }
 
-        renderCapabilities()
-        renderLocation()
+        uiState.update { current ->
+            current.copy(
+                displayName = displayName(),
+                statusText = statusText,
+                isConnected = connected,
+                model = info.modelName.ifBlank { connectionManager.sessionCameraModel() ?: "—" },
+                firmware = firmware.ifBlank { "—" },
+                serial = maskSerial(info.serialNumber),
+                lens = info.lensName.ifBlank { "—" },
+                shutter = shutterText(),
+                battery = if (info.batteryLevel >= 0) "${info.batteryLevel}%" else "—",
+                storage = storageText(),
+                transport = transport,
+                frequency = frequency,
+                ble = ble,
+                duration = formatDuration(metrics.connectionDuration),
+                reconnectCount = "${metrics.reconnectCount} 次",
+                firmwareNote = firmwareNote,
+                locationStatusText = formatLocationStatus(),
+                showSyncLocationButton = settings.cameraLocationEnabled,
+                capabilities = capabilities,
+                capabilityNote = capabilityNote,
+            )
+        }
     }
 
-    private fun renderLocation() {
+    private fun formatLocationStatus(): String {
         if (!settings.cameraLocationEnabled) {
-            binding.tvLocationStatus.text = "未开启。可在「设置 → 位置与隐私」中开启。"
-            return
+            return "未开启。可在「设置 → 位置与隐私」中开启。"
         }
-        binding.tvLocationStatus.text = when (val status = locationStatus) {
+        return when (val status = locationStatus) {
             CameraLocationStatus.Off -> "当前未开启"
             CameraLocationStatus.PermissionMissing -> "缺少定位权限"
             CameraLocationStatus.LocationServiceDisabled -> "系统定位未开启"
@@ -217,67 +236,13 @@ class CameraDetailActivity : AppCompatActivity() {
         }
     }
 
-    private fun renderCapabilities() {
-        val grid = binding.capabilityGrid
-        grid.removeAllViews()
-        grid.columnCount = 2
-        val ops = ptpSession.lastSupportedOperations.takeIf { ptpSession.isConnected() }
-        data class Capability(val label: String, val required: List<Int>)
-
-        val capabilities = listOf(
-            Capability("实时取景", listOf(0x9201, 0x9203)),
-            Capability("触控对焦", listOf(0x9205, 0x90C1)),
-            Capability("位置写入", listOf(PtpConstants.OP_NIKON_UPDATE_LOCATION)),
-            Capability("短片录制", listOf(0x920A, 0x920B)),
-            Capability("主机注册", listOf(0x952B, 0x935A)),
-            Capability("存储访问", listOf(0x1004, 0x1007))
-        )
-        capabilities.forEach { capability ->
-            val supported = ops?.let { set -> capability.required.all { it in set } }
-            val chip = TextView(this).apply {
-                text = when (supported) {
-                    true -> "✓ ${capability.label}"
-                    false -> "— ${capability.label}"
-                    null -> "? ${capability.label}"
-                }
-                gravity = Gravity.CENTER
-                setTextColor(
-                    ContextCompat.getColor(
-                        this@CameraDetailActivity,
-                        when (supported) {
-                            true -> R.color.text_primary
-                            else -> R.color.text_tertiary
-                        }
-                    )
-                )
-                textSize = 12f
-                background = ContextCompat.getDrawable(
-                    this@CameraDetailActivity,
-                    R.drawable.bg_chip
-                )
-            }
-            val lp = GridLayout.LayoutParams().apply {
-                width = 0
-                height = dp(36)
-                columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f)
-                setMargins(dp(4), dp(4), dp(4), dp(4))
-            }
-            grid.addView(chip, lp)
-        }
-        binding.tvCapabilityNote.text = if (ops == null) {
-            "当前连接没有读到 Wi-Fi 能力表（USB / AP 连接可能如此），能力显示为未知。"
-        } else {
-            "能力表来自本次 Wi-Fi 会话的 GetDeviceInfo。"
-        }
-    }
-
     private fun refreshInfo() {
-        binding.btnRefresh.isEnabled = false
+        uiState.update { it.copy(refreshing = true) }
         lifecycleScope.launch {
             runCatching { params.refreshCameraInfoNow() }
                 .onFailure { NlFeedback.show(this@CameraDetailActivity, "刷新失败：${it.message ?: "未知原因"}") }
+            uiState.update { it.copy(refreshing = false) }
             render()
-            binding.btnRefresh.isEnabled = true
         }
     }
 
@@ -325,17 +290,16 @@ class CameraDetailActivity : AppCompatActivity() {
                 .show()
             return
         }
-        binding.btnSyncLocation.isEnabled = false
+        uiState.update { it.copy(syncingLocation = true) }
         lifecycleScope.launch {
             val result = locationSync.syncNow()
-            renderLocation()
-            binding.btnSyncLocation.isEnabled = isCameraConnected()
+            uiState.update { it.copy(syncingLocation = false) }
+            render()
             when (result) {
                 is CameraLocationStatus.Synced -> NlFeedback.show(this@CameraDetailActivity, "已把当前位置写入相机")
                 CameraLocationStatus.WaitingForCamera ->
                     NlFeedback.show(this@CameraDetailActivity, "相机未连接，无法写入位置")
-                CameraLocationStatus.PermissionMissing ->
-                    showPermissionDialog()
+                CameraLocationStatus.PermissionMissing -> showPermissionDialog()
                 CameraLocationStatus.LocationServiceDisabled -> showLocationServiceDialog()
                 CameraLocationStatus.Unsupported ->
                     NlFeedback.show(this@CameraDetailActivity, "当前相机/连接方式不支持位置写入", long = true)
@@ -347,21 +311,22 @@ class CameraDetailActivity : AppCompatActivity() {
     }
 
     private fun copyCameraInfo() {
+        val st = uiState.value
         val text = buildString {
             appendLine("N-Link 相机信息")
-            appendLine("型号：${info.modelName.ifBlank { "—" }}")
-            appendLine("固件：${info.firmwareVersion.ifBlank { "—" }}")
-            appendLine("序列号：${maskSerial(info.serialNumber)}")
-            appendLine("连接：${binding.tvTransport.text}")
-            appendLine("频段：${binding.tvFrequency.text}")
-            appendLine("蓝牙：${binding.tvBle.text}")
-            appendLine("本次时长：${binding.tvDuration.text}")
-            appendLine("重连：${binding.tvReconnect.text}")
-            appendLine("电池：${binding.tvBattery.text}")
-            appendLine("存储：${binding.tvStorage.text}")
-            appendLine("镜头：${binding.tvLens.text}")
-            appendLine("快门：${binding.tvShutter.text}")
-            appendLine("位置同步：${binding.tvLocationStatus.text.toString().replace('\n', ' ')}")
+            appendLine("型号：${st.model}")
+            appendLine("固件：${st.firmware}")
+            appendLine("序列号：${st.serial}")
+            appendLine("连接：${st.transport}")
+            appendLine("频段：${st.frequency}")
+            appendLine("蓝牙：${st.ble}")
+            appendLine("本次时长：${st.duration}")
+            appendLine("重连：${st.reconnectCount}")
+            appendLine("电池：${st.battery}")
+            appendLine("存储：${st.storage}")
+            appendLine("镜头：${st.lens}")
+            appendLine("快门：${st.shutter}")
+            appendLine("位置同步：${st.locationStatusText.replace('\n', ' ')}")
         }.trimEnd()
         val clipboard = getSystemService(ClipboardManager::class.java)
         clipboard?.setPrimaryClip(ClipData.newPlainText("N-Link 相机信息", text))
@@ -376,7 +341,7 @@ class CameraDetailActivity : AppCompatActivity() {
                 startActivity(
                     Intent(
                         Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                        Uri.fromParts("package", packageName, null)
+                        Uri.fromParts("package", packageName, null),
                     )
                 )
             }
@@ -459,6 +424,4 @@ class CameraDetailActivity : AppCompatActivity() {
     }
 
     private fun bandLabel(freqMhz: Int): String = if (freqMhz >= 5000) "5 GHz" else "2.4 GHz"
-
-    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 }

@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.*
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import timber.log.Timber
+import kotlinx.coroutines.sync.withLock
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.io.File
@@ -1041,8 +1042,18 @@ class CameraParameterManager @Inject constructor(
         }
     }
 
-    private suspend fun readIso() {
-        val data = readDeviceProp(PtpConstants.PROP_EXPOSURE_INDEX) ?: return
+    private val isoMutex = kotlinx.coroutines.sync.Mutex()
+    private suspend fun autoIso(): Int? = readDeviceProp(PtpConstants.PROP_NIKON_ISO_AUTO)
+        ?.singleOrNull()?.toInt()?.takeIf { it == 0 || it == 1 }
+
+    private suspend fun readIso() = isoMutex.withLock { refreshIso() }
+
+    private suspend fun refreshIso(): Int? {
+        if (autoIso() == 1) {
+            _iso.value = _iso.value.copy(currentValue = "自动", rawValue = IsoCatalog.AUTO_ISO_RAW)
+            return IsoCatalog.AUTO_ISO_RAW
+        }
+        val data = readDeviceProp(PtpConstants.PROP_EXPOSURE_INDEX) ?: return null
         if (data.size >= 2) {
             val value = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN).short.toInt() and 0xFFFF
             val display = when {
@@ -1054,7 +1065,9 @@ class CameraParameterManager @Inject constructor(
                 currentValue = display,
                 rawValue = value
             )
+            return value
         }
+        return null
     }
 
     private suspend fun readEvCompensation() {
@@ -1323,13 +1336,26 @@ class CameraParameterManager @Inject constructor(
     /**
      * 设置 ISO
      */
-    suspend fun setIso(isoValue: Int): Boolean {
-        if (_paramsLocked.value) return false
-        val data = ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN)
-            .putShort(isoValue.toShort()).array()
-        val success = writeDeviceProp(PtpConstants.PROP_EXPOSURE_INDEX, data)
-        if (success) readIso()
-        return success
+    suspend fun setIso(isoValue: Int): Boolean = isoMutex.withLock {
+        if (_paramsLocked.value || isoValue !in 1..0xffff) return@withLock false
+        val auto = autoIso()
+        val targetAuto = isoValue == IsoCatalog.AUTO_ISO_RAW
+        val changed = auto != null && (auto == 1) != targetAuto
+        if (changed && !writeDeviceProp(PtpConstants.PROP_NIKON_ISO_AUTO,
+                byteArrayOf(if (targetAuto) 1 else 0))) return@withLock false
+        if (!targetAuto || auto == null) {
+            val data = ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN).putShort(isoValue.toShort()).array()
+            if (!writeDeviceProp(PtpConstants.PROP_EXPOSURE_INDEX, data)) {
+                if (changed) writeDeviceProp(PtpConstants.PROP_NIKON_ISO_AUTO, byteArrayOf(1))
+                refreshIso()
+                return@withLock false
+            }
+        }
+        repeat(3) { attempt ->
+            if (attempt > 0) kotlinx.coroutines.delay(90L)
+            if (refreshIso() == isoValue) return@withLock true
+        }
+        false
     }
 
     /**

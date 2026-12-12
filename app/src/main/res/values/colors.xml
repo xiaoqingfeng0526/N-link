@@ -34,54 +34,56 @@
     <!-- 背景层：页面退后（ramp 50），卡片浮起（近白），内嵌面下沉（ramp 100/200）。
          page 与 background 同值：page 是历史遗留 token，全工程 0 引用，保留只为
          values-night 的成对军规；实际取色一律走 background。 -->
-    <color name="page">#F7F7F6</color>
-    <color name="background">#F7F7F6</color>
-    <color name="surface">#FCFCFB</color>
-    <color name="surface_variant">#EFEFEE</color>
-    <color name="panel_2">#EFEFEE</color>
+    <color name="page">#F1F2F4</color>
+    <color name="background">#F1F2F4</color>
+    <color name="surface">#FFFFFF</color>
+    <color name="surface_variant">#E9EBEF</color>
+    <color name="panel_2">#E9EBEF</color>
     <!-- 边框改 alpha hairline（product-palettes.md:21-48 要求 3–8% ALPHA，禁硬灰 hex）。
          选值经过实算，不是随手取整：
            divider 8% 黑叠白 = #EBEBEB，与原硬编码值**像素级一致**；
            outline 10% 黑叠白 = #E5E5E5，原值 #E4E4E4，肉眼无差。
          换成 alpha 的收益不在白卡上（那里视觉不变），而在 variant/chip 等有色表面上——
          同一支 border 坐在 page 与 panel_2 上都成立，硬灰 hex 做不到这点。 -->
-    <color name="outline">#1A000000</color>
-    <color name="divider">#14000000</color>
+    <color name="outline">#CDD1D9</color>
+    <color name="divider">#CDD1D9</color>
+    <color name="border_strong">#BFC4CD</color>
 
     <!-- 对比卡片（日间=近黑底白字；夜间=近白底黑字）。
          不用纯 #000000：craft floor 要求每个中性色都向品牌色相偏一点。 -->
-    <color name="dark_card">#171716</color>
-    <color name="dark_card_inner">#1F1F1E</color>
-    <color name="dark_card_surface">#2A2A28</color>
-    <color name="on_dark_card">#FCFCFB</color>
-    <color name="on_dark_card_variant">#9D9D99</color>
+    <color name="dark_card">#15171A</color>
+    <color name="dark_card_inner">#1F242B</color>
+    <color name="dark_card_surface">#272D35</color>
+    <color name="on_dark_card">#F5F6F8</color>
+    <color name="on_dark_card_variant">#A3A9B3</color>
 
     <!-- 文字层：三级墨（ramp 950 / 700 / 600）。
          三级不用 500：#777773 在卡片上 4.38:1，正文差 0.12 不达标；600 档 6.54:1 稳过。 -->
-    <color name="text_primary">#171716</color>
-    <color name="text_secondary">#4A4A47</color>
-    <color name="text_tertiary">#5C5C59</color>
-    <color name="on_background">#171716</color>
-    <color name="on_surface">#171716</color>
-    <color name="on_surface_variant">#5C5C59</color>
+    <color name="text_primary">#15171A</color>
+    <color name="text_secondary">#555B65</color>
+    <color name="text_tertiary">#626975</color>
+    <color name="text_disabled">#A3A9B3</color>
+    <color name="on_background">#15171A</color>
+    <color name="on_surface">#15171A</color>
+    <color name="on_surface_variant">#555B65</color>
 
     <!-- 组件层：主按钮/选中态近黑填充（ramp 950） -->
-    <color name="primary">#171716</color>
-    <color name="primary_variant">#1F1F1E</color>
-    <color name="accent">#171716</color>
-    <color name="accent_soft">#EFEFEE</color>
-    <color name="on_primary">#FCFCFB</color>
+    <color name="primary">#15171A</color>
+    <color name="primary_variant">#1F242B</color>
+    <color name="accent">#15171A</color>
+    <color name="accent_soft">#E9EBEF</color>
+    <color name="on_primary">#F5F6F8</color>
 
-    <color name="secondary">#262625</color>
-    <color name="secondary_variant">#373736</color>
-    <color name="on_secondary">#FCFCFB</color>
+    <color name="secondary">#555B65</color>
+    <color name="secondary_variant">#626975</color>
+    <color name="on_secondary">#FFFFFF</color>
 
     <!-- 状态色：仅灰度表达（规范：除下方品牌强调色外不引入彩色）。
          disconnected 从 #BFBFBF(1.84:1) 提到 #777773(4.19:1)——原值在白底上几乎看不见，
          一个读不出来的状态指示灯等于没有指示灯。 -->
-    <color name="status_disconnected">#777773</color>
-    <color name="ble_indicator">#4A4A47</color>
-    <color name="wifi_indicator">#171716</color>
+    <color name="status_disconnected">#626975</color>
+    <color name="ble_indicator">#555B65</color>
+    <color name="wifi_indicator">#15171A</color>
 
     <!-- ══════════════════════════════════════════════════════════════════
          v2.6.5 品牌强调色（尼康黄）—— **唯一** 的彩色，且**只允许**用在两处：
@@ -101,13 +103,22 @@
          ══════════════════════════════════════════════════════════════════ -->
     <color name="nikon_yellow">#FFE100</color>
     <!-- 黄底上的文字/图标：必须用近黑，白字在黄底上实测仅 1.31:1 -->
-    <color name="on_nikon_yellow">#171716</color>
+    <color name="on_nikon_yellow">#17181A</color>
     <!-- 连接状态指示灯·已连接。黄点在深色各面实测 8.18–13.69:1，均 ≥3:1 -->
     <color name="status_connected">#FFE100</color>
+    <!-- P0 新增：品牌黄按压/描边 + 语义状态色 + 带色相阴影基色 -->
+    <color name="accent_pressed">#EFD100</color>
+    <color name="accent_edge">#9A8600</color>
+    <color name="state_success">#1B7F3B</color>
+    <color name="state_warning">#9A6200</color>
+    <color name="state_danger">#C0392B</color>
+    <color name="on_error">#FFFFFF</color>
+    <color name="state_info">#1565C0</color>
+    <color name="shadow_tint">#1A1D24</color>
 
     <!-- 点击反馈 / 遮罩。chip 是最深的内嵌面（ramp 200），
          与 variant(100) 保持一档差，用于 switch OFF 轨道 / chip 底 / 骨架屏。 -->
-    <color name="chip_unselected">#E2E2E0</color>
+    <color name="chip_unselected">#DDE0E6</color>
 
     <!-- ══════════════════════════════════════════════════════════════════
          v2.8 交互八状态（finesse component-scope §3）—— 唯一硬门禁：可交互组件
@@ -125,18 +136,17 @@
            · chip 族（bg_chip）：日间底浅→压深，夜间底深→提亮；
            · light 族（bg_lv_action，恒白无夜间翻转）：恒压深。
          这样同一枚控件在日/夜间按压方向都正确。 -->
-    <!-- light 族：恒压深（白底控件，lv_* 恒白豁免） -->
-    <color name="state_hover_light">#0A000000</color>
-    <color name="state_active_light">#14000000</color>
-    <!-- chip 族：日间压深 / 夜间提亮 -->
-    <color name="state_hover_chip">#0A000000</color>
-    <color name="state_active_chip">#14000000</color>
-    <!-- primary 族：日间提亮 / 夜间压深 -->
-    <color name="state_hover_primary">#14FFFFFF</color>
-    <color name="state_active_primary">#0AFFFFFF</color>
-    <!-- 焦点环：≥3:1 压过相邻表面。取 mid-neutral（ramp 600）——
-         既压过浅底 #F7F7F6（6.5:1）又从近黑按钮上分离；不作文字/细线用。 -->
-    <color name="focus_ring">#5C5C59</color>
+    <!-- light 族：预混实色（白底控件，lv_* 恒白豁免） -->
+    <color name="state_hover_light">#F6F6F7</color>
+    <color name="state_active_light">#F1F1F2</color>
+    <!-- chip 族：预混实色（日间压深 / 夜间提亮） -->
+    <color name="state_hover_chip">#D7DAE0</color>
+    <color name="state_active_chip">#D2D5DA</color>
+    <!-- primary 族：预混实色（日间提亮 / 夜间压深） -->
+    <color name="state_hover_primary">#232528</color>
+    <color name="state_active_primary">#2A2C2F</color>
+    <!-- 焦点环：≥3:1 压过相邻表面 -->
+    <color name="focus_ring">#555B65</color>
 
     <!-- ══════════════════════════════════════════════════════════════════
          v2.7 连接英雄图（drawable/ic_camera_hero.xml）专用色板。
@@ -164,8 +174,8 @@
     <!-- Switch 开关：OFF 轨道中性灰（深浅色主题均可见），滑块近白内嵌。
          轨道从 #8F8F8F 提到 #777773：OFF 态是可交互组件，WCAG 1.4.11 要求 ≥3:1，
          原值在浅色卡片上不足。 -->
-    <color name="switch_track_off">#777773</color>
-    <color name="switch_thumb_off">#FCFCFB</color>
+    <color name="switch_track_off">#DDE0E6</color>
+    <color name="switch_thumb_off">#FFFFFF</color>
 
     <!-- Live View 专用 -->
     <color name="liveview_scrim">#99000000</color>
@@ -229,10 +239,12 @@
     <color name="photo_scrim_track">#44FFFFFF</color>
 
     <!-- 底部导航：背景与页面底色一致（dock 不切开页面） -->
-    <color name="nav_background">#F7F7F6</color>
+    <color name="nav_background">#F1F2F4</color>
     <!-- 选中项背后的胶囊：玻璃 dock 上用轻微下沉的暗色，实体 dock 上同样成立。
          已是 alpha 值，符合规范。 -->
-    <color name="nav_selected_bg">#14000000</color>
-    <color name="nav_active_icon">#171716</color>
-    <color name="nav_inactive_icon">#777773</color>
+    <color name="nav_selected_bg">#DDE0E6</color>
+    <color name="nav_active_icon">#15171A</color>
+    <color name="nav_inactive_icon">#626975</color>
+    <!-- 待机黑屏上的那一行字：纯黑底上约 20% 白，暗到几乎不发光（OLED 省电），但仍可读 -->
+    <color name="lv_standby_text">#33FFFFFF</color>
 </resources>

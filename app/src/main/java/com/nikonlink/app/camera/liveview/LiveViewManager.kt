@@ -5,9 +5,12 @@ import com.nikonlink.app.device.ptp.PtpConstants
 import com.nikonlink.app.device.ptp.PtpSessionManager
 import com.nikonlink.app.device.usb.UsbPtpManager
 import com.nikonlink.app.shared.common.AppEventLogger
+import com.nikonlink.app.shared.common.AppSettings
 import com.nikonlink.app.shared.metrics.BaselineMetrics
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import timber.log.Timber
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -37,41 +40,24 @@ class LiveViewManager @Inject constructor(
     private val apLinkLocks: com.nikonlink.app.device.ap.ApLinkLocks,
     private val connFlags: com.nikonlink.app.device.connect.ConnFlags,
     private val eventLogger: AppEventLogger,
-    private val baselineMetrics: BaselineMetrics
+    private val baselineMetrics: BaselineMetrics,
+    private val appSettings: AppSettings,
+    /** 错误文案全部走 strings.xml（任务 5）：这是唯一拿到 Context 的正当用途。 */
+    @dagger.hilt.android.qualifiers.ApplicationContext
+    private val context: android.content.Context,
 ) {
     companion object {
         private const val TAG = "LiveViewMgr"
 
-        /** ~15fps，预留保活通道余量防断联；也是 FR-01 掉帧率的判定阈值（同源，勿在此处改数值）。 */
-        private const val FRAME_INTERVAL_MS = BaselineMetrics.LV_TARGET_INTERVAL_MS
-
         /**
-         * AP 通道的帧间隔：**连续拉取**（2026-10-19）。
+         * 取帧节奏（帧间隔 / 重复帧去重 / 统计口径）全部下沉到 [LiveViewFramePacing] ——
+         * 那里是单一真源，能被纯 JVM 单测钉住；本类只负责「读当前档位 → 问它要间隔 → delay」。
          *
-         * 2026-10-19 真机日志（Z50II + vivo V2509A，v3.3.2）的硬数据：
-         * AP 监看 80 轮 / 22.8s ≈ **3.5fps**，但 `late`（单轮取帧 ≥66ms）只占 61% ——
-         * 也就是**有 39% 的轮次能在 66ms 内拿到帧**。带宽不够会是「每轮都慢」，
-         * 不会一半快一半慢；这种抖动是**手机 Wi-Fi 省电（PS-Poll）**的典型形态：
-         * 我们每取一帧就空等 66ms，空口一闲，驱动就进省电，
-         * 下一帧的请求要等下一个 DTIM 才被发出去，白吃 100~300ms。
-         *
-         * 参考实现（用户指定的开源项目）取的正是连续拉取：`delay(frame == null ? 100 : 10)`。
-         * 这里按同一思路把 AP 的空档压到 8ms：链路持续有流量，射频不进省电，
-         * 帧率就回到相机实际出帧能力上。相机回重复帧时由 [isSameFrame] 挡掉，
-         * 不会因为拉得快而多做解码。
-         *
-         * 只作用于 AP；STA / USB 仍走 66ms 档（它们的帧率受产品口径约束，见指标口径文档）。
+         * 历史：AP 通道 2026-10-19 就已改成连续拉取（有帧 8ms / 空帧 100ms，见
+         * [LiveViewFramePacing.FRAME_GAP_MS] 与 [LiveViewFramePacing.EMPTY_FRAME_INTERVAL_MS]
+         * 里的真机数据），USB 一直漏在 66ms 档 —— 现在由设置项「取景帧率」两档
+         * （15 省电 = 66ms / 30 流畅 = 连续拉取）决定 USB 走哪一档。
          */
-        private const val AP_FRAME_INTERVAL_MS = 8L
-
-        /**
-         * AP 侧**没拿到帧**时的退避档（对齐参考实现 `delay(frame == null ? 100 : 10)` 的后半句）。
-         *
-         * 2026-10-19 那轮只落地了「拿到帧 8ms」，没落地「拿不到退到 100ms」，
-         * 于是相机忙碌（0x2019 DeviceBusy / 0xA004）或本轮无新帧时，我们按 8ms 猛敲 0x9203：
-         * 每敲一次就占一格命令串行锁，把真正出帧的那一轮往后挤，表现就是画面持续顿挫。
-         */
-        private const val AP_EMPTY_FRAME_INTERVAL_MS = 100L
         private const val MAX_CONSECUTIVE_ERRORS = 5
 
         /**
@@ -91,6 +77,9 @@ class LiveViewManager @Inject constructor(
 
         /** RC-9：StartLiveView 成功后等待相机完成切换（实测 ~250ms）再验帧 */
         private const val LV_START_SETTLE_MS = 300L
+
+        /** 页面回到前台时那次自动恢复：首次失败后隔多久再试一次 */
+        private const val HOST_RESUME_RETRY_DELAY_MS = 600L
 
         /** RC-10：最多重试轮数，每轮都重发 0x9201 */
         private const val MAX_START_ATTEMPTS = 6
@@ -136,14 +125,27 @@ class LiveViewManager @Inject constructor(
     /** 本轮监看已用掉的就地重启次数，startLiveView 时清零 */
     private var restartCount = 0
 
+    // The camera that received Start must also receive the frame requests and End.
+    @Volatile private var sessionChannel: LvChannel? = null
+
     /**
-     * 进行中的异步停止作业（0x9202 EndLiveView）。
-     * stopLiveView 是 fire-and-forget，而 startLiveView 由另一协程发起——
-     * kotlin Mutex 互斥但不保证 FIFO，End 可能晚于 Start 才到相机：
-     * 相机先收到 Start（已在监看中）再收到 End（把监看关了），随后帧循环
-     * 全部取帧失败 → 全屏后画面异常。startLiveView 必须 join 该作业再启动。
+     * 启动串行化锁。
+     *
+     * `startLiveView` 的幂等短路只看 RUNNING：遥控页与全屏页各持一个
+     * `LiveViewViewModel`，两边同时发起启动时，第二个调用会看到 STARTING 而不是 RUNNING，
+     * 于是并发再走一遍 `0x9201`（甚至夹着一次 `0x9202`）——相机侧会话被打成半死，
+     * 帧循环随即全线取帧失败。串行化后，第二个调用只会看到第一个的结果。
      */
-    private var stopJob: Job? = null
+    private val startMutex = Mutex()
+
+    /**
+     * 用户主动点了「停止监看」。
+     *
+     * 与页面被动停流（切 tab、宿主全部退出）区分开：只有用户自己停的，
+     * 页面回来时才不该自动把画面拉起来（见 [resumeAfterHostReturn]）。
+     */
+    @Volatile
+    private var userStopped = false
 
     /**
      * 帧错误宽限期截止时间（epoch ms）。
@@ -295,19 +297,28 @@ class LiveViewManager @Inject constructor(
     /** 当前登记的宿主（诊断/测试用） */
     fun activeHosts(): List<String> = hostRegistry.snapshot()
 
+    private val tabIdle = MutableStateFlow(false)
+
+    internal fun setTabIdle(idle: Boolean) {
+        if (tabIdle.compareAndSet(!idle, idle)) {
+            eventLogger.event("lv_tab", "idle" to idle, "fps" to _fps.value)
+            Timber.tag(TAG).i("Tab idle=%s, previous fps=%d", idle, _fps.value)
+        }
+    }
+
     private val wifiChannel: LvChannel = WifiLvChannel(ptpSession)
     private val usbChannel: LvChannel = UsbLvChannel(usbPtpManager)
     private val apChannel: LvChannel = ApLvChannel(apConnection)
 
-    /**
-     * 当前活跃通道：USB 在线且链路判活优先，其次 AP 直连会话，最后 WiFi(PTP/IP)。
-     * 避免相机假在线（TCP 在但命令无响应）时把命令打进黑洞。
-     */
-    private fun lv(): LvChannel = when {
-        usbPtpManager.isConnected() && usbPtpManager.isAlive() -> usbChannel
+    // A pending USB transfer or a rejected optional property is not a disconnect.
+    private fun connectedChannel(): LvChannel? = when {
+        usbPtpManager.isConnected() -> usbChannel
         apConnection.isConnected() -> apChannel
-        else -> wifiChannel
+        ptpSession.isConnected() -> wifiChannel
+        else -> null
     }
+
+    private fun lv(): LvChannel = sessionChannel ?: checkNotNull(connectedChannel()) { "相机未连接" }
 
     /** 无线通道（曝光程序模式进出等无线链路通用操作）：AP 在线走 AP，否则 WiFi。 */
     private fun wireless(): LvChannel =
@@ -319,18 +330,64 @@ class LiveViewManager @Inject constructor(
     /**
      * 开启 Live View
      * PRD 2.3: 相机 Live View 画面实时传输至手机屏幕
+     *
+     * 串行化：并发调用（遥控页 + 全屏页同时发起）只会真正启动一次。
      */
-    suspend fun startLiveView(): Boolean {
+    suspend fun startLiveView(): Boolean = managerScope.async(start = CoroutineStart.UNDISPATCHED) {
+        startMutex.withLock {
+            if (_liveViewState.value == LiveViewState.RUNNING && sessionChannel !== connectedChannel()) {
+                stopLocked()
+            }
+            startLiveViewLocked()
+        }
+    }.await()
+
+    /**
+     * 页面重新回到前台时「把本该在跑、实际已死的画面拉回来」。
+     *
+     * 真机缺陷（退出全屏页后拍摄页取景停在最后一帧 + 「实时取景启动失败」）：
+     * 全屏页退出时，内嵌页虽然还在前台，却没有任何一处重新驱动取流 ——
+     * 会话停在 ERROR 就再也没人管，用户只能手动点重试。
+     *
+     * 判定口径在 [LvResumePolicy]（纯函数，有单测）：
+     * - 只有 ERROR（「被请求过、然后死了」）才抢救；STOPPED 表示本来就没开或用户自己停的；
+     * - 用户主动停过不动；相机没连上也不动（否则只会把「相机尚未连接」刷到屏幕上）。
+     *
+     * 相机侧在刚吃过一次 EndLiveView 的那几百毫秒里可能还没准备好接 StartLiveView，
+     * 所以失败后隔一拍再试一次，两次都失败才交还错误态。
+     */
+    suspend fun resumeAfterHostReturn(): Boolean {
+        val channelUp = anyChannelConnected()
+        if (!LvResumePolicy.shouldResume(_liveViewState.value, userStopped, channelUp)) {
+            Timber.tag(TAG).i(
+                "resumeAfterHostReturn skipped: state=${_liveViewState.value} " +
+                    "userStopped=$userStopped channel=$channelUp"
+            )
+            return _liveViewState.value == LiveViewState.RUNNING
+        }
+        eventLogger.event("lv_host_resume", "state" to _liveViewState.value.name)
+        if (startLiveView()) return true
+        delay(HOST_RESUME_RETRY_DELAY_MS)
+        if (_liveViewState.value == LiveViewState.RUNNING) return true
+        if (userStopped || _liveViewState.value != LiveViewState.ERROR) return false
+        Timber.tag(TAG).w("resumeAfterHostReturn retry")
+        eventLogger.event("lv_host_resume", "state" to "retry")
+        return startLiveView()
+    }
+
+    /** 任一通道是否在线（USB / AP / WiFi(PTP/IP)）。 */
+    private fun anyChannelConnected(): Boolean =
+        ptpSession.isConnected() || usbPtpManager.isConnected() || apConnection.isConnected()
+
+    private suspend fun startLiveViewLocked(): Boolean {
         // 幂等：已在监看中直接成功。供全屏入口复用——遥控页与全屏页共用同一
         // LiveViewManager，监看进行中进全屏不重启，帧循环无缝延续。
         if (_liveViewState.value == LiveViewState.RUNNING) return true
-        // 等待在途的 EndLiveView 收敛后再启动，杜绝 End/Start 到达相机的顺序颠倒
-        stopJob?.let { runCatching { it.join() } }
-        stopJob = null
-        if (!ptpSession.isConnected() && !usbPtpManager.isConnected() && !apConnection.isConnected()) {
+        sessionChannel = connectedChannel()
+        if (sessionChannel == null) {
             Timber.tag(TAG).w("PTP not connected")
             _liveViewState.value = LiveViewState.ERROR
-            _errorMessage.value = "相机尚未连接，请先完成配对"
+            _errorMessage.value = context.getString(com.nikonlink.app.R.string.lv_err_not_connected)
             return false
         }
 
@@ -386,6 +443,7 @@ class LiveViewManager @Inject constructor(
                 val success = startLiveViewCommand()
                 if (success) {
                     _liveViewState.value = LiveViewState.RUNNING
+                    userStopped = false
                     consecutiveErrors = 0
                     stallCount = 0
                     restartCount = 0
@@ -405,8 +463,8 @@ class LiveViewManager @Inject constructor(
                     // （2026-10-19 实测 AP 侧这 11 次花 3.7s，同一组在 STA 侧 0.3s），
                     // 而结果只写日志、不参与任何运行时判定 —— 拿 3.7s 的干净监看换一条
                     // 标定日志不值。AF 属性的标定数据 STA 侧已经拿到，不必在 AP 重复。
-                    if (apConnection.isConnected()) {
-                        eventLogger.event("af_readback_skip", "reason" to "ap_liveview")
+                    if (ch !== wifiChannel) {
+                        eventLogger.event("af_readback_skip", "reason" to "shared_serial_channel")
                     } else managerScope.launch(Dispatchers.IO) {
                         runCatching { probeCameraAfProperties("af_readback_start") }
                     }
@@ -427,14 +485,21 @@ class LiveViewManager @Inject constructor(
                     restoreExposureModeIfNeeded()
                     Timber.tag(TAG).e("Failed to start Live View")
                     _liveViewState.value = LiveViewState.ERROR
-                    _errorMessage.value =
-                        "实时取景启动失败，请检查相机模式（P/A/S/M）并重试"
+                    if (_errorMessage.value == null) _errorMessage.value =
+                        context.getString(com.nikonlink.app.R.string.lv_err_start_failed)
                 }
                 success
             } catch (e: Exception) {
+                usbPtpManager.setKeepAlivePaused(false)
+                apLinkLocks.releaseStreaming()
+                apConnection.markStreaming(false)
+                restoreExposureModeIfNeeded()
                 Timber.tag(TAG).e(e, "Start Live View error")
                 _liveViewState.value = LiveViewState.ERROR
-                _errorMessage.value = "实时取景启动异常：${e.message ?: "未知错误"}"
+                _errorMessage.value = context.getString(
+                    com.nikonlink.app.R.string.lv_err_start_exception,
+                    e.message ?: context.getString(com.nikonlink.app.R.string.lv_err_unknown),
+                )
                 false
             }
         }
@@ -450,7 +515,7 @@ class LiveViewManager @Inject constructor(
     private suspend fun startLiveViewCommand(): Boolean {
         readProhibitCondition()?.let { desc ->
             eventLogger.event("lv_prohibit", "reason" to desc)
-            _errorMessage.value = "相机提示：$desc"
+            _errorMessage.value = context.getString(com.nikonlink.app.R.string.lv_err_camera_hint, desc)
         }
 
         repeat(MAX_START_ATTEMPTS) { attempt ->
@@ -466,6 +531,17 @@ class LiveViewManager @Inject constructor(
                     eventLogger.event("lv_probe", "ok" to false, "attempt" to attempt)
                 }
                 code < 0 -> return false
+                code == PtpConstants.RESPONSE_ACCESS_DENIED && sessionChannel === usbChannel -> {
+                    // USB re-enumeration may finish before the camera exits standby.
+                    // Wait for DeviceReady once. Never repeat a persistent refusal.
+                    eventLogger.event("lv_start", "ok" to false, "code" to code, "attempt" to attempt)
+                    if (attempt == 0 && usbPtpManager.isConnected()) {
+                        delay(450)
+                        if (usbPtpManager.isConnected() && deviceReadyResult().first) return@repeat
+                    }
+                    _errorMessage.value = context.getString(com.nikonlink.app.R.string.lv_err_usb_not_ready)
+                    return false
+                }
                 code != PtpConstants.RESPONSE_DEVICE_BUSY &&
                     code != PtpConstants.RESPONSE_NIKON_NOT_LIVE_VIEW -> {
                     eventLogger.event("lv_start", "ok" to false, "code" to code, "attempt" to attempt)
@@ -542,9 +618,28 @@ class LiveViewManager @Inject constructor(
 
     /**
      * 停止 Live View
+     *
+     * @param byUser true = 用户主动点停（页面回来时不得自动拉回画面）；
+     *   false = 系统侧停流（切 tab、宿主全部退出、页面销毁），恢复路径可以自行重启。
      */
-    fun stopLiveView() {
-        frameJob?.cancel()
+    fun stopLiveView(byUser: Boolean = false) {
+        if (byUser) userStopped = true
+        // Enqueue synchronously before another tap can start the next session.
+        managerScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            startMutex.withLock {
+                if (byUser) userStopped = true
+                stopLocked()
+            }
+        }
+    }
+
+    private suspend fun stopLocked() {
+        val running = _liveViewState.value == LiveViewState.RUNNING
+        val channel = sessionChannel
+        _liveViewState.value = LiveViewState.STOPPED
+        // Do not cancel a bulk read after its request was sent. Drain the response
+        // so the next command cannot inherit a partial frame or stale transaction id.
+        if (channel === usbChannel) frameJob?.join() else frameJob?.cancelAndJoin()
         frameJob = null
         baselineMetrics.lvSessionEnded()
         _errorMessage.value = null
@@ -553,17 +648,14 @@ class LiveViewManager @Inject constructor(
         // 归还 AP 监看级 WiFi 锁（无 AP 会话时该调用无副作用）
         apLinkLocks.releaseStreaming()
         apConnection.markStreaming(false)
-        if (_liveViewState.value == LiveViewState.RUNNING) {
-            // 记录停止作业：startLiveView 会 join 它，保证 End 先于下一次 Start 到相机
-            stopJob = managerScope.launch(Dispatchers.IO) {
-                try {
-                    val ok = lv().stopLiveView()
-                    if (!ok) eventLogger.event("lv_stop_fail", "channel" to lv().javaClass.simpleName)
-                    if (!ok) Timber.tag(TAG).w("stopLiveView returned false")
-                } catch (_: Exception) {}
+        if (running && channel != null && channel === connectedChannel()) {
+            withContext(Dispatchers.IO) {
+                if (!runCatching { channel.stopLiveView() }.getOrDefault(false)) {
+                    eventLogger.event("lv_stop_fail", "channel" to channel.javaClass.simpleName)
+                }
             }
         }
-        _liveViewState.value = LiveViewState.STOPPED
+        sessionChannel = null
         _fps.value = 0
         // 帧尺寸与帧头几何随本次监看会话失效，下次启动重新解析
         framePixelWidth = 0
@@ -612,11 +704,11 @@ class LiveViewManager @Inject constructor(
     }
 
     /** 恢复进入无线控制模式前的曝光程序模式（停止/启动失败时调用） */
-    private fun restoreExposureModeIfNeeded() {
+    private suspend fun restoreExposureModeIfNeeded() {
         val restore = savedExposureMode
         savedExposureMode = null
         if (restore != null && !usbPtpManager.isConnected()) {
-            managerScope.launch(Dispatchers.IO) {
+            withContext(Dispatchers.IO) {
                 val ch = wireless()
                 runCatching {
                     // 守卫：监看期间用户可能已远程切换了模式（0x500E 可写），
@@ -663,7 +755,13 @@ class LiveViewManager @Inject constructor(
                 var frameArrived = false
 
                 try {
+                    if (sessionChannel !== connectedChannel()) {
+                        stopWithError("link_dead")
+                        break
+                    }
                     val imageData = fetchFrame()
+                    ensureActive()
+                    if (_liveViewState.value != LiveViewState.RUNNING) break
                     if (imageData != null && imageData.isNotEmpty()) {
                         frameArrived = true
                         val latency = System.currentTimeMillis() - frameStart
@@ -695,7 +793,7 @@ class LiveViewManager @Inject constructor(
                         // 拍摄窗口内的近全黑帧不上屏：保留上一帧，避免快门瞬间整屏黑框
                         val blackout = shouldDropCaptureBlackout(imageData, System.currentTimeMillis())
                         if (!blackout) trackFrameSize(imageData.size)
-                        val duplicate = isApChannel() && isSameFrame(imageData)
+                        val duplicate = dedupeFrames() && isSameFrame(imageData)
                         if (!duplicate && !blackout && _latestFrame.tryEmit(frame)) {
                             baselineMetrics.lvFrameDelivered()
                         }
@@ -747,12 +845,19 @@ class LiveViewManager @Inject constructor(
                 }
 
                 // 帧间隔控制（避免过度请求）。
-                // 指标口径不变：`lvRound` 仍以 66ms 判「这一轮取帧是否超时」。
+                // 指标口径跟着当前档位走：15 帧档按 66ms 判超轮，30 帧档按 33ms（一个 30fps 帧周期）。
+                // 档位每轮现读一次（SharedPreferences 是内存缓存，不产生 IO），切档下一轮即生效。
                 val elapsed = System.currentTimeMillis() - frameStart
+                val fps = currentFps()
+                val idle = tabIdle.value
+                val idleMs = 200L // 5 fps while the view and decoder are detached.
+                baselineMetrics.setLvTargetInterval(if (idle) idleMs else LiveViewFramePacing.targetIntervalMs(fps))
                 baselineMetrics.lvRound(elapsed)
-                val target = apFrameIntervalMs(frameArrived)
+                val target = if (idle) idleMs else frameIntervalMs(fps, frameArrived)
                 if (elapsed < target) {
-                    delay(target - elapsed)
+                    if (idle) {
+                        withTimeoutOrNull(target - elapsed) { tabIdle.first { !it } }
+                    } else delay(target - elapsed)
                 }
             }
         }
@@ -1037,6 +1142,7 @@ class LiveViewManager @Inject constructor(
      *   保持原有「抖动自愈」能力，不会因一两次超时就掐断监看。
      */
     private suspend fun handleFrameFailure(cause: Throwable?) {
+        if (_liveViewState.value != LiveViewState.RUNNING) return
         baselineMetrics.lvFrameFailed()
         if (isWifiLinkDead()) {
             Timber.tag(TAG).w("Link already dead, stop live view immediately")
@@ -1047,7 +1153,7 @@ class LiveViewManager @Inject constructor(
                 "cause" to (cause?.javaClass?.simpleName ?: "empty_frame")
             )
             _liveViewState.value = LiveViewState.ERROR
-            _errorMessage.value = "与相机的连接已断开，请返回重连后再开启监看"
+            _errorMessage.value = context.getString(com.nikonlink.app.R.string.lv_err_link_lost)
             frameJob?.cancel()
             // 链路已死这条路径不走 stopLiveView()/stopWithError()，两把"会话期"资源
             // 必须在此归还，否则会挂到下一次监看才释放（USB 保活、AP 低时延锁）
@@ -1144,9 +1250,9 @@ class LiveViewManager @Inject constructor(
         )
         _liveViewState.value = LiveViewState.ERROR
         _errorMessage.value = if (reason == "usb_link_dead" || reason == "link_dead") {
-            "与相机的连接已断开，请返回重连后再开启监看"
+            context.getString(com.nikonlink.app.R.string.lv_err_link_lost)
         } else {
-            "实时取景长时间无画面，已自动停止，请重试"
+            context.getString(com.nikonlink.app.R.string.lv_err_no_frames)
         }
         // 帧循环自停路径不走 stopLiveView()，保活需在此恢复
         usbPtpManager.setKeepAlivePaused(false)
@@ -1189,6 +1295,20 @@ class LiveViewManager @Inject constructor(
 
     // ==================== 触摸对焦 ====================
 
+    private val focusRequest = java.util.concurrent.atomic.AtomicLong()
+
+    private suspend fun focusCommand(channel: LvChannel, opcode: Int, request: Long,
+                                     params: List<Int> = emptyList()): LvCmdResult {
+        for (attempt in 0..4) {
+            if (request != focusRequest.get() || _liveViewState.value != LiveViewState.RUNNING ||
+                channel !== sessionChannel || !channel.isConnected()) return LvCmdResult(false, -1)
+            val result = channel.command(opcode, params)
+            if (result.code != PtpConstants.RESPONSE_DEVICE_BUSY || attempt == 4) return result
+            delay(60L * (attempt + 1))
+        }
+        return LvCmdResult(false, -1)
+    }
+
     /**
      * 触摸对焦
      * PRD 2.3: 点击手机屏幕任意位置触发对焦点移动
@@ -1196,8 +1316,9 @@ class LiveViewManager @Inject constructor(
      * @param y 归一化 Y 坐标 (0.0 ~ 1.0)
      */
     suspend fun touchFocus(x: Float, y: Float): Boolean {
-        if (!ptpSession.isConnected() && !usbPtpManager.isConnected() && !apConnection.isConnected()) return false
-        return withContext(Dispatchers.IO) {
+        val request = focusRequest.incrementAndGet()
+        return withContext(Dispatchers.IO) { startMutex.withLock {
+            if (request != focusRequest.get() || _liveViewState.value != LiveViewState.RUNNING) return@withLock false
             try {
                 // 归一化点击 (x,y ∈ 0..1，相对监看图像内容) → 相机 AF 坐标域。
                 // 关键口径：AF 坐标箱与 live view 帧同宽高比（相机厂商官方应用与一款
@@ -1205,7 +1326,11 @@ class LiveViewManager @Inject constructor(
                 // 早期「固定 4:3 箱 + letterbox」假设无实机标定，帧≠4:3 时纵向系统偏移。
                 val (afX, afY) = mapTapToAfCoord(x, y)
 
-                val response = lv().changeAfArea(afX, afY)
+                val channel = lv()
+                val area = focusCommand(channel, PtpConstants.OP_NIKON_CHANGE_AF_AREA, request, listOf(afX, afY))
+                val response = area.isOk
+                Timber.tag(TAG).i("TapAF area=%d,%d rc=%04x mode=%s count=%s focus=%s", afX, afY,
+                    area.code, liveViewHeader?.afMode, liveViewHeader?.afAreaCount, liveViewHeader?.focusState)
 
                 if (response) {
                     // 从命令下发这一刻起进入回显窗口：settle 期间先抑制旧区域，
@@ -1221,7 +1346,9 @@ class LiveViewManager @Inject constructor(
                     _cameraAfArea.value = null
                     // 触发 AF 驱动：稍等 AF 区域生效后再驱动，部分机型立刻驱动会仍按旧区域对焦
                     delay(AF_AREA_SETTLE_MS)
-                    lv().afDrive()
+                    val drive = focusCommand(channel, PtpConstants.OP_NIKON_AF_DRIVE, request)
+                    Timber.tag(TAG).i("TapAF drive rc=%04x", drive.code)
+                    eventLogger.event("af_result", "area" to area.code, "drive" to drive.code)
                     val header = liveViewHeader
                     Timber.tag(TAG).d(
                         "Touch focus: tap=($x,$y) -> af=($afX,$afY) " +
@@ -1229,29 +1356,27 @@ class LiveViewManager @Inject constructor(
                             "box=${header?.wholeWidth ?: PtpConstants.AF_COORD_MAX_X}x" +
                             "${header?.wholeHeight ?: mapTapToAfCoord(1f, 1f).second}"
                     )
-                    // 下发成功后再回读相机 AF 相关属性，尝试确认相机真实对焦点。
-                    // 候选码语义尚未经真机标定，现仅打日志、不解析坐标；无法确认时
-                    // 降级为「只显示点击位置」（viewFocusIndicator 本地框），绝不画不符框。
-                    managerScope.launch(Dispatchers.IO) {
-                        runCatching { probeCameraAfProperties("af_tap") }
-                    }
+                    // Do not queue eleven optional property reads between taps.
+                    return@withLock drive.isOk
                 } else {
-                    // 下发失败：相机实际对焦点未知，明确降级为只显示点击位置
                     eventLogger.event(
                         "af_indicator",
-                        "mode" to "tap_only",
+                        "mode" to "rejected",
                         "reason" to "area_set_failed",
+                        "rc" to area.code,
                         "afX" to afX,
                         "afY" to afY
                     )
-                    Timber.tag(TAG).w("Touch focus area set failed; show tap-only indicator")
+                    Timber.tag(TAG).w("Touch focus area set failed")
                 }
-                response
+                false
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Timber.tag(TAG).e(e, "Touch focus failed")
                 false
             }
-        }
+        } }
     }
 
     /**
@@ -1283,19 +1408,44 @@ class LiveViewManager @Inject constructor(
     private fun isApChannel(): Boolean = apConnection.isConnected()
 
     /**
-     * AP 侧帧间隔：连续拉取档（闸门 [ConnFlags.AP_LV_CONTINUOUS_PULL]）或 66ms 档。
-     *
-     * 连续拉取分两档 —— 拿到帧 8ms、没拿到帧退到 [AP_EMPTY_FRAME_INTERVAL_MS]，
-     * 与参考实现的 `delay(frame == null ? 100 : 10)` 同形。
+     * 当前取景帧率档位（15 / 30）。每轮现读设置：用户切档后**下一轮**就按新档位取帧，
+     * 不需要杀进程重进监看。SharedPreferences 读的是内存里的缓存对象，不做磁盘 IO。
      */
-    private fun apFrameIntervalMs(frameArrived: Boolean): Long =
-        if (isApChannel() &&
-            connFlags.isEnabled(com.nikonlink.app.device.connect.ConnFlags.AP_LV_CONTINUOUS_PULL)
-        ) {
-            if (frameArrived) AP_FRAME_INTERVAL_MS else AP_EMPTY_FRAME_INTERVAL_MS
-        } else {
-            FRAME_INTERVAL_MS
-        }
+    private fun currentFps(): Int = appSettings.liveViewFps
+
+    /**
+     * 当前链路归属（AP / USB / 其它即 STA）。帧循环里每次现查，链路切换后立即生效。
+     */
+    private fun currentChannel(): LiveViewFramePacing.Channel = when {
+        isApChannel() -> LiveViewFramePacing.Channel.AP
+        usbPtpManager.isConnected() -> LiveViewFramePacing.Channel.USB
+        else -> LiveViewFramePacing.Channel.OTHER
+    }
+
+    /**
+     * 本轮取帧后的等待间隔：决策全在 [LiveViewFramePacing.frameIntervalMs]（纯函数、可单测）。
+     *
+     * 15 帧档 → 66ms（与改动前逐位一致，回退档）；30 帧档 → USB 连续拉取
+     * （有帧 8ms / 无帧沿用 100ms 空帧退避）。AP 通道仍由既有闸门
+     * [com.nikonlink.app.device.connect.ConnFlags.AP_LV_CONTINUOUS_PULL] 决定，不受档位影响。
+     */
+    private fun frameIntervalMs(fps: Int, frameArrived: Boolean): Long =
+        LiveViewFramePacing.frameIntervalMs(
+            fps = fps,
+            channel = currentChannel(),
+            apContinuousPull = isApChannel() && connFlags.isEnabled(
+                com.nikonlink.app.device.connect.ConnFlags.AP_LV_CONTINUOUS_PULL
+            ),
+            frameArrived = frameArrived,
+        )
+
+    /**
+     * 是否做重复帧去重：连续拉取会把同一帧反复取回，不去重就等于每轮都多解一次码、
+     * 多刷一次全屏。AP 一直都在去重（与档位无关，保持改动前行为）；USB 只在 30 帧档开启 ——
+     * 15 帧档下 [isSameFrame] 一次都不会被调用，指纹状态与改动前一致。
+     */
+    private fun dedupeFrames(): Boolean =
+        LiveViewFramePacing.dedupeFrames(currentFps(), currentChannel())
 
     /**
      * 连续拉取下相机会把**同一帧**重复回给我们（0x9203 是"取最新一帧"，不是队列）。
@@ -1303,7 +1453,7 @@ class LiveViewManager @Inject constructor(
      *
      * 为什么不用全量哈希：一帧数百 KB，每帧算一遍哈希等于把省下来的拷贝又花回去；
      * JPEG 的头尾（SOI/量化表开头与 EOI 前的扫描数据结尾）已足以区分两帧。
-     * 只在 AP 通道调用（[isSameFrame] 会更新指纹）。
+     * 只在走连续拉取的通道调用（见 [dedupeFrames]；[isSameFrame] 会更新指纹）。
      */
     private fun isSameFrame(data: ByteArray): Boolean {
         val head = edgeLong(data, fromHead = true)

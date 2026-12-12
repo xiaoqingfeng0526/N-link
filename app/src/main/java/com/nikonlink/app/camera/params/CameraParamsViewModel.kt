@@ -312,7 +312,9 @@ class CameraParamsViewModel @Inject constructor(
         val options = paramManager.commonIsoValues
         val target = IsoCatalog.matchNearest(isoValue, options)
         if (!paramManager.setIso(target)) {
-            return@withContext ParamApplyResult(false, "参数已锁定，请先解锁后再调整")
+            val reason = if (paramsLocked.value) "参数已锁定，请先解锁后再调整"
+                else "相机未确认 ISO 更改，当前读数 ${iso.value.currentValue}"
+            return@withContext ParamApplyResult(false, reason)
         }
         val applied = paramManager.iso.value
         val label = if (target == IsoCatalog.AUTO_ISO_RAW) "Auto" else "$target"

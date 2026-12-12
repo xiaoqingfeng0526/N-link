@@ -125,8 +125,9 @@ class WaveformView @JvmOverloads constructor(
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
 
+        val radius = 12f * resources.displayMetrics.density
         panelRect.set(0f, 0f, w, h)
-        canvas.drawRoundRect(panelRect, 6f, 6f, panelPaint)
+        canvas.drawRoundRect(panelRect, radius, radius, panelPaint)
 
         for (i in 1..3) {
             val x = w * i / 4f

@@ -13,6 +13,9 @@ import java.util.Date
 import java.util.Locale
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 
 /**
  * 全链路事件日志（设置页可导出）。
@@ -59,6 +62,12 @@ class AppEventLogger @Inject constructor(
     private val timeFormat = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
     private val burst = LogBurstWindow()
 
+    data class MonitorEvent(val kind: String, val code: Int?, val timestamp: Long)
+    private val monitor = MutableSharedFlow<MonitorEvent>(
+        extraBufferCapacity = 200, onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    val monitorEvents = monitor.asSharedFlow()
+
     private fun activeFile(): File {
         return logDir.listFiles { f -> f.name.startsWith("log_") && f.extension == "log" }
             ?.maxByOrNull { it.lastModified() }
@@ -67,6 +76,17 @@ class AppEventLogger @Inject constructor(
 
     /** 链路打点：phase 为链路节点（connect/init/event/opensession/capture/lv/list/thumb/download/save） */
     fun event(phase: String, vararg pairs: Pair<String, Any?>) {
+        // Only forward monitor status and return codes. Never include serials, file paths or network identifiers.
+        when (phase) {
+            "lv_fail", "lv_stop", "lv_start", "lv_probe", "lv_start_retry", "lv_restart",
+            "lv_blackout", "lv_stop_fail", "usb_session", "data_fail" -> {
+                val code = (pairs.firstOrNull { it.first == "code" }?.second as? Number)?.toInt()
+                val detail = pairs.firstOrNull { it.first == "reason" || it.first == "kind" }?.second
+                    ?.toString()?.takeIf { it.matches(Regex("[a-zA-Z_]{1,48}")) }
+                monitor.tryEmit(MonitorEvent(if (detail == null) phase else "$phase/$detail", code,
+                    System.currentTimeMillis()))
+            }
+        }
         val ts = timeFormat.format(Date())
         val body = buildString {
             pairs.forEach { (k, v) ->

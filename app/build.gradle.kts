@@ -1,6 +1,7 @@
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
+    alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.hilt)
     alias(libs.plugins.ksp)
 }
@@ -57,6 +58,13 @@ android {
             applicationIdSuffix = ".debug"
             versionNameSuffix = "-debug"
         }
+        // Install over the existing field-test build without affecting the upstream app.
+        create("preview") {
+            initWith(getByName("debug"))
+            isDebuggable = false
+            versionNameSuffix = "-preview.20261212.2"
+            matchingFallbacks += "release"
+        }
     }
 
     compileOptions {
@@ -71,6 +79,7 @@ android {
     buildFeatures {
         viewBinding = true
         buildConfig = true
+        compose = true
     }
 
     // Robolectric 需要读取 Android 资源；不开这一项，@Config(sdk=[35]) 的用例会在
@@ -94,7 +103,18 @@ dependencies {
     implementation(libs.lifecycle.viewmodel.ktx)
     implementation(libs.lifecycle.livedata.ktx)
     implementation(libs.lifecycle.runtime.ktx)
+    implementation(libs.lifecycle.runtime.compose)
     implementation(libs.lifecycle.service)
+
+    // Jetpack Compose + Material 3 (P1 incremental migration)
+    implementation(platform(libs.compose.bom))
+    implementation(libs.compose.ui)
+    implementation(libs.compose.ui.tooling.preview)
+    implementation(libs.compose.foundation)
+    implementation(libs.compose.material3)
+    implementation(libs.androidx.activity.compose)
+    implementation(libs.navigation.compose)
+    debugImplementation(libs.compose.ui.tooling)
 
     // Coroutines
     implementation(libs.coroutines.core)

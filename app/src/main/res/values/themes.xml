@@ -60,7 +60,7 @@
         <item name="colorOnSurface">@color/on_surface</item>
         <item name="colorSecondary">@color/primary</item>
         <item name="colorOnSurfaceVariant">@color/on_surface_variant</item>
-        <item name="dialogCornerRadius">12dp</item>
+        <item name="dialogCornerRadius">@dimen/radius_dialog</item>
     </style>
 
     <!--
@@ -71,13 +71,13 @@
     -->
     <style name="NlDialog.Glass" parent="NlDialog">
         <item name="colorSurface">@color/glass_dialog_surface</item>
-        <item name="dialogCornerRadius">16dp</item>
+        <item name="dialogCornerRadius">@dimen/radius_dialog</item>
         <item name="elevationOverlayEnabled">false</item>
     </style>
 
-    <!-- 黑白开关：滑块顺滑平移，背景渐变 -->
+    <!-- 开关：开启态采用语义绿 state_success，关闭态采用下沉灰 -->
     <style name="Widget.NlSwitch" parent="Widget.Material3.CompoundButton.Switch">
-        <item name="thumbTint">@color/switch_thumb</item>
-        <item name="trackTint">@color/switch_track</item>
+        <item name="thumbTint">@color/switch_thumb_tint</item>
+        <item name="trackTint">@color/switch_track_tint</item>
     </style>
 </resources>

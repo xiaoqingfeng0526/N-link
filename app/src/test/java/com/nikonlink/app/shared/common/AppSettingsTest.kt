@@ -7,6 +7,7 @@ import io.mockk.mockk
 import io.mockk.verify
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Before
 import org.junit.Test
 
@@ -49,6 +50,13 @@ class AppSettingsTest {
         // 模块 3：「更多动作」默认间隔拍摄（既有流程不因入口迁移改变），B 门默认 30s
         assertEquals(AppSettings.ACTION_INTERVAL, settings.remoteActionMode)
         assertEquals(30, settings.bulbDurationSeconds)
+        // 处理页（出片流水线）：两个自动开关默认全关，尺寸上限 0 = 原图，
+        // 处理记录没有数据源 → 必须读出 null（界面据此显示空状态，不许伪造 0/时间）
+        assertFalse(settings.autoApplyLut)
+        assertFalse(settings.autoApplyStyle)
+        assertEquals(0, settings.processingMaxLongEdge)
+        assertNull(settings.lastProcessedCount)
+        assertNull(settings.lastProcessedAt)
     }
 
     @Test
@@ -63,6 +71,11 @@ class AppSettingsTest {
         settings.shareKeepGps = true
         settings.remoteActionMode = AppSettings.ACTION_BULB
         settings.bulbDurationSeconds = 60
+        settings.autoApplyLut = true
+        settings.autoApplyStyle = true
+        settings.processingMaxLongEdge = 2048
+        settings.lastProcessedCount = 12
+        settings.lastProcessedAt = 1_700_000_000_000L
 
         verify { editor.putString("quality", AppSettings.QUALITY_COMPRESSED) }
         verify { editor.putString("save_path", AppSettings.SAVE_PATH_DOWNLOAD) }
@@ -74,5 +87,10 @@ class AppSettingsTest {
         verify { editor.putBoolean("share_keep_gps", true) }
         verify { editor.putString("remote_action_mode", AppSettings.ACTION_BULB) }
         verify { editor.putInt("bulb_duration_seconds", 60) }
+        verify { editor.putBoolean("auto_apply_lut", true) }
+        verify { editor.putBoolean("auto_apply_style", true) }
+        verify { editor.putInt("processing_max_long_edge", 2048) }
+        verify { editor.putInt("last_processed_count", 12) }
+        verify { editor.putLong("last_processed_at", 1_700_000_000_000L) }
     }
 }

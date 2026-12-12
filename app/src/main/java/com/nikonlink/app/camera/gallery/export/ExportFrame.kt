@@ -1,16 +1,20 @@
 package com.nikonlink.app.camera.gallery.export
 
 import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.Paint
-import android.graphics.Typeface
 import androidx.exifinterface.media.ExifInterface
+import com.nikonlink.app.camera.gallery.studio.FrameCompiler
+import com.nikonlink.app.camera.gallery.studio.FrameSpec
+import com.nikonlink.app.camera.gallery.studio.PhotoComposer
+import com.nikonlink.app.camera.gallery.studio.PhotoText
 import java.io.File
 import java.util.Locale
 
 /**
  * 自产版式合成（PRD FR-50/51）：只画参数条 / 白边，不内置任何第三方模板、字体或商标。
+ *
+ * S1 起绘制改为 `camera/gallery/studio` 的槽位引擎：`FrameCompiler` 出纯数据图纸，
+ * `PhotoComposer` 逐层执行。本对象只保留「旧枚举 → 槽位模型」的入口与 EXIF 摘要，
+ * 旧三个版式的几何由 `studio.FramePresets` 逐值重建，`LegacyCompatTest` 钉住不变。
  *
  * - 字体用系统等宽（MONOSPACE），不打包字体文件，避开授权问题；
  * - 只读 EXIF 的机型/镜头/曝光参数，不读 GPS、不写回 EXIF；
@@ -38,7 +42,12 @@ object ExportFrame {
     }
 
     fun readExif(file: File): ExifSummary = runCatching {
-        val e = ExifInterface(file.absolutePath)
+        readExif(ExifInterface(file.absolutePath))
+    }.getOrElse {
+        ExifSummary(null, null, null, null, null, null)
+    }
+
+    fun readExif(e: ExifInterface): ExifSummary =
         ExifSummary(
             camera = clean(e.getAttribute(ExifInterface.TAG_MODEL)),
             lens = clean(e.getAttribute(ExifInterface.TAG_LENS_MODEL)),
@@ -47,50 +56,16 @@ object ExportFrame {
             shutter = clean(e.getAttribute(ExifInterface.TAG_EXPOSURE_TIME)),
             iso = clean(e.getAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY))
         )
-    }.getOrElse {
-        ExifSummary(null, null, null, null, null, null)
-    }
-
     /** [style] 为 NONE 时直接返回源图，不复制、不绘制。 */
     fun apply(src: Bitmap, style: ExportStyle, exif: ExifSummary): Bitmap {
         if (style == ExportStyle.NONE) return src
+        return apply(src, style.toFrameSpec(), exif.toPhotoText())
+    }
 
-        val spec = FrameLayoutMath.spec(style, src.width, src.height)
-        val outW = src.width + spec.left + spec.right
-        val outH = src.height + spec.top + spec.bottom
-        val out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(out)
-
-        val dark = style == ExportStyle.PARAM_BAR
-        canvas.drawColor(if (dark) Color.rgb(16, 16, 16) else Color.WHITE)
-        canvas.drawBitmap(src, spec.left.toFloat(), spec.top.toFloat(), null)
-
-        val title = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.NORMAL)
-            textSize = spec.textSizePx
-            color = if (dark) Color.rgb(242, 242, 242) else Color.rgb(42, 42, 42)
-            textAlign = if (dark) Paint.Align.LEFT else Paint.Align.CENTER
-        }
-        val specPaint = Paint(title).apply {
-            textSize = spec.textSizePx * 0.82f
-            color = if (dark) Color.rgb(168, 168, 168) else Color.rgb(102, 102, 102)
-        }
-
-        val areaTop = outH - spec.bottom
-        val lineHeight = spec.textSizePx * 1.30f
-        val second = exif.specLine
-        val total = if (second.isBlank()) lineHeight else lineHeight * 2
-        val firstBaseline = areaTop + (spec.bottom - total) / 2f + spec.textSizePx
-        val x = when (style) {
-            ExportStyle.PARAM_BAR -> spec.left + outW * 0.04f
-            else -> outW / 2f
-        }
-
-        canvas.drawText(exif.titleLine, x, firstBaseline, title)
-        if (second.isNotBlank()) {
-            canvas.drawText(second, x, firstBaseline + lineHeight, specPaint)
-        }
-        return out
+    /** 槽位模型入口：版式来自 `FramePresets`，也可由调用方按需 `.copy(...)` 组合。 */
+    fun apply(src: Bitmap, spec: FrameSpec, text: PhotoText): Bitmap {
+        val plan = FrameCompiler.compile(spec, src.width, src.height, text)
+        return PhotoComposer.render(plan, src)
     }
 
     private fun rational(raw: String?): Double? {
