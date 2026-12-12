@@ -62,7 +62,7 @@ android {
         create("preview") {
             initWith(getByName("debug"))
             isDebuggable = false
-            versionNameSuffix = "-preview.20261212.2"
+            versionNameSuffix = "-preview.20261212.3"
             matchingFallbacks += "release"
         }
     }

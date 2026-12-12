@@ -83,9 +83,10 @@ internal fun Scale(title: String, value: Float, range: ClosedFloatingPointRange<
 }
 
 @Composable
-private fun <T> Samples(
+internal fun <T> Samples(
     values: List<T>, selected: T?, bitmaps: List<Bitmap>, label: (T) -> String,
-    fit: Boolean = false, onLong: ((T) -> Unit)? = null, select: (T) -> Unit,
+    fit: Boolean = false, onLong: ((T) -> Unit)? = null,
+    thumbnail: (@Composable (T) -> Unit)? = null, select: (T) -> Unit,
 ) {
     val c = NLinkTheme.colors
     val activeIndex = values.indexOf(selected)
@@ -108,7 +109,7 @@ private fun <T> Samples(
                     .background(if (active) c.accent else c.surfaceSunken, MaterialTheme.shapes.medium)
                     .padding(NLinkSpacing.space2).clip(MaterialTheme.shapes.small)
                     .background(c.surfaceSunken), contentAlignment = Alignment.Center) {
-                    bitmaps.getOrNull(index)?.let {
+                    if (thumbnail != null) thumbnail(item) else bitmaps.getOrNull(index)?.let {
                         Image(it.asImageBitmap(), null, Modifier.fillMaxSize(),
                             contentScale = if (fit) ContentScale.Fit else ContentScale.Crop)
                     }
@@ -120,13 +121,14 @@ private fun <T> Samples(
                 Text(label(item), Modifier.padding(top = NLinkSpacing.inlineGap),
                     color = if (active) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
                     fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
-                    style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                    style = MaterialTheme.typography.labelMedium, maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
             }
         }
     }
 }
 
-private fun mini(image: Bitmap): Bitmap {
+internal fun mini(image: Bitmap): Bitmap {
     val scale = minOf(1f, 240f / maxOf(image.width, image.height))
     return Bitmap.createScaledBitmap(image, (image.width * scale).roundToInt().coerceAtLeast(1),
         (image.height * scale).roundToInt().coerceAtLeast(1), true)
@@ -137,8 +139,21 @@ private fun BuiltinFilter.layer(adjust: Adjust) = ColorLayer(
 
 @Composable
 internal fun Colors(input: FinishIo.Decoded?, c: ColorLayer, files: FinishFiles, pick: (Pick) -> Unit,
+                    library: LookLibrary, openFolder: () -> Unit,
                     looks: List<StudioLook>, manage: (StudioLook, Boolean) -> Unit,
                     export: () -> Unit, save: (ColorLayer, String?) -> Unit) {
+    val group = FolderMenu(library, openFolder)
+    if (group == null) {
+        DefaultLooks(input, c, looks, manage, save)
+    } else {
+        FolderLooks(input, c, group, manage, save)
+    }
+    ImportLookButtons(c, files, pick, manage, export, save)
+}
+
+@Composable
+private fun DefaultLooks(input: FinishIo.Decoded?, c: ColorLayer, looks: List<StudioLook>,
+                         manage: (StudioLook, Boolean) -> Unit, save: (ColorLayer, String?) -> Unit) {
     val labels = listOf("原色", "暖调胶片", "冷调青蓝", "褪色", "银盐黑白", "杂志浓郁")
     val samples by produceState<List<Bitmap>>(emptyList(), input, c.adjust) {
         value = if (input == null) emptyList() else withContext(Dispatchers.Default) {
@@ -168,6 +183,12 @@ internal fun Colors(input: FinishIo.Decoded?, c: ColorLayer, files: FinishFiles,
         }
     }
     if (c.source == ColorSource.BUILTIN) Scale("强度", c.filterIntensity) { save(c.copy(filterIntensity = it), "intensity") }
+}
+
+@Composable
+private fun ImportLookButtons(c: ColorLayer, files: FinishFiles, pick: (Pick) -> Unit,
+                              manage: (StudioLook, Boolean) -> Unit, export: () -> Unit,
+                              save: (ColorLayer, String?) -> Unit) {
     Row(horizontalArrangement = Arrangement.spacedBy(NLinkSpacing.rowGap)) {
         listOf(Pick.NP3, Pick.CUBE).forEach { type ->
             val active = if (type == Pick.NP3) c.source == ColorSource.NP3 else c.source == ColorSource.CUBE

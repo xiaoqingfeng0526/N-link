@@ -25,6 +25,7 @@ class FinishStore @Inject constructor(
 ) : FinishPipeline.Listener {
     val io = FinishIo(context)
     val files = FinishFiles(context, io.assets)
+    internal val library by lazy { LookLibrary(context, files) }
     private val prefs = context.getSharedPreferences("studio", Context.MODE_PRIVATE)
     val recipe = MutableStateFlow(load())
     val looks = MutableStateFlow(readLooks())

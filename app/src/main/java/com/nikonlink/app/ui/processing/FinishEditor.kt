@@ -95,6 +95,8 @@ internal fun FinishEditor(store: FinishStore, state: ProcessingUiState, callback
     val ui = rememberCoroutineScope()
     val files = store.files
     var busy by remember { mutableStateOf(false) }
+    var imported by remember { mutableIntStateOf(-1) }
+    var importJob by remember { mutableStateOf<Job?>(null) }
 
     fun operation(action: suspend () -> String) {
         if (busy) return
@@ -114,6 +116,28 @@ internal fun FinishEditor(store: FinishStore, state: ProcessingUiState, callback
         }
     }
 
+    val tree = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null && !busy) {
+            importJob = ui.launch {
+                busy = true
+                imported = 0
+                message = ""
+                try {
+                    message = withContext(Dispatchers.IO) {
+                        store.library.importTree(uri) { imported = it }
+                    }
+                } catch (e: CancellationException) {
+                    message = "已取消导入"
+                    throw e
+                } catch (e: Exception) {
+                    message = e.message ?: "文件夹读取失败"
+                } finally {
+                    imported = -1
+                    busy = false
+                }
+            }
+        }
+    }
     val open = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) operation {
             val before = recipe
@@ -251,12 +275,19 @@ internal fun FinishEditor(store: FinishStore, state: ProcessingUiState, callback
                     }
                 }
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                if (imported >= 0) Row(Modifier.fillMaxWidth().padding(horizontal = NLinkSpacing.blockGap),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text("正在导入文件夹 · $imported 款", Modifier.weight(1f))
+                    TextButton(onClick = { importJob?.cancel() }) { Text("取消") }
+                }
                 key(panel) {
                     Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())
                         .padding(NLinkSpacing.blockGap), verticalArrangement = Arrangement.spacedBy(NLinkSpacing.rowGap)) {
                         if (!busy) when (panel) {
                             Panel.COLOR -> {
-                                Colors(preview.input, recipe.color, files, ::pick, looks, { item, existing ->
+                                Colors(preview.input, recipe.color, files, ::pick, store.library, {
+                                    runCatching { tree.launch(null) }.onFailure { message = "无法打开系统文件夹选择器" }
+                                }, looks, { item, existing ->
                                     editingLook = item.takeIf { existing }
                                     pendingLook = item
                                 }, {
