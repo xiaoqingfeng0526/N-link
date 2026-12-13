@@ -1,5 +1,6 @@
 package com.nikonlink.app.camera.gallery
 
+import com.nikonlink.app.shared.ui.glass.optionButtons
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -118,6 +119,7 @@ class PreviewActivity : AppCompatActivity() {
     private var currentPosition = 0
     private val downloadResults = mutableMapOf<Int, String>()
     private var progressJob: Job? = null
+    private val downloadHandles = mutableMapOf<Int, Int>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -203,7 +205,7 @@ class PreviewActivity : AppCompatActivity() {
     private fun showMoreDialog() {
         NlGlass.dialog(this)
             .setTitle(file.fileName)
-            .setItems(arrayOf("下载原图", "查看拍摄信息")) { _, which ->
+            .optionButtons(arrayOf("下载照片", "查看拍摄信息")) { _, which ->
                 when (which) {
                     0 -> download()
                     1 -> showInfoSheet()
@@ -216,7 +218,7 @@ class PreviewActivity : AppCompatActivity() {
         progressJob?.cancel()
         val handle = file.handle
         progressJob = lifecycleScope.launch {
-            transferManager.observeDownloadProgress(handle).collect { progress ->
+            transferManager.observeDownloadProgress(downloadHandles[handle] ?: handle).collect { progress ->
                 if (handle != file.handle) return@collect
                 renderDownloadProgress(progress, handle)
             }
@@ -395,6 +397,7 @@ class PreviewActivity : AppCompatActivity() {
     }
 
     private fun filesToDownload(target: CameraFile): List<CameraFile> {
+        if (!com.nikonlink.app.shared.ui.glass.UiFlags.rawPairEnabled(this)) return listOf(target)
         val twin = pairs[target.handle] ?: return listOf(target)
         val raw = if (target.format == CameraFileFormat.RAW) target else twin
         val jpeg = if (target.format == CameraFileFormat.RAW) twin else target
@@ -598,15 +601,22 @@ class PreviewActivity : AppCompatActivity() {
 
     private fun download() {
         val pos = currentPosition
-        if (downloadResults.containsKey(pos)) return
+        val target = file
         if (!transferManager.hasActiveSession()) {
             NlFeedback.show(this, "相机未连接，无法下载")
             return
         }
-        uiState.update {
-            it.copy(downloadInProgress = true, downloadProgress = null, downloadLabel = "排队中")
+        fun submit(choice: DownloadChoice) {
+            if (currentPosition != pos || file.handle != target.handle) return
+            val sources = if (choice == DownloadChoice.ORIGINAL) filesToDownload(target)
+                else listOf(pairs[target.handle] ?: target)
+            if (choice == DownloadChoice.ORIGINAL) transferManager.enqueue(sources)
+            else if (!transferManager.enqueueJpeg(sources, choice)) return
+            downloadHandles[target.handle] = sources.first().handle
+            subscribeProgress()
         }
-        transferManager.enqueue(filesToDownload(file))
+        if (target.canMakeJpeg()) chooseDownload(this, 1, transferManager.currentRecipe, ::submit)
+        else submit(DownloadChoice.ORIGINAL)
     }
 
     private fun deleteCurrent() {
@@ -626,9 +636,9 @@ class PreviewActivity : AppCompatActivity() {
                     return@setPositiveButton
                 }
                 lifecycleScope.launch {
-                    val deleted = transferManager.deleteFiles(listOf(target))
-                    if (deleted.isEmpty()) {
-                        NlFeedback.show(this@PreviewActivity, "删除失败，相机可能不支持该操作")
+                    val result = transferManager.deleteFiles(listOf(target))
+                    if (result.deleted.isEmpty()) {
+                        NlFeedback.show(this@PreviewActivity, result.failure ?: "未删除", long = true)
                         return@launch
                     }
                     photoMarkRepository.unmark(listOf(target))
@@ -655,7 +665,7 @@ class PreviewActivity : AppCompatActivity() {
                     NlFeedback.show(this@PreviewActivity, "已删除 ${target.fileName}")
                 }
             }
-            .show()
+            .show().also(NlGlass::spaceDeleteActions)
     }
 
     private fun dp(value: Int): Int =

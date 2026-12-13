@@ -380,7 +380,9 @@ class DashboardViewModel @Inject constructor(
 
     /** 断开 USB */
     fun disconnectUsb() {
-        usbPtpManager.disconnect()
+        val session = usbPtpManager.sessionGeneration
+        if (usbPtpManager.isConnected()) viewModelScope.launch { usbPtpManager.releaseToBody(session) }
+        else usbPtpManager.disconnect()
     }
 }
 

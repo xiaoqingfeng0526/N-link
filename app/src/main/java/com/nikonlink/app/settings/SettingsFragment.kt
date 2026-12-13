@@ -1,5 +1,7 @@
 package com.nikonlink.app.settings
 
+import com.nikonlink.app.shared.common.HistogramCorner
+import com.nikonlink.app.shared.ui.glass.optionButtons
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -160,7 +162,12 @@ class SettingsFragment : Fragment() {
             setContent {
                 NLinkTheme {
                     val state by uiState.collectAsStateWithLifecycle()
-                    SettingsScreen(state = state, callbacks = callbacks)
+                    val diagnostics = eventLogger.usbDiagnostics
+                    val detailed by diagnostics.detailed.collectAsStateWithLifecycle()
+                    androidx.compose.runtime.LaunchedEffect(detailed) {
+                        while (detailed && diagnostics.detailActive()) kotlinx.coroutines.delay(1_000)
+                    }
+                    SettingsScreen(state = state.copy(detailedUsb = detailed), callbacks = callbacks)
                 }
             }
         }
@@ -184,6 +191,7 @@ class SettingsFragment : Fragment() {
             usbChunkMiB = settings.usbChunkMiB,
             usbOpenShooting = settings.usbOpenShooting,
             liveViewFpsLabel = settings.liveViewFpsLabel,
+            histogramCorner = settings.chartPlacementLabel,
             markAutoDownload = settings.markAutoDownload,
             cameraLocationEnabled = settings.cameraLocationEnabled,
             cameraLocationStatusText = formatCameraLocationStatus(cameraLocationSync.status.value),
@@ -224,6 +232,14 @@ class SettingsFragment : Fragment() {
         onToggleStartShooting = { enabled ->
             settings.startOnShooting = enabled
             uiState.update { it.copy(startOnShooting = enabled) }
+        },
+        onClickHistogramCorner = {
+            val choices = HistogramCorner.entries
+            singleChoice("选择预设将重置横竖屏拖动位置", choices.map { it.label }.toTypedArray() + "恢复默认位置",
+                settings.chartPlacementLabel) { selected ->
+                settings.histogramCorner = choices.firstOrNull { it.label == selected } ?: HistogramCorner.TOP_START
+                uiState.update { it.copy(histogramCorner = settings.chartPlacementLabel) }
+            }
         },
         onClickUsbChunk = {
             val sizes = listOf(1, 4, 8)
@@ -333,6 +349,7 @@ class SettingsFragment : Fragment() {
             eventLogger.event("setting", "key" to "glass_reduce_transparency", "value" to checked)
         },
         onClickConnDiag = { showConnDiagDialog() },
+        onToggleDetailedUsb = { eventLogger.usbDiagnostics.setDetail(it) },
         onClickLabs = { showLabFlagsDialog() },
         onToggleBackgroundRun = { checked ->
             eventLogger.event("setting", "key" to "background_run", "value" to checked)
@@ -347,7 +364,7 @@ class SettingsFragment : Fragment() {
             val options = arrayOf("跟随系统", "浅色", "深色")
             NlGlass.dialog(requireContext())
                 .setTitle("深浅色模式")
-                .setItems(options) { _, which ->
+                .optionButtons(options) { _, which ->
                     AppCompatDelegate.setDefaultNightMode(
                         when (which) {
                             1 -> AppCompatDelegate.MODE_NIGHT_NO
@@ -795,6 +812,9 @@ class SettingsFragment : Fragment() {
                 getString(R.string.camera_location_status_paused)
             CameraLocationStatus.WaitingForCamera ->
                 getString(R.string.camera_location_status_waiting_camera)
+            CameraLocationStatus.WaitingForIdle -> "USB 正忙，暂停监看并等下载完成后自动同步"
+            CameraLocationStatus.ClearPending -> "已停止定位，等待暂停监看和下载完成后清除原机身位置"
+            CameraLocationStatus.ClearUnconfirmed -> "未确认清除旧位置，请检查原机身设置"
             CameraLocationStatus.Locating -> getString(R.string.camera_location_status_locating)
             is CameraLocationStatus.Synced -> getString(
                 R.string.camera_location_status_synced,
@@ -950,7 +970,7 @@ class SettingsFragment : Fragment() {
         super.onHiddenChanged(hidden)
         if (!hidden) {
             val dockSpace = (activity as? MainActivity)?.dockSpace() ?: 0
-            uiState.update { it.copy(dockBottomPaddingPx = dockSpace) }
+            uiState.update { it.copy(dockBottomPaddingPx = dockSpace, histogramCorner = settings.chartPlacementLabel) }
         }
     }
 

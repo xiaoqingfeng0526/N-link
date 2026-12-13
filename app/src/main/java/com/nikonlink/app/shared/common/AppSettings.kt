@@ -7,6 +7,13 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
 
+enum class HistogramCorner(val label: String, val end: Boolean, val lower: Boolean) {
+    TOP_START("左上", false, false), TOP_END("右上", true, false),
+    BOTTOM_START("左下", false, true), BOTTOM_END("右下", true, true)
+}
+
+data class HistogramPosition(val x: Float, val y: Float)
+
 /**
  * 应用设置统一入口（SharedPreferences 封装）。
  *
@@ -86,10 +93,6 @@ class AppSettings @Inject constructor(
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    var cameraOsdEnabled: Boolean
-        get() = prefs.getBoolean("camera_osd", false)
-        set(value) = prefs.edit().putBoolean("camera_osd", value).apply()
-
     var appOsdEnabled: Boolean
         get() = prefs.getBoolean("app_osd", true)
         set(value) = prefs.edit().putBoolean("app_osd", value).apply()
@@ -125,12 +128,48 @@ class AppSettings @Inject constructor(
         set(value) = prefs.edit().putBoolean("background_run_prompt_shown", value).apply()
 
     /**
-     * 亮度直方图开关（优化项 4）：遥控拍摄界面是否显示实时直方图。
+     * 直方图开关（优化项 4）：遥控拍摄界面是否显示实时直方图。
      * 默认关闭——直方图是进阶工具，默认铺开会遮挡取景画面。
      */
     var histogramEnabled: Boolean
         get() = prefs.getBoolean("histogram_enabled", false)
         set(value) = prefs.edit().putBoolean("histogram_enabled", value).apply()
+
+    // Preserve RGB for upgrades from preview 43; changing mode must never toggle visibility.
+    var histogramRgb: Boolean
+        get() = prefs.getBoolean("histogram_rgb", true)
+        set(value) = prefs.edit().putBoolean("histogram_rgb", value).apply()
+
+    // Fractions of the available travel, not absolute pixels or a screen centre.
+    // Choosing any preset deliberately clears both independent manual positions.
+    private fun chartKey(landscape: Boolean) = if (landscape) "histogram_land" else "histogram_port"
+    fun chartPosition(landscape: Boolean): HistogramPosition? {
+        val key = chartKey(landscape)
+        val x = prefs.getFloat("${key}_x", -1f)
+        val y = prefs.getFloat("${key}_y", -1f)
+        return if (x in 0f..1f && y in 0f..1f) HistogramPosition(x, y) else null
+    }
+
+    fun moveChart(landscape: Boolean, point: HistogramPosition) {
+        if (point.x !in 0f..1f || point.y !in 0f..1f) return
+        val key = chartKey(landscape)
+        prefs.edit().putFloat("${key}_x", point.x).putFloat("${key}_y", point.y).apply()
+    }
+
+    val chartPlacementLabel: String get() =
+        if (chartPosition(false) != null || chartPosition(true) != null) "自由拖动" else histogramCorner.label
+
+    var histogramCorner: HistogramCorner
+        get() = HistogramCorner.entries.find { it.name == prefs.getString("histogram_corner", null) }
+            ?: HistogramCorner.TOP_START
+        set(value) {
+            val change = prefs.edit().putString("histogram_corner", value.name)
+            for (landscape in listOf(false, true)) {
+                val key = chartKey(landscape)
+                change.remove("${key}_x").remove("${key}_y")
+            }
+            change.apply()
+        }
 
     var startOnShooting: Boolean
         get() = prefs.getBoolean("start_on_shooting", false)

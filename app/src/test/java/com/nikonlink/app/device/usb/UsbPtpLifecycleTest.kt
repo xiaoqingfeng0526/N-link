@@ -7,6 +7,7 @@ import android.hardware.usb.*
 import com.nikonlink.app.device.ap.ApConnectionService
 import com.nikonlink.app.device.connect.ConnFlags
 import com.nikonlink.app.shared.common.AppEventLogger
+import com.nikonlink.app.shared.common.UsbDiagnostics
 import io.mockk.*
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -120,6 +121,222 @@ class UsbPtpLifecycleTest {
         }
     }
 
+    @Test fun fiveSimulatedDetachAttachCyclesIgnoreStaleMonitorFailure() = runBlocking {
+        Fixture().use { f ->
+            f.start()
+            f.awaitConnected()
+            repeat(5) {
+                val old = f.manager.sessionGeneration
+                f.detach(f.device)
+                assertFalse(f.manager.isConnected())
+                f.manager.checkExistingDevice()
+                f.awaitConnected()
+                f.manager.onMonitorLinkLost(old)
+                assertTrue(f.manager.isConnected())
+                assertNotEquals(old, f.manager.sessionGeneration)
+            }
+            verify(exactly = 6) { f.usb.openDevice(f.device) }
+            verify(exactly = 0) { f.usb.requestPermission(any<UsbDevice>(), any<android.app.PendingIntent>()) }
+        }
+    }
+
+    @Test fun lateSystemGrantOpensOnceWithoutPrompt() = runBlocking {
+        Fixture().use { f ->
+            every { f.usb.hasPermission(f.device) } returns false
+            f.start()
+            repeat(4) { f.manager.checkExistingDevice() }
+            assertNotNull(f.job("grantProbe"))
+            every { f.usb.hasPermission(f.device) } returns true
+            f.awaitConnected()
+            verify(exactly = 1) { f.usb.openDevice(f.device) }
+            verify(exactly = 0) { f.usb.requestPermission(any<UsbDevice>(), any<android.app.PendingIntent>()) }
+        }
+    }
+
+    @Test fun explicitHandoffRequiresNewUserAction() = runBlocking {
+        Fixture().use { f ->
+            f.start()
+            f.awaitConnected()
+            f.manager.releaseToBody(f.manager.sessionGeneration)
+            repeat(3) { f.manager.checkExistingDevice() }
+            assertFalse(f.manager.isConnected())
+            assertTrue(f.manager.handedOff)
+            f.manager.checkExistingDevice(notifyWhenAbsent = true)
+            f.awaitConnected()
+            assertFalse(f.manager.handedOff)
+            verify(exactly = 2) { f.usb.openDevice(f.device) }
+        }
+    }
+
+    @Test fun lateDetachOfPreviousEnumerationDoesNotCancelReplacementGrant() = runBlocking {
+        Fixture().use { f ->
+            f.start()
+            f.awaitConnected()
+            val old = f.manager.sessionGeneration
+            val next = mockk<UsbDevice> {
+                every { deviceName } returns "/dev/bus/usb/replacement"
+                every { vendorId } returns 0x04b0
+                every { productId } returns 0x0455
+            }
+            every { f.usb.deviceList } returns hashMapOf(next.deviceName to next)
+            every { f.usb.hasPermission(next) } returns false
+            f.manager.checkExistingDevice()
+            assertFalse(f.manager.isConnected())
+            assertNotEquals(old, f.manager.sessionGeneration)
+            val probe = requireNotNull(f.job("grantProbe"))
+            f.detach(f.device)
+            repeat(3) { f.manager.checkExistingDevice() }
+            assertSame(probe, f.job("grantProbe"))
+            assertTrue(probe.isActive)
+            verify(exactly = 0) { f.usb.openDevice(next) }
+            verify(exactly = 0) { f.usb.requestPermission(any<UsbDevice>(), any<android.app.PendingIntent>()) }
+        }
+    }
+
+    @Test fun manualEntryAppearsBeforeFullTimeoutButLateSystemGrantStillWorks() = runBlocking {
+        Fixture().use { f ->
+            every { f.usb.hasPermission(f.device) } returns false
+            f.start()
+            withTimeout(2200) {
+                while (f.manager.usbState.value != UsbConnectionState.PERMISSION_DENIED) delay(10)
+            }
+            assertTrue(f.job("grantProbe")!!.isActive)
+            every { f.usb.hasPermission(f.device) } returns true
+            f.awaitConnected()
+            verify(exactly = 1) { f.usb.openDevice(f.device) }
+            verify(exactly = 0) { f.usb.requestPermission(any<UsbDevice>(), any<android.app.PendingIntent>()) }
+        }
+    }
+
+    @Test fun localLossBeforeHostDetachKeepsBothEventsWithoutDeviceIdentifiers() = runBlocking {
+        Fixture().use { f ->
+            f.start()
+            f.awaitConnected()
+            val old = f.manager.sessionGeneration
+            f.diagnostics.frame(old)
+            f.manager.onMonitorLinkLost(old)
+            f.detach(f.device)
+            val report = f.diagnostics.snapshot(f.manager.usbState.value, false, true).render()
+            assertTrue(report, "action=CHECK source=STARTUP" in report)
+            assertTrue(report, "action=OPEN source=PTP" in report)
+            assertTrue(report, "action=LOST source=MONITOR" in report)
+            assertTrue(report, "action=CHECK source=LINK_PROBE enum_id=1 session=$old granted=true" in report)
+            assertTrue(report, report.indexOf("action=DETACH") > report.indexOf("action=LOST"))
+            assertTrue("standby=true" in report)
+            assertFalse("/dev/" in report)
+            verify(exactly = 0) { f.usb.requestPermission(any<UsbDevice>(), any<android.app.PendingIntent>()) }
+        }
+    }
+
+    @Test fun usbFilterIsDiscoverableByDefaultAndRegularQueries() {
+        val app = org.robolectric.RuntimeEnvironment.getApplication()
+        val pm = app.packageManager
+        val intent = Intent(UsbManager.ACTION_USB_DEVICE_ATTACHED).setPackage(app.packageName)
+        for (flags in listOf(0, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)) {
+            val result = pm.queryIntentActivities(intent, flags or android.content.pm.PackageManager.GET_META_DATA)
+            val main = result.single { it.activityInfo.name == "com.nikonlink.app.MainActivity" }
+            assertTrue(main.activityInfo.exported)
+            assertTrue(main.activityInfo.metaData.getInt(UsbManager.ACTION_USB_DEVICE_ATTACHED) != 0)
+            intent.addCategory(Intent.CATEGORY_DEFAULT)
+        }
+    }
+
+    @Test fun coldIntentPrecedesConnectionServiceAndOnlyItsCurrentTargetOpens() = runBlocking {
+        Fixture().use { f ->
+            val other = mockk<UsbDevice> {
+                every { deviceName } returns "second"
+                every { vendorId } returns 1200
+                every { productId } returns 1100
+            }
+            every { f.usb.deviceList } returns linkedMapOf("second" to other, f.device.deviceName to f.device)
+            val intent = mockk<Intent>()
+            every { intent.action } returns UsbManager.ACTION_USB_DEVICE_ATTACHED
+            every { intent.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE) } returns f.device
+            assertTrue(f.manager.onActivityAttach(intent, UsbDiagnostics.Source.ACTIVITY_CREATE))
+            verify(exactly = 0) { f.usb.openDevice(any()) }
+            f.start()
+            f.awaitConnected()
+            verify(exactly = 1) { f.usb.openDevice(f.device) }
+            verify(exactly = 0) { f.usb.openDevice(other) }
+            val report = f.diagnostics.snapshot(f.manager.usbState.value, true, false).render()
+            val entry = report.indexOf("action=CHECK source=ACTIVITY_CREATE")
+            val opening = report.indexOf("action=OPEN_CHECK source=PTP")
+            val opened = report.indexOf("action=OPEN source=PTP")
+            assertTrue(report, entry >= 0 && opening > entry && opened > opening)
+            assertFalse("action=REQUEST " in report)
+        }
+    }
+
+    @Test fun attachActivityUsesItsCurrentTargetBeforePromptColdAndWarm() = runBlocking {
+        for (source in listOf(UsbDiagnostics.Source.ACTIVITY_CREATE, UsbDiagnostics.Source.ACTIVITY_INTENT)) {
+            Fixture().use { f ->
+                every { f.usb.hasPermission(f.device) } returns false
+                f.start()
+                val stale = mockk<UsbDevice> { every { deviceName } returns "old-camera" }
+                val intent = mockk<Intent>()
+                every { intent.action } returns UsbManager.ACTION_USB_DEVICE_ATTACHED
+                every { intent.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE) } returns stale
+                assertFalse(f.manager.onActivityAttach(intent, source))
+                verify(exactly = 0) { f.usb.openDevice(any()) }
+                val other = mockk<UsbDevice> {
+                    every { deviceName } returns "other"
+                    every { vendorId } returns 1200
+                    every { productId } returns 1100
+                }
+                every { f.usb.deviceList } returns linkedMapOf("other" to other, f.device.deviceName to f.device)
+                every { intent.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE) } returns f.device
+                every { f.usb.hasPermission(f.device) } returns true
+                assertTrue(f.manager.onActivityAttach(intent, source))
+                f.awaitConnected()
+                f.manager.onActivityResumed()
+                f.manager.onActivityAttach(intent, source)
+                verify(exactly = 1) { f.usb.openDevice(f.device) }
+                verify(exactly = 0) { f.usb.openDevice(other) }
+                verify(exactly = 0) { f.usb.requestPermission(any<UsbDevice>(), any<android.app.PendingIntent>()) }
+                val report = f.diagnostics.snapshot(f.manager.usbState.value, true, false).render()
+                assertTrue(report, "action=ATTACH_TARGET source=$source" in report)
+                assertTrue(report, "action=OPEN_CHECK source=PTP" in report)
+                assertFalse(report, "action=REQUEST " in report)
+                assertFalse("/dev/" in report)
+            }
+        }
+    }
+
+    @Test fun grantRevokedBeforeOpenIsNotTrustedAndReturningGrantIsObserved() = runBlocking {
+        Fixture().use { f ->
+            every { f.usb.hasPermission(f.device) } returnsMany listOf(true, false)
+            f.start()
+            withTimeout(3000) { while (f.manager.usbState.value != UsbConnectionState.PERMISSION_DENIED) delay(5) }
+            verify(exactly = 0) { f.usb.openDevice(any()) }
+            every { f.usb.hasPermission(f.device) } returns true
+            f.manager.onActivityResumed()
+            f.awaitConnected()
+            verify(exactly = 1) { f.usb.openDevice(f.device) }
+            verify(exactly = 0) { f.usb.requestPermission(any<UsbDevice>(), any<android.app.PendingIntent>()) }
+        }
+    }
+
+    @Test fun authorizedDeviceSurvivesPtpFailureWithoutPretendingUsbDetached() = runBlocking {
+        Fixture().use { f ->
+            f.start()
+            f.awaitConnected()
+            val previous = f.manager.sessionGeneration
+            f.manager.onMonitorLinkLost(previous)
+            assertEquals(UsbConnectionState.ERROR, f.manager.usbState.value)
+            assertTrue(f.manager.recoveringMonitor)
+            assertEquals("monitor_link_stalled", f.manager.usbFailCode.value)
+            f.awaitConnected()
+            f.manager.onMonitorLinkLost(previous)
+            assertTrue(f.manager.isConnected())
+            assertFalse(f.manager.recoveringMonitor)
+            val report = f.diagnostics.snapshot(f.manager.usbState.value, true, false).render()
+            assertTrue(report, "action=SAME_DEVICE_RECOVERY source=MONITOR enum_id=1" in report)
+            assertFalse(report, "action=NO_DEVICE" in report)
+            assertFalse(report, "action=REQUEST " in report)
+            verify(exactly = 2) { f.usb.openDevice(f.device) }
+        }
+    }
+
     private class Fixture(grace: Boolean = false, apActive: Boolean = false) : AutoCloseable {
         val context = mockk<Context>(relaxed = true)
         val usb = mockk<UsbManager>()
@@ -131,6 +348,7 @@ class UsbPtpLifecycleTest {
         @Volatile var closed = false
         private var tx = 0
         val manager: UsbPtpManager
+        val diagnostics = UsbDiagnostics()
 
         init {
             every { context.getSystemService(Context.USB_SERVICE) } returns usb
@@ -174,7 +392,9 @@ class UsbPtpLifecycleTest {
             every { flags.isEnabled(ConnFlags.USB_GRACE) } returns grace
             val ap = mockk<ApConnectionService>()
             every { ap.engaged } returns apActive
-            manager = UsbPtpManager(context, mockk<AppEventLogger>(relaxed = true), flags, ap)
+            val logger = mockk<AppEventLogger>(relaxed = true)
+            every { logger.usbDiagnostics } returns diagnostics
+            manager = UsbPtpManager(context, logger, flags, ap)
         }
 
         fun start() = manager.start(scope)

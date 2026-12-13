@@ -1,6 +1,5 @@
 package com.nikonlink.app.ui.component
 
-import android.graphics.Bitmap
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
@@ -10,41 +9,45 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
-import kotlin.math.max
+import com.nikonlink.app.camera.liveview.PseudoColorLut
 
-/**
- * Pure Compose luminance histogram (replaces HistogramView in Compose screens, spec §4.12).
- * Draws 12dp rounded background + 3 vertical grid lines + 64 luminance bins in a single Canvas.
- */
-object HistogramSampler {
+/** Three contiguous R/G/B arrays share the same scale; the tail of FrameSampler's
+ * reusable pixel buffer is invalid when the aspect ratio changes. */
+internal object HistogramSampler {
     const val BIN_COUNT = 64
+    const val RGB_SIZE = BIN_COUNT * 3
+    const val INTERVAL_MS = 250L
 
-    fun computeBins(bitmap: Bitmap): FloatArray {
-        val w = bitmap.width
-        val h = bitmap.height
-        if (w <= 0 || h <= 0) return FloatArray(BIN_COUNT)
+    fun sample(pixels: IntArray, count: Int, rgb: Boolean): FloatArray {
+        if (rgb) return rgb(pixels, count)
+        require(count in 0..pixels.size)
         val bins = IntArray(BIN_COUNT)
-        val stepX = max(1, w / 64)
-        val stepY = max(1, h / 48)
-        var y = 0
-        while (y < h) {
-            var x = 0
-            while (x < w) {
-                val px = bitmap.getPixel(x, y)
-                val r = (px shr 16) and 0xFF
-                val g = (px shr 8) and 0xFF
-                val b = px and 0xFF
-                val lum = (77 * r + 150 * g + 29 * b) shr 8
-                val idx = (lum * BIN_COUNT) shr 8
-                bins[idx.coerceIn(0, BIN_COUNT - 1)]++
-                x += stepX
-            }
-            y += stepY
+        var peak = 1
+        for (i in 0 until count) {
+            val y = PseudoColorLut.lumaOf(pixels[i]) ushr 2
+            peak = maxOf(peak, ++bins[y])
         }
-        val peak = bins.maxOrNull()?.coerceAtLeast(1) ?: 1
-        return FloatArray(BIN_COUNT) { i -> bins[i].toFloat() / peak.toFloat() }
+        return FloatArray(BIN_COUNT) { bins[it].toFloat() / peak }
+    }
+
+    fun rgb(pixels: IntArray, count: Int): FloatArray {
+        require(count in 0..pixels.size)
+        val bins = IntArray(RGB_SIZE)
+        var peak = 1
+        for (i in 0 until count) {
+            val argb = pixels[i]
+            val r = (argb ushr 18) and 63
+            val g = BIN_COUNT + ((argb ushr 10) and 63)
+            val b = BIN_COUNT * 2 + ((argb ushr 2) and 63)
+            peak = maxOf(peak, ++bins[r], ++bins[g])
+            peak = maxOf(peak, ++bins[b])
+        }
+        return FloatArray(RGB_SIZE) { bins[it].toFloat() / peak }
     }
 }
+
+private val channels = listOf(Color(0xFFFF575E), Color(0xFF4AE782), Color(0xFF51A8FF))
+private val lumaChannel = listOf(Color.White)
 
 @Composable
 fun NLinkHistogramCanvas(
@@ -76,23 +79,22 @@ fun NLinkHistogramCanvas(
         }
 
         val bins = binsProvider()
-        val count = bins.size.coerceAtLeast(1)
-        val gap = 1f
-        val slot = w / count
-        val barWidth = max(1f, slot - gap)
-        val barColor = Color(0xCCFFFFFF)
-        for (i in 0 until count) {
-            val ratio = bins[i]
-            if (ratio <= 0f) continue
-            val barH = max(1f, ratio * h)
-            val left = i * slot + gap / 2f
-            val top = h - barH
-            val isClip = (i == 0 || i == count - 1) && ratio >= 0.98f
-            drawRect(
-                color = if (isClip) Color.White else barColor,
-                topLeft = Offset(left, top),
-                size = Size(barWidth, barH),
-            )
+        val count = HistogramSampler.BIN_COUNT
+        val palette = when (bins.size) {
+            count -> lumaChannel
+            HistogramSampler.RGB_SIZE -> channels
+            else -> return@Canvas
+        }
+        val step = w / count
+        palette.forEachIndexed { c, color ->
+            var previous: Offset? = null
+            for (i in 0 until count) {
+                val value = bins[c * count + i]
+                val point = Offset((i + .5f) * step, h - value * (h - 2.dp.toPx()) - 1.dp.toPx())
+                if (value > 0f) drawLine(color.copy(alpha = .28f), point, Offset(point.x, h), step)
+                previous?.let { drawLine(color, it, point, 1.dp.toPx()) }
+                previous = point
+            }
         }
     }
 }

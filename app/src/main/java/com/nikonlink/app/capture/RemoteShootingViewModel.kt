@@ -32,6 +32,8 @@ class RemoteShootingViewModel @Inject constructor(
     }
 
     /** 切换画面模式（联动/遥控）；结果由 shootingMessage 透出 */
+    suspend fun restoreBodyControl() = remoteManager.setCameraDisplayMode(false)
+
     fun setCameraDisplayMode(remote: Boolean) {
         viewModelScope.launch { remoteManager.setCameraDisplayMode(remote) }
     }

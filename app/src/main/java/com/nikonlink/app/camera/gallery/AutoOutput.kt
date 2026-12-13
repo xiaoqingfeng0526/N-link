@@ -3,7 +3,7 @@ package com.nikonlink.app.camera.gallery
 import com.nikonlink.app.camera.gallery.studio.finish.FinishRecipe
 
 /** Snapshot the output choice and recipe when the camera reports the new photo. */
-data class AutoOutput(val jpeg: Boolean, val nef: Boolean, val recipe: FinishRecipe?) {
+data class AutoOutput(val jpeg: Boolean, val nef: Boolean, val recipe: FinishRecipe?, val manualCopy: Boolean = false) {
     enum class Mode(val label: String) { JPEG("仅 JPEG"), NEF("仅 NEF"), BOTH("JPEG + NEF") }
 
     companion object {

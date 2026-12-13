@@ -36,6 +36,23 @@ class LiveViewViewModel @Inject constructor(
      */
     private var hostId: String? = null
     private var delayedRelease: Job? = null
+    private var backgroundRelease: Job? = null
+
+    /** A quick trip to another app may reuse only a running USB tab session.
+     * Suspend reads; never open a connection here, nor extend the original tab timeout. */
+    fun setAppBackground(background: Boolean) {
+        backgroundRelease?.cancel()
+        backgroundRelease = null
+        if (delayedRelease == null) return
+        if (!background) {
+            liveViewManager.parkUsbTab(false)
+        } else if (liveViewManager.parkUsbTab(true)) {
+            backgroundRelease = viewModelScope.launch {
+                delay(8_000L)
+                endTabGracePeriod()
+            }
+        } else endTabGracePeriod()
+    }
 
     fun keepWarmForTabSwitch() {
         if (hostId == null || liveViewState.value != LiveViewState.RUNNING) return
@@ -56,6 +73,8 @@ class LiveViewViewModel @Inject constructor(
     }
 
     private fun cancelDelayedRelease() {
+        backgroundRelease?.cancel()
+        backgroundRelease = null
         delayedRelease?.cancel()
         delayedRelease = null
         liveViewManager.setTabIdle(false)
@@ -72,9 +91,16 @@ class LiveViewViewModel @Inject constructor(
         liveViewManager.attachHost(id)
     }
 
-    private var pendingStart: kotlinx.coroutines.Job? = null
-    fun startLiveView() {
-        if (pendingStart?.isActive == true) return
+    var pausedByUser = false
+    var monitoringUsb = false
+    private var pendingStart: Job? = null
+    private var requestedGeneration: Int? = null
+    fun startLiveView(usbGeneration: Int? = null) {
+        if (pendingStart?.isActive == true &&
+            (usbGeneration == null || requestedGeneration == usbGeneration)) return
+        requestedGeneration = usbGeneration
+        // A generation change while a stale start is draining needs a new start.
+        // LiveViewManager serializes both attempts on the existing start mutex.
         pendingStart = viewModelScope.launch { liveViewManager.startLiveView() }
     }
 
@@ -97,6 +123,11 @@ class LiveViewViewModel @Inject constructor(
     }
 
     /** 用户主动点停：`byUser=true` 会让本次会话不再被自动恢复路径拉起。 */
+    suspend fun stopForHandoff(): Boolean {
+        stopLiveView()
+        return liveViewManager.awaitStop()
+    }
+
     fun stopLiveView() {
         cancelDelayedRelease()
         liveViewManager.stopLiveView(byUser = true)

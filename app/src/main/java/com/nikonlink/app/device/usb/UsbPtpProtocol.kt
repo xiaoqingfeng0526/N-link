@@ -36,6 +36,7 @@ object UsbPtpProtocol {
 
     // Known Nikon Product IDs (Z series)
     val NIKON_PRODUCT_IDS = mapOf(
+        0x044C to "Z 6II", // NIKON DSC Z 6_2: available before GetDeviceInfo completes
         0x0455 to "Z 50II",
         0x043A to "Z 50II",
         0x0439 to "Z 6III",

@@ -14,11 +14,20 @@ object NefEmbeddedPreview {
             FileInputStream(descriptor.fileDescriptor).use { extract(it.channel) }
         }
 
-    internal fun extract(channel: FileChannel): ByteArray? = runCatching {
-        val length = channel.size()
+    internal fun extract(channel: FileChannel): ByteArray? = find(channel, channel.size())
+
+    /** During transfer use the original TIFF length to avoid accepting a small thumbnail
+     * while a larger JPEG or a SubIFD has not arrived yet. Never read the RAW strips. */
+    internal fun completePreview(channel: FileChannel, originalLength: Long): ByteArray? =
+        find(channel, originalLength)?.takeIf {
+            it.size >= 64 * 1024 && it[it.lastIndex - 1] == 0xff.toByte() && it.last() == 0xd9.toByte()
+        }
+
+    private fun find(channel: FileChannel, length: Long): ByteArray? = runCatching {
+        val available = channel.size()
         var endian = ByteOrder.LITTLE_ENDIAN
         fun read(offset: Long, size: Int): ByteBuffer {
-            require(offset >= 0 && offset + size <= length)
+            require(offset >= 0 && offset + size <= available)
             val data = ByteBuffer.allocate(size).order(endian)
             while (data.hasRemaining()) require(channel.read(data, offset + data.position()) > 0)
             return data.apply { flip() }

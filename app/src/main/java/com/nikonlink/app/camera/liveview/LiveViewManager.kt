@@ -117,6 +117,7 @@ class LiveViewManager @Inject constructor(
     private val hostRegistry = LiveViewHostRegistry()
 
     private var frameJob: Job? = null
+    private var initialFrame: ByteArray? = null
     private var consecutiveErrors = 0
 
     /** 连续「相机没出帧/在忙」计数（与错误分开：前者不是链路故障） */
@@ -127,6 +128,9 @@ class LiveViewManager @Inject constructor(
 
     // The camera that received Start must also receive the frame requests and End.
     @Volatile private var sessionChannel: LvChannel? = null
+    @Volatile private var streamUsbGeneration = -1
+    private fun sameStream() = sessionChannel === connectedChannel() &&
+        (sessionChannel !== usbChannel || streamUsbGeneration == usbPtpManager.sessionGeneration)
 
     /**
      * 启动串行化锁。
@@ -146,6 +150,7 @@ class LiveViewManager @Inject constructor(
      */
     @Volatile
     private var userStopped = false
+    internal val explicitlyStopped get() = userStopped
 
     /**
      * 帧错误宽限期截止时间（epoch ms）。
@@ -172,7 +177,8 @@ class LiveViewManager @Inject constructor(
     val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
 
     /** 最新帧数据（JPEG/MJPEG） */
-    private val _latestFrame = MutableSharedFlow<LiveViewFrame>(extraBufferCapacity = 2)
+    private val _latestFrame = MutableSharedFlow<LiveViewFrame>(extraBufferCapacity = 1,
+        onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST)
     val latestFrame: SharedFlow<LiveViewFrame> = _latestFrame.asSharedFlow()
 
     /** 帧率统计 */
@@ -298,8 +304,17 @@ class LiveViewManager @Inject constructor(
     fun activeHosts(): List<String> = hostRegistry.snapshot()
 
     private val tabIdle = MutableStateFlow(false)
+    private val parked = MutableStateFlow(false)
+
+    internal fun parkUsbTab(value: Boolean): Boolean {
+        if (value && (!tabIdle.value || sessionChannel !== usbChannel || !sameStream() ||
+                !isRunning() || userStopped || usbPtpManager.handedOff)) return false
+        parked.value = value
+        return true
+    }
 
     internal fun setTabIdle(idle: Boolean) {
+        if (!idle) parked.value = false
         if (tabIdle.compareAndSet(!idle, idle)) {
             eventLogger.event("lv_tab", "idle" to idle, "fps" to _fps.value)
             Timber.tag(TAG).i("Tab idle=%s, previous fps=%d", idle, _fps.value)
@@ -335,7 +350,7 @@ class LiveViewManager @Inject constructor(
      */
     suspend fun startLiveView(): Boolean = managerScope.async(start = CoroutineStart.UNDISPATCHED) {
         startMutex.withLock {
-            if (_liveViewState.value == LiveViewState.RUNNING && sessionChannel !== connectedChannel()) {
+            if (_liveViewState.value == LiveViewState.RUNNING && !sameStream()) {
                 stopLocked()
             }
             startLiveViewLocked()
@@ -384,6 +399,7 @@ class LiveViewManager @Inject constructor(
         // LiveViewManager，监看进行中进全屏不重启，帧循环无缝延续。
         if (_liveViewState.value == LiveViewState.RUNNING) return true
         sessionChannel = connectedChannel()
+        streamUsbGeneration = if (sessionChannel === usbChannel) usbPtpManager.sessionGeneration else -1
         if (sessionChannel == null) {
             Timber.tag(TAG).w("PTP not connected")
             _liveViewState.value = LiveViewState.ERROR
@@ -391,6 +407,8 @@ class LiveViewManager @Inject constructor(
             return false
         }
 
+        initialFrame = null
+        if (sessionChannel === usbChannel) usbPtpManager.startupStage("start_lv", streamUsbGeneration)
         _liveViewState.value = LiveViewState.STARTING
         _errorMessage.value = null
         return withContext(Dispatchers.IO) {
@@ -441,7 +459,7 @@ class LiveViewManager @Inject constructor(
                     eventLogger.event("lv_profile_write", "code" to "0xD1AC", "written" to profileOk)
                 }
                 val success = startLiveViewCommand()
-                if (success) {
+                if (success && sameStream()) {
                     _liveViewState.value = LiveViewState.RUNNING
                     userStopped = false
                     consecutiveErrors = 0
@@ -456,7 +474,8 @@ class LiveViewManager @Inject constructor(
                         apLinkLocks.retainStreaming()
                         apConnection.markStreaming(true)
                     }
-                    startFrameLoop()
+                    startFrameLoop(initialFrame)
+                    initialFrame = null
                     Timber.tag(TAG).i("✓ Live View started")
                     // 启动后一次性试读候选 AF 属性码，打日志供真机标定（只读、不阻断）。
                     // AP 下跳过：这 11 次属性读排在同一把命令串行锁上，会和最初的帧抢通道
@@ -507,23 +526,28 @@ class LiveViewManager @Inject constructor(
 
     /**
      * RC-9/10/11 闭环启动：
-     * 1) 先读 0xD1A4 禁止条件位图——只记录与提示，不阻断（位含义无权威定义）；
-     * 2) 每一轮都重发 0x9201（相机假成功/状态回退后，重发才有效）；
-     * 3) 返回成功后等 300ms 再拉一帧 0x9203 验真，探测失败不计入 consecutiveErrors；
+     * Keep the first verified frame, not just the Boolean probe result.
+     * USB defers optional diagnostics until failure and polls readiness progressively.
+     * Other channels retain the original 300 ms settle.
      * 4) DeviceBusy 时用 DeviceReady 等待，最多 MAX_START_ATTEMPTS 轮。
      */
     private suspend fun startLiveViewCommand(): Boolean {
-        readProhibitCondition()?.let { desc ->
+        val usb = sessionChannel === usbChannel
+        if (!usb) readProhibitCondition()?.let { desc ->
             eventLogger.event("lv_prohibit", "reason" to desc)
             _errorMessage.value = context.getString(com.nikonlink.app.R.string.lv_err_camera_hint, desc)
         }
 
         repeat(MAX_START_ATTEMPTS) { attempt ->
             val (ok, code) = startLiveViewResult()
+            if (usb && !sameStream()) return false
+            if (usb && !ok && attempt == 0) readProhibitCondition()?.let { desc ->
+                eventLogger.event("lv_prohibit", "reason" to desc)
+            }
             when {
                 ok -> {
-                    delay(LV_START_SETTLE_MS)
-                    if (probeLiveViewFrame()) {
+                    if (probeLiveViewFrame(usb)) {
+                        if (usb) usbPtpManager.startupStage("first_frame", streamUsbGeneration)
                         eventLogger.event("lv_probe", "ok" to true, "attempt" to attempt)
                         return true
                     }
@@ -578,12 +602,25 @@ class LiveViewManager @Inject constructor(
      * RC-11 假成功验证：真正拉一帧 0x9203。
      * 失败不计入 consecutiveErrors（帧循环的错误计数只管运行期）。
      */
-    private suspend fun probeLiveViewFrame(): Boolean {
-        return try {
-            fetchFrame()?.isNotEmpty() == true
-        } catch (_: Exception) {
-            false
+    private suspend fun probeLiveViewFrame(usb: Boolean): Boolean {
+        val waits = if (usb) longArrayOf(50, 80, 170) else longArrayOf(LV_START_SETTLE_MS)
+        for (wait in waits) {
+            delay(wait)
+            if (!sameStream()) return false
+            val frame = try {
+                fetchFrame()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return false
+            }
+            if (frame != null && frame.isNotEmpty()) {
+                initialFrame = frame
+                return true
+            }
+            if (!usb || usbPtpManager.lastFrameFailure == UsbPtpManager.LvFrameFailure.TRANSACTION) break
         }
+        return false
     }
 
     private suspend fun fetchFrame(): ByteArray? = lv().getLiveViewImage()
@@ -633,10 +670,15 @@ class LiveViewManager @Inject constructor(
         }
     }
 
+    // STOPPED is published before the last frame drains. A USB handoff must wait
+    // for EndLiveView itself before closing the session.
+    internal suspend fun awaitStop() = startMutex.withLock { _liveViewState.value == LiveViewState.STOPPED }
+
     private suspend fun stopLocked() {
         val running = _liveViewState.value == LiveViewState.RUNNING
         val channel = sessionChannel
         _liveViewState.value = LiveViewState.STOPPED
+        parked.value = false
         // Do not cancel a bulk read after its request was sent. Drain the response
         // so the next command cannot inherit a partial frame or stale transaction id.
         if (channel === usbChannel) frameJob?.join() else frameJob?.cancelAndJoin()
@@ -648,7 +690,7 @@ class LiveViewManager @Inject constructor(
         // 归还 AP 监看级 WiFi 锁（无 AP 会话时该调用无副作用）
         apLinkLocks.releaseStreaming()
         apConnection.markStreaming(false)
-        if (running && channel != null && channel === connectedChannel()) {
+        if (running && channel != null && sameStream()) {
             withContext(Dispatchers.IO) {
                 if (!runCatching { channel.stopLiveView() }.getOrDefault(false)) {
                     eventLogger.event("lv_stop_fail", "channel" to channel.javaClass.simpleName)
@@ -737,7 +779,7 @@ class LiveViewManager @Inject constructor(
      * 帧获取循环
      * PRD 5.1: 帧率 ≥ 30fps, 延迟 < 200ms
      */
-    private fun startFrameLoop() {
+    private fun startFrameLoop(first: ByteArray?) {
         frameJob?.cancel()
         frameCount = 0
         lastFpsTime = System.currentTimeMillis()
@@ -750,16 +792,34 @@ class LiveViewManager @Inject constructor(
         baselineMetrics.lvSessionStarted()
 
         frameJob = managerScope.launch(Dispatchers.IO) {
+            var pending = first
+            val usbWindow = UsbFrameWindow(android.os.SystemClock.elapsedRealtime())
+            val pacer = AfFramePacer()
             while (isActive && _liveViewState.value == LiveViewState.RUNNING) {
+                if (parked.value) {
+                    // No reads and no bitmap replay in the background. Stop and foreground
+                    // both wake this wait. Recheck the stream generation before the next PTP.
+                    parked.first { !it }
+                    continue
+                }
                 val frameStart = System.currentTimeMillis()
+                val startTick = System.nanoTime() / 1_000_000L
+                val usb = sessionChannel === usbChannel
+                val focusing = usb && !tabIdle.value && usbPtpManager.isFocusing
                 var frameArrived = false
 
                 try {
-                    if (sessionChannel !== connectedChannel()) {
+                    if (!sameStream()) {
                         stopWithError("link_dead")
                         break
                     }
-                    val imageData = fetchFrame()
+                    if (usb) usbPtpManager.frameBudget.interval = when {
+                        tabIdle.value -> 200L
+                        focusing -> AfFramePacer.PERIOD
+                        else -> LiveViewFramePacing.targetIntervalMs(currentFps())
+                    }
+                    val imageData = pending ?: fetchFrame()
+                    pending = null
                     ensureActive()
                     if (_liveViewState.value != LiveViewState.RUNNING) break
                     if (imageData != null && imageData.isNotEmpty()) {
@@ -794,9 +854,10 @@ class LiveViewManager @Inject constructor(
                         val blackout = shouldDropCaptureBlackout(imageData, System.currentTimeMillis())
                         if (!blackout) trackFrameSize(imageData.size)
                         val duplicate = dedupeFrames() && isSameFrame(imageData)
-                        if (!duplicate && !blackout && _latestFrame.tryEmit(frame)) {
-                            baselineMetrics.lvFrameDelivered()
-                        }
+                        val delivered = !duplicate && !blackout && _latestFrame.tryEmit(frame)
+                        if (delivered) baselineMetrics.lvFrameDelivered()
+                        if (usb && delivered) eventLogger.usbDiagnostics.frame(streamUsbGeneration)
+                        if (usb) sampleUsb(usbWindow, delivered, blackout, duplicate, null, focusing)
                         if (!duplicate && !blackout) baselineMetrics.lvFrameBytes(imageData.size)
                         consecutiveErrors = 0
                         stallCount = 0
@@ -831,6 +892,7 @@ class LiveViewManager @Inject constructor(
                             }
                         }
                     } else {
+                        if (usb) sampleUsb(usbWindow, false, false, false, usbPtpManager.lastFrameFailure, focusing)
                         handleFrameFailure(null)
                     }
                 } catch (e: CancellationException) {
@@ -847,13 +909,22 @@ class LiveViewManager @Inject constructor(
                 // 帧间隔控制（避免过度请求）。
                 // 指标口径跟着当前档位走：15 帧档按 66ms 判超轮，30 帧档按 33ms（一个 30fps 帧周期）。
                 // 档位每轮现读一次（SharedPreferences 是内存缓存，不产生 IO），切档下一轮即生效。
-                val elapsed = System.currentTimeMillis() - frameStart
+                val elapsed = System.nanoTime() / 1_000_000L - startTick
                 val fps = currentFps()
                 val idle = tabIdle.value
                 val idleMs = 200L // 5 fps while the view and decoder are detached.
-                baselineMetrics.setLvTargetInterval(if (idle) idleMs else LiveViewFramePacing.targetIntervalMs(fps))
+                val target = when {
+                    idle -> idleMs
+                    focusing -> AfFramePacer.PERIOD
+                    else -> frameIntervalMs(fps, frameArrived)
+                }
+                baselineMetrics.setLvTargetInterval(if (idle || focusing) target else LiveViewFramePacing.targetIntervalMs(fps))
                 baselineMetrics.lvRound(elapsed)
-                val target = if (idle) idleMs else frameIntervalMs(fps, frameArrived)
+                val due = pacer.delayMs(focusing && !idle, startTick, elapsed)
+                if (focusing && !idle) {
+                    if (due > 0) delay(due)
+                    continue
+                }
                 if (elapsed < target) {
                     if (idle) {
                         withTimeoutOrNull(target - elapsed) { tabIdle.first { !it } }
@@ -861,6 +932,19 @@ class LiveViewManager @Inject constructor(
                 }
             }
         }
+    }
+
+    private fun sampleUsb(
+        window: UsbFrameWindow, delivered: Boolean, blackout: Boolean, duplicate: Boolean,
+        failure: UsbPtpManager.LvFrameFailure?, focusing: Boolean,
+    ) {
+        val stats = window.sample(
+            android.os.SystemClock.elapsedRealtime(), delivered,
+            System.currentTimeMillis() < captureGuardUntilMs, blackout, duplicate,
+            failure == UsbPtpManager.LvFrameFailure.BUSY || failure == UsbPtpManager.LvFrameFailure.NO_FRAME,
+            failure == UsbPtpManager.LvFrameFailure.TRANSACTION, focusing,
+        ) ?: return
+        eventLogger.event("usb_lv_window", "idle" to tabIdle.value, *stats, *usbPtpManager.frameBudget.drain())
     }
 
     /**
@@ -971,6 +1055,7 @@ class LiveViewManager @Inject constructor(
         val info = LiveViewHeader.parse(data) ?: return
         lastHeaderParseMs = now
         liveViewHeader = info
+        if (sessionChannel === usbChannel) usbPtpManager.focusFeedback(info.focusDrive)
 
         val key = "${info.majorVersion}.${info.minorVersion}:" +
             "${info.wholeWidth}x${info.wholeHeight}"
@@ -1204,13 +1289,16 @@ class LiveViewManager @Inject constructor(
                         }
                         stallCount = 0
                     } else {
-                        delay(if (stallCount > 8) USB_STALL_DELAY_MS else 120L)
+                        // One transient Busy must not turn the 30 fps loop into 5–6 fps.
+                        // The loop applies its own minimum interval below.
+                        if (stallCount > 8) delay(USB_STALL_DELAY_MS)
                     }
                     return
                 }
                 // 事务失败（含超时）：先探活确认链路，别急着拆会话
                 UsbPtpManager.LvFrameFailure.TRANSACTION -> {
-                    if (!usbPtpManager.probeLinkAlive()) {
+                    if (sameStream() && !usbPtpManager.probeLinkAlive()) {
+                        usbPtpManager.onMonitorLinkLost(streamUsbGeneration)
                         return stopWithError("usb_link_dead")
                     }
                     stallCount = 0
@@ -1430,7 +1518,11 @@ class LiveViewManager @Inject constructor(
      * [com.nikonlink.app.device.connect.ConnFlags.AP_LV_CONTINUOUS_PULL] 决定，不受档位影响。
      */
     private fun frameIntervalMs(fps: Int, frameArrived: Boolean): Long =
-        LiveViewFramePacing.frameIntervalMs(
+        if (!frameArrived && sessionChannel === usbChannel && !expectedStall &&
+            usbPtpManager.lastFrameFailure in setOf(UsbPtpManager.LvFrameFailure.BUSY,
+                UsbPtpManager.LvFrameFailure.NO_FRAME) && stallCount in 1..8)
+            LiveViewFramePacing.targetIntervalMs(fps)
+        else LiveViewFramePacing.frameIntervalMs(
             fps = fps,
             channel = currentChannel(),
             apContinuousPull = isApChannel() && connFlags.isEnabled(

@@ -30,6 +30,8 @@ class CameraParamsViewModel @Inject constructor(
     val exposureProgram: StateFlow<CameraParam> = paramManager.exposureProgram
     val meteringMode: StateFlow<CameraParam> = paramManager.meteringMode
     val paramsLocked: StateFlow<Boolean> = paramManager.paramsLocked
+    internal val exposureAccess = paramManager.exposureAccess
+    suspend fun currentFocalMm() = paramManager.readCurrentFocalLengthMm()
     val cameraInfo: StateFlow<CameraInfo> = paramManager.cameraInfo
 
     // ==================== 档位真源（PRD 3.4 S1） ====================
@@ -151,6 +153,16 @@ class CameraParamsViewModel @Inject constructor(
     fun stopPolling() {
         paramManager.stopPolling()
     }
+
+    fun refreshMonitorControls() {
+        viewModelScope.launch {
+            try { paramManager.refreshMonitorControls() }
+            catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { timber.log.Timber.w(e, "Monitor refresh failed") }
+        }
+    }
+
+    internal suspend fun readWhileVisible() = paramManager.readAllParameters()
 
     fun readAll() {
         viewModelScope.launch { paramManager.readAllParameters() }

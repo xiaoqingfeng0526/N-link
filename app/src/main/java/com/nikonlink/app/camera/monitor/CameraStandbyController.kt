@@ -5,6 +5,7 @@ import com.nikonlink.app.camera.liveview.LiveViewState
 import com.nikonlink.app.device.usb.UsbConnectionState
 import com.nikonlink.app.device.usb.UsbPtpManager
 import com.nikonlink.app.shared.common.AppEventLogger
+import com.nikonlink.app.shared.common.UsbDiagnostics.Source as UsbSource
 import com.nikonlink.app.shared.common.AppSettings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -154,8 +155,13 @@ class CameraStandbyController @Inject constructor(
                             notifyRecovered()
                         }
                     }
+                    UsbConnectionState.PERMISSION_DENIED, UsbConnectionState.REQUESTING_PERMISSION -> {
+                        // A black standby overlay must never hide the in-monitor permission action.
+                        exitStandby(reason = "permission", probeNow = false)
+                    }
                     UsbConnectionState.DISCONNECTED,
                     UsbConnectionState.ERROR -> {
+                        if (usbPtpManager.handedOff || liveViewManager.explicitlyStopped) wasConnected = false
                         if (wasConnected) scheduleStandby(reason = "usb_${usb.name.lowercase()}")
                     }
                     else -> enterJob?.cancel()
@@ -188,12 +194,14 @@ class CameraStandbyController @Inject constructor(
 
     private fun scheduleStandby(reason: String) {
         if (_state.value.phase != Phase.IDLE) return
-        if (!monitorVisible) return
+        if (!monitorVisible || usbPtpManager.handedOff || liveViewManager.explicitlyStopped) return
         enterJob?.cancel()
         enterJob = scope.launch {
             delay(ENTER_DEBOUNCE_MS)
             // 去抖：这 1.2s 里相机可能又回来了（休眠唤醒 / 宽限窗内复活）
-            if (usbPtpManager.isConnected() || !monitorVisible || _state.value.phase != Phase.IDLE) {
+            if (usbPtpManager.isConnected() || !monitorVisible || _state.value.phase != Phase.IDLE ||
+                liveViewManager.explicitlyStopped || usbPtpManager.handedOff ||
+                usbPtpManager.usbState.value == UsbConnectionState.PERMISSION_DENIED) {
                 Timber.tag(TAG).i("Standby skipped: camera back or page hidden")
                 return@launch
             }
@@ -239,7 +247,7 @@ class CameraStandbyController @Inject constructor(
         }
         if (probeNow) {
             // 用户点了屏幕：别等下一个轮询点，立刻试一次
-            usbPtpManager.checkExistingDevice()
+            usbPtpManager.checkExistingDevice(source = UsbSource.STANDBY)
             startPolling(untilConnectedOnly = true)
         }
     }
@@ -274,17 +282,17 @@ class CameraStandbyController @Inject constructor(
                     }
                 }
                 // 轻探测：只枚举 USB 总线（MIUI 可能拦 ATTACHED 广播）；有相机才走完整连接
-                usbPtpManager.checkExistingDevice()
+                usbPtpManager.checkExistingDevice(source = UsbSource.STANDBY)
                 if (usbPtpManager.isConnected()) {
                     exitStandby(reason = if (waiting) "probe_connected" else "tap_connected", probeNow = false)
                     notifyRecovered()
                     return@launch
                 }
-                if (!waiting) {
-                    idleRounds++
-                    if (idleRounds >= 3) return@launch
-                }
-                delay(PROBE_INTERVAL_MS)
+                idleRounds++
+                if (!waiting && idleRounds >= 3) return@launch
+                // During a quick power cycle the system attach broadcast may be delayed.
+                // Only enumerate for a short window; never issue permission prompts here.
+                delay(if (idleRounds <= 10) 500L else PROBE_INTERVAL_MS)
             }
         }
     }

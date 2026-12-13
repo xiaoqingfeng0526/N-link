@@ -36,6 +36,8 @@ import com.nikonlink.app.device.usb.UsbPtpManager
 import com.nikonlink.app.settings.ProcessingFragment
 import com.nikonlink.app.settings.SettingsFragment
 import com.nikonlink.app.shared.common.AppEventLogger
+import com.nikonlink.app.shared.common.UsbDiagnostics.Action as UsbAction
+import com.nikonlink.app.shared.common.UsbDiagnostics.Source as UsbSource
 import com.nikonlink.app.shared.common.AppSettings
 import com.nikonlink.app.shared.ui.NlFeedback
 import com.nikonlink.app.shared.ui.glass.NlGlass
@@ -102,7 +104,51 @@ class MainActivity : AppCompatActivity() {
     @Inject
     lateinit var usbPtpManager: UsbPtpManager
 
-    /** 上一次按下返回键的时间戳；0 表示当前不在「待退出」窗口内 */
+    internal val shootingLocked = androidx.compose.runtime.mutableStateOf(false)
+    private var wasWide = false
+    private val shootingBack = ShootingBack(BACK_EXIT_INTERVAL_MS)
+    private var uprightListener: android.view.OrientationEventListener? = null
+
+    private fun clearShootingBack() {
+        shootingBack.reset()
+        uprightListener?.disable()
+        uprightListener = null
+    }
+
+    private fun leaveLandscape() {
+        // The rotate button explicitly pins portrait. Back is different: leave
+        // unlocked, but do not bounce straight back into auto-locked landscape
+        // while the user's phone is still physically horizontal.
+        shootingLocked.value = false
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        val listener = object : android.view.OrientationEventListener(this) {
+            override fun onOrientationChanged(degrees: Int) {
+                if (uprightListener !== this || wasWide ||
+                    !ShootingBack.upright(degrees) || shootingLocked.value) return
+                clearShootingBack()
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR
+            }
+        }
+        if (listener.canDetectOrientation()) {
+            uprightListener = listener
+            listener.enable()
+        } else requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR
+    }
+
+    internal fun toggleShootingLock() {
+        shootingLocked.value = !shootingLocked.value
+        clearShootingBack()
+        requestedOrientation = if (shootingLocked.value) ActivityInfo.SCREEN_ORIENTATION_LOCKED
+            else ActivityInfo.SCREEN_ORIENTATION_SENSOR
+    }
+
+    internal fun rotateShooting() {
+        clearShootingBack()
+        shootingLocked.value = wasWide
+        requestedOrientation = if (wasWide) ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+    }
+
     private var lastBackPressedAt = 0L
 
     private var usbAutoEntryJob: Job? = null
@@ -128,6 +174,9 @@ class MainActivity : AppCompatActivity() {
         liveInstances++
         // USB 相机上电：若栈上已有 MainActivity（预览 / 分享 / 全屏监看压在上面），
         // 系统会再起一个实例盖住用户当前页面 —— 让这个新实例当场退场，后台连接照旧。
+        usbPtpManager.trace(UsbAction.CREATED, UsbSource.ACTIVITY_CREATE, matched = isUsbAttachIntent(intent))
+        val attached = isUsbAttachIntent(intent) &&
+            usbPtpManager.onActivityAttach(intent, UsbSource.ACTIVITY_CREATE)
         if (isUsbAttachIntent(intent) && liveInstances > 1) {
             Timber.tag(TAG).i("USB attach launched a duplicate MainActivity -> finish, keep current page")
             finish()
@@ -150,19 +199,39 @@ class MainActivity : AppCompatActivity() {
         setupBackExit()
         if (savedInstanceState == null) {
             handleOpenTab(intent)
-            handleUsbAttachEntry(intent)
+            if (attached) handleUsbAttachEntry(intent)
         }
         checkPermissionsAndStart()
     }
 
+    override fun onResume() {
+        super.onResume()
+        usbPtpManager.trace(UsbAction.RESUME, UsbSource.ACTIVITY)
+        usbPtpManager.onActivityResumed()
+        uprightListener?.enable()
+        if (::tabFragments.isInitialized) {
+            (tabFragments[TAB_REMOTE] as? LiveViewFragment)?.setAppBackground(false)
+        }
+    }
+
+    override fun onPause() {
+        usbPtpManager.trace(UsbAction.PAUSE, UsbSource.ACTIVITY)
+        uprightListener?.disable()
+        shootingBack.reset()
+        super.onPause()
+    }
+
     override fun onStop() {
+        usbPtpManager.trace(UsbAction.STOP, UsbSource.ACTIVITY)
         if (::tabFragments.isInitialized && !isChangingConfigurations) {
-            (tabFragments[TAB_REMOTE] as? LiveViewFragment)?.endTabGracePeriod()
+            (tabFragments[TAB_REMOTE] as? LiveViewFragment)?.setAppBackground(true)
         }
         super.onStop()
     }
 
     override fun onDestroy() {
+        usbPtpManager.trace(UsbAction.DESTROY, UsbSource.ACTIVITY)
+        clearShootingBack()
         liveInstances = (liveInstances - 1).coerceAtLeast(0)
         super.onDestroy()
     }
@@ -208,8 +277,14 @@ class MainActivity : AppCompatActivity() {
 
     /** 当前可见 Tab 是否消费本次返回；目前只有相册多选态会消费。 */
     private fun handleTabBackPress(): Boolean {
-        if (activeFragment is LiveViewFragment) {
-            closeShooting()
+        (activeFragment as? LiveViewFragment)?.let { shooting ->
+            when (shootingBack.consume(shooting.closeParameterSheet(), wasWide,
+                android.os.SystemClock.elapsedRealtime())) {
+                ShootingBack.Action.SHEET -> Unit
+                ShootingBack.Action.HINT -> NlFeedback.show(this, "再返回一次退出横屏")
+                ShootingBack.Action.PORTRAIT_UNLOCKED -> leaveLandscape()
+                ShootingBack.Action.LEAVE -> closeShooting()
+            }
             return true
         }
         return (activeFragment as? TransferFragment)?.handleBackPress() == true
@@ -218,9 +293,12 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        usbPtpManager.trace(UsbAction.NEW_INTENT, UsbSource.ACTIVITY_INTENT, matched = isUsbAttachIntent(intent))
+        val attached = isUsbAttachIntent(intent) &&
+            usbPtpManager.onActivityAttach(intent, UsbSource.ACTIVITY_INTENT)
         handleOpenTab(intent)
         // App 就在前台时收到的是这里，而不是 onCreate：`singleTop` 已保证复用同一实例。
-        handleUsbAttachEntry(intent)
+        if (attached) handleUsbAttachEntry(intent)
     }
 
     private fun handleOpenTab(intent: Intent?) {
@@ -231,11 +309,11 @@ class MainActivity : AppCompatActivity() {
     /**
      * USB 相机上电自动入场：切到「拍摄」页并等连接就绪后自动开始取景。
      *
-     * 连接本身不在这里发起 —— `UsbPtpManager` 自己注册了 `USB_DEVICE_ATTACHED` 广播，
-     * 上电即自动授权并 OpenSession。这里只负责**页面跳转**与**失败兜底**。
+     * Activity 和动态广播都可先到；只在实际匹配当前设备后跳转，由连接管理器复核权限。
      */
     private fun handleUsbAttachEntry(intent: Intent?) {
-        if (!isUsbAttachIntent(intent) || !settings.usbOpenShooting) return
+        if (!isUsbAttachIntent(intent) || !settings.usbOpenShooting || usbPtpManager.handedOff ||
+            activeFragment is LiveViewFragment) return
         val decision = UsbAutoEntryPolicy.decide(
             tabIndex = selectedTabState.intValue,
             quietTabIndex = TAB_ALBUM,
@@ -372,8 +450,21 @@ class MainActivity : AppCompatActivity() {
             controller.systemBarsBehavior = androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             controller.hide(WindowInsetsCompat.Type.systemBars())
         } else controller.show(WindowInsetsCompat.Type.systemBars())
-        if (changeOrientation) requestedOrientation = if (shooting) ActivityInfo.SCREEN_ORIENTATION_SENSOR
-            else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        val enteringWide = wide && !wasWide
+        if (wide != wasWide || !shooting) shootingBack.reset()
+        if (enteringWide || !shooting) clearShootingBack()
+        wasWide = wide
+        when {
+            !shooting -> {
+                shootingLocked.value = false
+                if (changeOrientation) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            }
+            enteringWide -> {
+                shootingLocked.value = true
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED
+            }
+            changeOrientation && !shootingLocked.value -> requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR
+        }
     }
 
     private fun checkPermissionsAndStart() {
@@ -449,4 +540,27 @@ class MainActivity : AppCompatActivity() {
         Timber.tag(TAG).i("ConnectionService started")
     }
 
+}
+
+/** Keep gesture timing independent of lock toggles, panel dismissal and app back. */
+internal class ShootingBack(private val timeout: Long) {
+    enum class Action { SHEET, HINT, PORTRAIT_UNLOCKED, LEAVE }
+    private var first: Long? = null
+
+    fun reset() { first = null }
+
+    fun consume(sheetDismissed: Boolean, wide: Boolean, now: Long): Action {
+        val previous = first
+        reset()
+        return when {
+            sheetDismissed -> Action.SHEET
+            !wide -> Action.LEAVE
+            previous != null && now - previous in 0..timeout -> Action.PORTRAIT_UNLOCKED
+            else -> Action.HINT.also { first = now }
+        }
+    }
+
+    companion object {
+        fun upright(degrees: Int) = degrees in 0..32 || degrees in 328..359
+    }
 }

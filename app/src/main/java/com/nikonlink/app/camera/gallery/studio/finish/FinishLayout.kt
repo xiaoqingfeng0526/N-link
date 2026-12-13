@@ -81,7 +81,8 @@ internal fun LayoutLayer.plateTypeface(camera: String?, assets: java.io.File): a
             else -> "sans-serif"
         }
     }
-    val face = StudioFonts.resolve(option("font").orEmpty(), assets)
+    val font = option("font") ?: if (isSignaturePlate) "misans" else "auto"
+    val face = StudioFonts.resolve(font, assets)
         ?: android.graphics.Typeface.create(family, android.graphics.Typeface.NORMAL)
     return if (option("bold") == "true") android.graphics.Typeface.create(face, android.graphics.Typeface.BOLD) else face
 }

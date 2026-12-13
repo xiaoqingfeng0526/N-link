@@ -3,8 +3,8 @@
   相机待机黑屏（任务 3）。
 
   整屏纯黑是**省电手段本身**：OLED 上黑像素不发光，所以这里不调屏幕亮度（用户明确不需要），
-  也不放任何图标/进度条。整屏唯一会亮的是那行极暗的等待文案（@color/lv_standby_text）。
-  点屏幕任意位置 = 立即退出待机并尝试重连，因此根布局是 clickable。
+  等待文案和诊断入口均保持低亮。
+  点诊断按钮以外位置 = 立即退出待机并尝试重连，因此根布局是 clickable。
 -->
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/standbyRoot"
@@ -24,4 +24,16 @@
         android:textColor="@color/lv_standby_text"
         android:textSize="14sp"
         android:text="@string/standby_waiting" />
+
+    <Button
+        android:id="@+id/standbySaveDiagnostic"
+        style="?android:attr/borderlessButtonStyle"
+        android:layout_width="wrap_content"
+        android:layout_height="48dp"
+        android:layout_gravity="center_horizontal|bottom"
+        android:layout_marginBottom="32dp"
+        android:paddingHorizontal="16dp"
+        android:text="保存最近30秒诊断"
+        android:textColor="#9BA3AD"
+        android:textSize="14sp" />
 </FrameLayout>

@@ -213,7 +213,7 @@ class CameraDetailActivity : AppCompatActivity() {
     }
 
     private fun formatLocationStatus(): String {
-        if (!settings.cameraLocationEnabled) {
+        if (!settings.cameraLocationEnabled && locationStatus == CameraLocationStatus.Off) {
             return "未开启。可在「设置 → 位置与隐私」中开启。"
         }
         return when (val status = locationStatus) {
@@ -222,6 +222,9 @@ class CameraDetailActivity : AppCompatActivity() {
             CameraLocationStatus.LocationServiceDisabled -> "系统定位未开启"
             CameraLocationStatus.PausedInBackground -> "仅在 App 使用期间同步"
             CameraLocationStatus.WaitingForCamera -> "等待相机连接"
+            CameraLocationStatus.WaitingForIdle -> "USB 正忙，请暂停监看并等待下载完成"
+            CameraLocationStatus.ClearPending -> "已停止定位，等待暂停监看和下载完成后清除原机身位置"
+            CameraLocationStatus.ClearUnconfirmed -> "旧位置是否清除未知，请检查原机身设置"
             CameraLocationStatus.Locating -> "正在获取位置…"
             is CameraLocationStatus.Synced -> buildString {
                 append("最近写入：")
@@ -299,6 +302,8 @@ class CameraDetailActivity : AppCompatActivity() {
                 is CameraLocationStatus.Synced -> NlFeedback.show(this@CameraDetailActivity, "已把当前位置写入相机")
                 CameraLocationStatus.WaitingForCamera ->
                     NlFeedback.show(this@CameraDetailActivity, "相机未连接，无法写入位置")
+                CameraLocationStatus.WaitingForIdle ->
+                    NlFeedback.show(this@CameraDetailActivity, "本次未写入，请暂停监看并等下载完成后重试")
                 CameraLocationStatus.PermissionMissing -> showPermissionDialog()
                 CameraLocationStatus.LocationServiceDisabled -> showLocationServiceDialog()
                 CameraLocationStatus.Unsupported ->

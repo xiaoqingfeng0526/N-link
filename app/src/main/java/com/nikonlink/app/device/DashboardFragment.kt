@@ -84,6 +84,22 @@ class DashboardFragment : Fragment() {
     private var cancelFeedbackUntil = 0L
     private var staArch = AppSettings.STA_ARCH_PTP
     private var usbActive = false
+    private var usbDetails: Job? = null
+
+    // Attach may immediately switch to shooting. Do not race it with the full
+    // settings, lens, card and EXIF refresh of an offscreen dashboard.
+    private fun refreshVisibleUsb() {
+        if (!usbActive || !isResumed || isHidden || cameraInfoRequested || usbDetails?.isActive == true) return
+        usbDetails = viewLifecycleOwner.lifecycleScope.launch {
+            delay(550)
+            if (isResumed && !isHidden && usbActive && !cameraInfoRequested) {
+                // Keep the read under this visibility job; a detached VM launch
+                // would continue through storage and EXIF after entering shooting.
+                paramsViewModel.readWhileVisible()
+                if (isResumed && !isHidden && usbActive) cameraInfoRequested = true
+            }
+        }
+    }
     private var pendingStaAction: (() -> Unit)? = null
     private var latestCameraInfo: CameraInfo = CameraInfo()
 
@@ -136,7 +152,7 @@ class DashboardFragment : Fragment() {
         renderApWifiState()
         renderFtpUi()
         setupObservers()
-        paramsViewModel.readAll()
+        if (!isHidden && viewModel.usbState.value != UsbConnectionState.CONNECTED) paramsViewModel.readAll()
     }
 
     private fun buildCallbacks(): DashboardCallbacks = DashboardCallbacks(
@@ -413,10 +429,7 @@ class DashboardFragment : Fragment() {
                                 usbErrorText = null,
                             )
                         }
-                        if (!cameraInfoRequested) {
-                            cameraInfoRequested = true
-                            paramsViewModel.readAll()
-                        }
+                        refreshVisibleUsb()
                     }
                     UsbConnectionState.ERROR -> {
                         uiState.update {
@@ -429,7 +442,7 @@ class DashboardFragment : Fragment() {
                     UsbConnectionState.PERMISSION_DENIED -> {
                         uiState.update {
                             it.copy(
-                                usbStatusText = "USB 权限被拒绝",
+                                usbStatusText = "USB 待授权",
                                 usbErrorText = viewModel.usbErrorMessage.value ?: "请在系统弹窗允许访问 USB 设备",
                             )
                         }
@@ -440,12 +453,18 @@ class DashboardFragment : Fragment() {
                         }
                     }
                     UsbConnectionState.CONNECTING -> {
+                        cameraInfoRequested = false
+                        usbDetails?.cancel()
                         uiState.update {
                             it.copy(usbStatusText = "正在建立 USB 连接…", usbErrorText = null)
                         }
                     }
                     UsbConnectionState.DISCONNECTED -> {
-                        if (usbActive) usbActive = false
+                        if (usbActive) {
+                            usbActive = false
+                            cameraInfoRequested = false
+                            usbDetails?.cancel()
+                        }
                         uiState.update {
                             it.copy(
                                 usbStatusText = viewModel.usbErrorMessage.value ?: "未检测到 USB 相机",
@@ -765,7 +784,7 @@ class DashboardFragment : Fragment() {
             isUsbMode() -> when (usb) {
                 UsbConnectionState.REQUESTING_PERMISSION -> "正在请求 USB 权限…"
                 UsbConnectionState.CONNECTING -> "正在建立 USB 通道…"
-                UsbConnectionState.PERMISSION_DENIED -> "USB 权限被拒绝"
+                UsbConnectionState.PERMISSION_DENIED -> "USB 待授权"
                 UsbConnectionState.ERROR -> "USB 连接失败"
                 UsbConnectionState.DISCONNECTED -> "未检测到 USB 相机"
                 UsbConnectionState.CONNECTED -> "已连接（USB）"
@@ -1124,8 +1143,20 @@ class DashboardFragment : Fragment() {
             .show()
     }
 
+    override fun onHiddenChanged(hidden: Boolean) {
+        super.onHiddenChanged(hidden)
+        if (hidden) usbDetails?.cancel()
+        else if (view != null) refreshVisibleUsb()
+    }
+
+    override fun onPause() {
+        usbDetails?.cancel()
+        super.onPause()
+    }
+
     override fun onResume() {
         super.onResume()
+        refreshVisibleUsb()
         renderApWifiState()
         if (apWifiDialog?.isShowing == true) {
             if (viewModel.onCameraAp()) {

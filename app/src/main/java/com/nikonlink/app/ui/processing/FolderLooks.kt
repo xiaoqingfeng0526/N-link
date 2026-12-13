@@ -1,5 +1,6 @@
 package com.nikonlink.app.ui.processing
 
+import com.nikonlink.app.ui.component.NLinkActionButton
 import android.graphics.Bitmap
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
@@ -57,8 +58,8 @@ internal fun FolderMenu(library: LookLibrary, open: () -> Unit): List<StudioLook
     remove?.let { folder ->
         AlertDialog(onDismissRequest = { remove = null }, title = { Text("移除「${folder.name}」？") },
             text = { Text("只从风格列表移除。手机里的源文件、收藏和已选配方都会保留。") },
-            confirmButton = { TextButton(onClick = { library.remove(folder); remove = null }) { Text("移除") } },
-            dismissButton = { TextButton(onClick = { remove = null }) { Text("取消") } })
+            confirmButton = { NLinkActionButton(onClick = { library.remove(folder); remove = null }) { Text("移除") } },
+            dismissButton = { NLinkActionButton(onClick = { remove = null }) { Text("取消") } })
     }
     if (current == null) return null
     val group = selection.category.takeIf { it in current.groups } ?: current.groups.keys.first()

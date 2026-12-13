@@ -1,5 +1,10 @@
 package com.nikonlink.app.ui.liveview
 
+import com.nikonlink.app.shared.common.HistogramCorner
+import com.nikonlink.app.shared.common.HistogramPosition
+import kotlin.math.roundToInt
+import androidx.compose.foundation.layout.offset
+import com.nikonlink.app.ui.component.NLinkActionButton
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
@@ -13,7 +18,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -60,6 +67,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -91,6 +99,41 @@ private val LvSidePanelMinWidth = 120.dp
 /** 覆盖式（黑边不够宽时）面板的宽度。 */
 private val LvSidePanelOverlayWidth = 280.dp
 
+private val HistogramWidth = 128.dp
+private val HistogramHeight = 56.dp
+private val HistogramTop = 64.dp
+
+/** Safe travel for the chart's leading/top corner. Coordinates are logical
+ * (also works in RTL). Projection out of the diagnostics/lock cut-out chooses
+ * the nearest free edge instead of reserving the full width of both rows. */
+internal data class ChartBounds(
+    val left: Int, val top: Int, val right: Int, val bottom: Int,
+    val cutX: Int, val cutY: Int,
+) {
+    val fits get() = left <= right && top <= bottom && (cutX >= left || cutY <= bottom)
+
+    fun project(point: IntOffset): IntOffset {
+        if (!fits) return IntOffset.Zero
+        val x = point.x.coerceIn(left, right)
+        val y = point.y.coerceIn(top, bottom)
+        if (x <= cutX || y >= cutY) return IntOffset(x, y)
+        return if (cutX >= left && (cutY > bottom || x - cutX < cutY - y))
+            IntOffset(cutX, y) else IntOffset(x, cutY)
+    }
+
+    fun restore(value: HistogramPosition?, preset: HistogramCorner): IntOffset =
+        if (value == null) project(IntOffset(if (preset.end) right else left,
+            if (preset.lower) bottom else if (preset.end) maxOf(top, cutY) else top))
+        else project(IntOffset(left + ((right - left) * value.x).roundToInt(),
+            top + ((bottom - top) * value.y).roundToInt()))
+
+    fun normalize(offset: IntOffset): HistogramPosition {
+        val safe = project(offset)
+        return HistogramPosition((safe.x - left).toFloat() / maxOf(1, right - left),
+            (safe.y - top).toFloat() / maxOf(1, bottom - top))
+    }
+}
+
 
 @Immutable
 data class LiveViewParamSheetUi(
@@ -108,8 +151,12 @@ data class LiveViewUiState(
     val lvStarting: Boolean = false,
     val lvError: Boolean = false,
     val lvStateLabel: String = "未监看",
+    val usbRecovery: String? = null,
+    val usbPending: Boolean = false,
     val perfText: String = "",
     val modeLabel: String = "模式 -- ▾",
+    val shutterEnabled: Boolean = false,
+    val apertureEnabled: Boolean = false,
     val modeEnabled: Boolean = false,
     val afModeLabel: String = "AF-S",
     val shutterValue: String = "--",
@@ -125,24 +172,39 @@ data class LiveViewUiState(
     val gridOpacity: GuideOpacity = GuideOpacity.NORMAL,
     val safeAreaVisible: Boolean = false,
     val histogramVisible: Boolean = false,
+    val histogramRgb: Boolean = true,
+    val histogramCorner: HistogramCorner = HistogramCorner.TOP_START,
+    val chartLandscape: HistogramPosition? = null,
+    val chartPortrait: HistogramPosition? = null,
     val lookName: String? = null,
     val gridWidth: Int = 2,
     val zoom: Float = 1f,
     val zoomLabel: String = "1×",
     val flashActive: Boolean = false,
+    val focalLabel: String = "— mm",
     val videoMode: Boolean = false,
     val recording: Boolean = false,
     val bulbExposing: Boolean = false,
     val shootingStatus: String? = null,
     val focusNormalized: Pair<Float, Float>? = null,
     val activeSheet: LiveViewParamSheetUi? = null,
-)
+) {
+    val histogramLabel get() = if (histogramRgb) "RGB 直方图" else "亮度直方图"
+    val showHistogram get() = appOsd && histogramVisible && controlsVisible
+}
+
+internal fun LiveViewUiState.closeTarget(dismiss: () -> Unit, leave: () -> Unit) =
+    if (activeSheet != null) dismiss else leave
 
 @Composable
 fun LiveViewScreen(
     state: LiveViewUiState,
     isLandscape: Boolean,
+    locked: Boolean,
+    onLock: () -> Unit,
+    onVideo: () -> Unit,
     frameProvider: () -> ImageBitmap?,
+    onFrameDrawn: () -> Unit,
     osdProvider: () -> ImageBitmap?,
     onToggleCameraOsd: () -> Unit,
     onToggleAppOsd: () -> Unit,
@@ -154,6 +216,7 @@ fun LiveViewScreen(
     onClickAfMode: () -> Unit,
     onToggleLiveView: () -> Unit,
     onReport: () -> Unit,
+    onSaveUsbDiagnostics: () -> Unit,
     onClickRotate: () -> Unit,
     onClickParam: (String) -> Unit,
     onSelectSheetOption: (Int) -> Unit,
@@ -165,10 +228,12 @@ fun LiveViewScreen(
     onLook: () -> Unit,
     onToggleSafeArea: () -> Unit,
     onToggleHistogram: () -> Unit,
+    onCycleHistogram: () -> Unit,
     onCycleZoom: () -> Unit,
     onToggleControls: () -> Unit,
     onClickShootingOptions: () -> Unit,
     onClickShutter: () -> Unit,
+    onMoveHistogram: (Boolean, HistogramPosition) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier,
 ) {
     val flashAlpha by animateFloatAsState(
@@ -217,12 +282,85 @@ fun LiveViewScreen(
 
         // 1. Dynamic frame, safe area and focus box.
         //    (spec §6.1: lambda read inside draw scope avoids screen-level recomposition)
+        val layoutDirection = androidx.compose.ui.platform.LocalLayoutDirection.current
+        // Drawing, touch and TalkBack share a single rectangle. The upper-right
+        // option clears the diagnostic/lock controls; lower ones clear the measured
+        // shutter panel (including a large font scale or an active sheet).
+        var bottomControls by remember(isLandscape) { mutableStateOf(0) }
+        var topRow by remember(isLandscape) { mutableStateOf(IntSize.Zero) }
+        var diagnostic by remember(isLandscape) { mutableStateOf(IntSize.Zero) }
+        val bounds = with(density) {
+            val gap = NLinkSpacing.rowGap.roundToPx()
+            val inset = if (!isLandscape) 0 else if (sidePanelOpen) sidePanelWidth.roundToPx()
+                else NLinkSpacing.space24.roundToPx()
+            val row = if (state.activeSheet == null) topRow else IntSize.Zero
+            ChartBounds(
+                left = gap + inset,
+                top = if (isLandscape) gap else HistogramTop.roundToPx(),
+                right = constraints.maxWidth - HistogramWidth.roundToPx() - gap,
+                bottom = constraints.maxHeight - bottomControls - HistogramHeight.roundToPx() - gap,
+                cutX = constraints.maxWidth - maxOf(row.width, diagnostic.width) - HistogramWidth.roundToPx() - gap,
+                cutY = maxOf(row.height, diagnostic.height) + 8.dp.roundToPx(),
+            )
+        }
+        val chartVisible = state.showHistogram && bounds.fits
+        val position = if (isLandscape) state.chartLandscape else state.chartPortrait
+        var dragging by remember(bounds, isLandscape, chartVisible) { mutableStateOf<IntOffset?>(null) }
+        val chartOffset = dragging ?: bounds.restore(position, state.histogramCorner)
+        val chartOrigin by rememberUpdatedState(chartOffset)
+        val onDrop by rememberUpdatedState(onMoveHistogram)
+        val onHold by rememberUpdatedState(onCycleHistogram)
         val focusInput = Modifier
                 .fillMaxSize()
-                .pointerInput(state.lvRunning, state.zoom) {
-                    detectTapGestures { offset ->
-                        if (!state.lvRunning) return@detectTapGestures
-                        val bmp = frameProvider() ?: return@detectTapGestures
+                .pointerInput(state.lvRunning, state.zoom, chartVisible, layoutDirection, bounds, isLandscape) {
+                    val timeout = viewConfiguration.longPressTimeoutMillis
+                    val slop = viewConfiguration.touchSlop
+                    awaitEachGesture {
+                        val down = awaitFirstDown()
+                        down.consume()
+                        val origin = chartOrigin
+                        val rtl = layoutDirection == androidx.compose.ui.unit.LayoutDirection.Rtl
+                        val x = if (rtl) size.width - down.position.x else down.position.x
+                        val chart = chartVisible && x in origin.x.toFloat()..(origin.x + HistogramWidth.toPx()) &&
+                            down.position.y in origin.y.toFloat()..(origin.y + HistogramHeight.toPx())
+                        var offset = down.position
+                        if (chart) {
+                            // Decide stationary hold only on release. Even a slow hold-then-drag
+                            // must not change histogram mode, focus, or commit a cancelled move.
+                            var moved = false
+                            try {
+                                while (true) {
+                                    val change = awaitPointerEvent().changes.singleOrNull()
+                                        ?: return@awaitEachGesture
+                                    if (change.id != down.id || change.isConsumed) return@awaitEachGesture
+                                    val delta = change.position - down.position
+                                    if (delta.getDistance() >= slop) moved = true
+                                    change.consume()
+                                    if (moved) dragging = bounds.project(IntOffset(
+                                        origin.x + (if (rtl) -delta.x else delta.x).roundToInt(),
+                                        origin.y + delta.y.roundToInt(),
+                                    ))
+                                    if (!change.pressed) {
+                                        if (moved) {
+                                            onDrop(isLandscape, bounds.normalize(requireNotNull(dragging)))
+                                            return@awaitEachGesture
+                                        }
+                                        if (change.uptimeMillis - down.uptimeMillis >= timeout) {
+                                            onHold()
+                                            return@awaitEachGesture
+                                        }
+                                        offset = change.position
+                                        break
+                                    }
+                                }
+                            } finally { dragging = null }
+                        } else {
+                            val up = waitForUpOrCancellation() ?: return@awaitEachGesture
+                            up.consume()
+                            offset = up.position
+                        }
+                        if (!state.lvRunning) return@awaitEachGesture
+                        val bmp = frameProviderRef.value() ?: return@awaitEachGesture
                         val scale = min(size.width.toFloat() / bmp.width, size.height.toFloat() / bmp.height)
                         val drawW = bmp.width * scale
                         val drawH = bmp.height * scale
@@ -257,6 +395,8 @@ fun LiveViewScreen(
                     dstSize = IntSize(drawW.toInt(), drawH.toInt()),
                     filterQuality = FilterQuality.Low,
                 )
+                // Compose draw submission, not a claim that SurfaceFlinger presented it.
+                onFrameDrawn()
             }
 
             if (state.appOsd && state.safeAreaVisible) {
@@ -339,12 +479,12 @@ fun LiveViewScreen(
                     horizontalArrangement = Arrangement.spacedBy(NLinkSpacing.inlineGap),
                 ) {
                     IconButton(
-                        onClick = onClose,
+                            onClick = state.closeTarget(onDismissSheet, onClose),
                         modifier = Modifier.size(NLinkSpacing.space40),
                     ) {
                         Icon(
                             painter = painterResource(R.drawable.ic_close),
-                            contentDescription = "退出拍摄",
+                            contentDescription = if (state.activeSheet != null) "关闭参数面板" else "退出拍摄",
                             tint = Color.White,
                             modifier = Modifier.size(NLinkSpacing.space20),
                         )
@@ -396,13 +536,17 @@ fun LiveViewScreen(
             }
         }
 
-        // 3. Floating Histogram Card (top-left below top bar)
-        if (state.appOsd && state.histogramVisible && state.controlsVisible) {
+        // 3. Floating histogram, positioned independently of its mode and visibility.
+        if (chartVisible) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopStart)
-                    .padding(top = 64.dp, start = NLinkSpacing.rowGap)
-                    .size(width = 128.dp, height = 56.dp),
+                    .offset { chartOffset }
+                    .size(width = HistogramWidth, height = HistogramHeight)
+                    .semantics {
+                        contentDescription = state.histogramLabel + "，拖动可移动，长按切换显示"
+                        onLongClick("切换亮度 / RGB") { onCycleHistogram(); true }
+                    },
             ) {
                 NLinkHistogramCanvas(binsProvider = histogramProvider)
             }
@@ -410,7 +554,8 @@ fun LiveViewScreen(
 
         // 4. Center State Card when not running
         //    （横屏同样保留：横屏没开监看时画面是黑的，这张卡是唯一的「开始监看」入口，不是常驻控件。）
-        if (!state.lvRunning && (state.lvError || (state.activeSheet == null && (isLandscape || state.controlsVisible)))) {
+            if (state.usbRecovery != null ||
+                (!state.lvRunning && (state.lvError || (state.activeSheet == null && (isLandscape || state.controlsVisible))))) {
             Column(
                 modifier = Modifier
                     .align(Alignment.Center)
@@ -422,6 +567,8 @@ fun LiveViewScreen(
             ) {
                 Text(
                     text = when {
+                        state.usbRecovery == "重试取景会话" || state.usbRecovery == "正在重建取景会话" -> "相机已连接，取景中断"
+                        state.usbRecovery != null -> "等待 USB 相机"
                         state.lvStarting -> "启动中…"
                         state.lvError -> "监看异常"
                         else -> "未开始监看"
@@ -432,6 +579,11 @@ fun LiveViewScreen(
                 Spacer(modifier = Modifier.height(NLinkSpacing.inlineGap))
                 Text(
                     text = when {
+                            state.usbRecovery == "授权并恢复监看" -> "系统尚未授权本次 USB 连接"
+                            state.usbRecovery == "等待系统授权" -> "请按系统提示操作"
+                            state.usbRecovery == "重试取景会话" || state.usbRecovery == "正在重建取景会话" ->
+                                "USB 已授权，正在尝试恢复相机会话"
+                            state.usbRecovery != null -> "保持数据线连接，开机后将自动恢复"
                         state.lvStarting -> "正在与相机建立监看会话"
                         state.lvError -> "会话中断，可重试"
                         else -> "开始后可用触摸对焦、缩放与参数回读"
@@ -440,17 +592,18 @@ fun LiveViewScreen(
                     color = Color.White.copy(alpha = 0.7f),
                 )
                 Spacer(modifier = Modifier.height(NLinkSpacing.blockGap))
-                if (state.lvError) {
-                    androidx.compose.material3.TextButton(onClick = onReport) {
+                    if (state.lvError && state.usbRecovery == null) {
+                    NLinkActionButton(onClick = onReport) {
                         Text("上报异常 · 含取景截图", color = LvAccent)
                     }
                 }
                 NLinkPrimaryButton(
                     onClick = onToggleLiveView,
-                    enabled = !state.lvStarting,
+                        enabled = !state.usbPending && !state.lvStarting,
                 ) {
                     Text(
                         text = when {
+                                state.usbRecovery != null -> state.usbRecovery
                             state.lvStarting -> "启动中"
                             state.lvError -> "重试监看"
                             else -> "开始监看"
@@ -468,6 +621,7 @@ fun LiveViewScreen(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
+                    .onSizeChanged { bottomControls = it.height }
                     .background(LvPanelBg)
                     .padding(horizontal = NLinkSpacing.rowGap, vertical = NLinkSpacing.inlineGap),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -521,8 +675,8 @@ fun LiveViewScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(NLinkSpacing.space4),
                     ) {
-                        LvParamCell("快门", state.shutterValue, Modifier.weight(1f)) { onClickParam("快门") }
-                        LvParamCell("光圈", state.apertureValue, Modifier.weight(1f)) { onClickParam("光圈") }
+                        LvParamCell("快门", state.shutterValue, Modifier.weight(1f), state.shutterEnabled) { onClickParam("快门") }
+                        LvParamCell("光圈", state.apertureValue, Modifier.weight(1f), state.apertureEnabled) { onClickParam("光圈") }
                         LvParamCell("ISO", state.isoValue, Modifier.weight(1f)) { onClickParam("ISO") }
                         LvParamCell("EV", state.evValue, Modifier.weight(1f)) { onClickParam("EV") }
                         LvParamCell("WB", state.wbValue, Modifier.weight(1f)) { onClickParam("WB") }
@@ -543,7 +697,8 @@ fun LiveViewScreen(
                         LvToolChip(R.drawable.ic_lv_disp, if (state.cameraOsd) "原厂 · ${state.cameraOsdStatus}"
                             else "原厂 OSD", state.cameraOsd, onToggleCameraOsd)
                         LvToolChip(R.drawable.ic_lv_disp, "App OSD", state.appOsd, onToggleAppOsd)
-                        LvToolChip(R.drawable.ic_histogram, "直方图", state.histogramVisible, onToggleHistogram)
+                        LvToolChip(R.drawable.ic_histogram, state.histogramLabel, state.histogramVisible,
+                            onToggleHistogram, onCycleHistogram)
                         LvToolChip(R.drawable.ic_safe_area, "安全框", state.safeAreaVisible, onToggleSafeArea)
                         LvToolChip(R.drawable.ic_lv_disp, "纯净", false, onToggleControls)
                     }
@@ -575,6 +730,24 @@ fun LiveViewScreen(
                         )
                     }
                 }
+            }
+        }
+
+        if (state.controlsVisible && state.activeSheet == null) {
+            Row(
+                Modifier.align(Alignment.TopEnd).onSizeChanged { topRow = it }.padding(top = if (isLandscape) 6.dp else 60.dp, end = 8.dp)
+                    .background(Color.Black.copy(alpha = 0.58f), androidx.compose.foundation.shape.RoundedCornerShape(20.dp)),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(state.focalLabel, color = Color.White, style = MaterialTheme.typography.labelMedium,
+                    modifier = Modifier.padding(horizontal = 10.dp))
+                Text(if (state.recording) "停止录像" else if (state.videoMode) "视频" else "照片",
+                    color = if (state.recording || state.videoMode) Color(0xFFFF8A80) else Color.White,
+                    style = MaterialTheme.typography.labelLarge,
+                    modifier = Modifier.clickable(onClick = onVideo).padding(10.dp))
+                Text(if (locked) "已锁定" else "锁方向", color = if (locked) Color(0xFFFFD54F) else Color.White,
+                    style = MaterialTheme.typography.labelLarge,
+                    modifier = Modifier.clickable(onClick = onLock).padding(10.dp))
             }
         }
 
@@ -631,12 +804,31 @@ fun LiveViewScreen(
                     onToggleCameraOsd = onToggleCameraOsd,
                     onToggleAppOsd = onToggleAppOsd,
                     onToggleHistogram = onToggleHistogram,
+                    onCycleHistogram = onCycleHistogram,
                     onToggleSafeArea = onToggleSafeArea,
                     onCycleZoom = onCycleZoom,
                     onClickShootingOptions = onClickShootingOptions,
                     onClickShutter = onClickShutter,
                 )
             }
+        }
+
+        // Last layer: a frozen preview, pending permission or an open panel must not
+        // intercept the click. The separate black standby Activity has the same action.
+        // No dependency on a live frame or on the old screenshot-sharing workflow.
+        Box(
+            modifier = Modifier.align(Alignment.TopEnd).onSizeChanged { diagnostic = it }
+                .padding(top = if (isLandscape) 56.dp else 110.dp, end = 8.dp)
+                .clip(MaterialTheme.shapes.small)
+                .background(LvPanelBg)
+                .border(1.dp, LvOutline, MaterialTheme.shapes.small)
+                .clickable(onClick = onSaveUsbDiagnostics)
+                .height(48.dp)
+                .padding(horizontal = 12.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text("保存最近30秒诊断", color = LvAccent,
+                style = MaterialTheme.typography.labelMedium, maxLines = 1)
         }
     }
 }
@@ -668,6 +860,7 @@ private fun LvSidePanel(
     onToggleCameraOsd: () -> Unit,
     onToggleAppOsd: () -> Unit,
     onToggleHistogram: () -> Unit,
+    onCycleHistogram: () -> Unit,
     onToggleSafeArea: () -> Unit,
     onCycleZoom: () -> Unit,
     onClickShootingOptions: () -> Unit,
@@ -699,12 +892,12 @@ private fun LvSidePanel(
                 )
             }
             IconButton(
-                onClick = onClose,
+                        onClick = state.closeTarget(onDismissSheet, onClose),
                 modifier = Modifier.size(NLinkSpacing.space40),
             ) {
                 Icon(
                     painter = painterResource(R.drawable.ic_close),
-                    contentDescription = "退出拍摄",
+                            contentDescription = if (state.activeSheet != null) "关闭参数面板" else "退出拍摄",
                     tint = Color.White,
                     modifier = Modifier.size(NLinkSpacing.space20),
                 )
@@ -764,8 +957,8 @@ private fun LvSidePanel(
                     onClick = onClickMode,
                 )
                 LvPanelRow(text = "AF", value = state.afModeLabel, onClick = onClickAfMode)
-                LvParamCellInPanel("快门", state.shutterValue) { onClickParam("快门") }
-                LvParamCellInPanel("光圈", state.apertureValue) { onClickParam("光圈") }
+                LvParamCellInPanel("快门", state.shutterValue, state.shutterEnabled) { onClickParam("快门") }
+                LvParamCellInPanel("光圈", state.apertureValue, state.apertureEnabled) { onClickParam("光圈") }
                 LvParamCellInPanel("ISO", state.isoValue) { onClickParam("ISO") }
                 LvParamCellInPanel("EV", state.evValue) { onClickParam("EV") }
                 LvParamCellInPanel("WB", state.wbValue) { onClickParam("WB") }
@@ -781,10 +974,11 @@ private fun LvSidePanel(
                     onClick = onToggleGrid, onLongClick = onGridOptions,
                 )
                 LvPanelRow(
-                    text = "直方图",
+                    text = state.histogramLabel,
                     iconRes = R.drawable.ic_histogram,
                     active = state.histogramVisible,
                     onClick = onToggleHistogram,
+                    onLongClick = onCycleHistogram,
                 )
                 LvPanelRow(
                     text = "安全框",
@@ -936,31 +1130,41 @@ private fun LvPanelRow(
     }
 }
 
+internal fun parameterLines(label: String, value: String, enabled: Boolean): Pair<String, String> {
+    if (label != "ISO") return (if (enabled) label else "$label · 锁") to value
+    if (value.startsWith("AUTO")) return "ISO AUTO" to "实值未读"
+    val auto = value.endsWith(" AUTO")
+    return (if (auto) "ISO AUTO" else "ISO") to value.removePrefix("ISO ").removeSuffix(" AUTO")
+}
+
 /** 侧边栏里的曝光格：上行标签、下行数值，点击打开参数选择。 */
 @Composable
 private fun LvParamCellInPanel(
     label: String,
     value: String,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
+    val lines = parameterLines(label, value, enabled)
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(MaterialTheme.shapes.small)
             .background(LvChipBg)
             .border(1.dp, LvOutline, MaterialTheme.shapes.small)
-            .clickable(onClick = onClick)
+            .alpha(if (enabled) 1f else 0.52f)
+            .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = NLinkSpacing.space8, vertical = NLinkSpacing.space2),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(
-            text = label,
+            text = lines.first,
             style = MaterialTheme.typography.labelSmall,
             color = Color.White.copy(alpha = 0.65f),
             maxLines = 1,
         )
         Text(
-            text = value,
+            text = lines.second,
             style = MaterialTheme.typography.labelLarge,
             color = Color.White,
             maxLines = 1,
@@ -998,25 +1202,28 @@ private fun LvParamCell(
     label: String,
     value: String,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
+    val lines = parameterLines(label, value, enabled)
     Column(
         modifier = modifier
             .clip(MaterialTheme.shapes.small)
             .background(LvChipBg)
             .border(1.dp, LvOutline, MaterialTheme.shapes.small)
-            .clickable(onClick = onClick)
+            .alpha(if (enabled) 1f else 0.52f)
+            .clickable(enabled = enabled, onClick = onClick)
             .padding(vertical = NLinkSpacing.space8, horizontal = NLinkSpacing.space4),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(
-            text = label,
+            text = lines.first,
             style = MaterialTheme.typography.labelSmall,
             color = Color.White.copy(alpha = 0.65f),
             maxLines = 1,
         )
         Text(
-            text = value,
+            text = lines.second,
             style = MaterialTheme.typography.labelLarge,
             color = Color.White,
             maxLines = 1,

@@ -1,5 +1,6 @@
 package com.nikonlink.app.ui.transfer
 
+import com.nikonlink.app.ui.component.NLinkActionButton
 import android.graphics.Bitmap
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -9,7 +10,23 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateZoom
-import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.runtime.mutableStateOf
+import com.nikonlink.app.camera.gallery.gridColumns
+import com.nikonlink.app.camera.gallery.remainingTiles
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.Dispatchers
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.material3.CircularProgressIndicator
@@ -48,7 +65,6 @@ import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
@@ -91,8 +107,9 @@ data class TransferUiState(
     val markedHandles: Set<Int> = emptySet(),
     val downloadedHandles: Set<Int> = emptySet(),
     val photos: List<CameraFile> = emptyList(),
-    val thumbVersion: Int = 0,
-    val showSkeleton: Boolean = false,
+    val loading: Boolean = false,
+    val objectCount: Int = 0,
+    val loadedCount: Int = 0,
     val emptyMessage: String = "暂无照片",
     val downloadStatsText: String? = null,
     val studioPick: Boolean = false,
@@ -108,7 +125,8 @@ data class TransferUiState(
 fun TransferScreen(
     state: TransferUiState,
     thumbLookup: (Int) -> Bitmap?,
-    onRequestThumb: (Int) -> Unit,
+    thumbArrivals: Flow<Int>,
+    onViewport: (List<Int>, Boolean, Int) -> Unit,
     onClickRefresh: () -> Unit,
     onClickSort: () -> Unit,
     onToggleSkipDownloaded: () -> Unit,
@@ -117,7 +135,7 @@ fun TransferScreen(
     onSelectFilter: (PhotoFilter) -> Unit,
     onToggleNotDownloaded: () -> Unit,
     onClickPhoto: (CameraFile, Int) -> Unit,
-    onSelectRange: (List<Int>, Boolean) -> Unit,
+    onSelectRange: (Set<Int>) -> Unit,
     onSelectDay: (List<Int>) -> Unit,
     onSelectAlbum: (AlbumSource) -> Unit,
     onClickSelectAll: () -> Unit,
@@ -128,6 +146,13 @@ fun TransferScreen(
     modifier: Modifier = Modifier,
 ) {
     val c = NLinkTheme.colors
+    var columns by rememberSaveable { mutableIntStateOf(3) }
+    val scanning = state.loading && state.activeAlbum == AlbumSource.CAMERA
+    val waiting = if (scanning && state.photoFilter == PhotoFilter.ALL && !state.onlyNotDownloaded) {
+        remainingTiles(state.objectCount, state.loadedCount, true)
+    } else if (state.loading && state.photos.isEmpty()) 18 else 0
+    val count = if (scanning && state.objectCount > 0) "约 " + state.objectCount + " 项"
+        else if (state.photos.isNotEmpty()) state.photos.size.toString() + " 项" else ""
     val density = LocalDensity.current
     val dockBottomDp = with(density) { state.dockBottomPaddingPx.toDp() }
 
@@ -147,7 +172,8 @@ fun TransferScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
-                    text = if (state.loadingStudioPhoto) "正在读取原片…" else if (state.studioPick) "选择相机照片" else state.title,
+                    text = if (state.loadingStudioPhoto) "正在读取原片…" else if (state.studioPick) "选择相机照片"
+                        else if (state.multiSelectMode || count.isBlank()) state.title else "相册 · " + count,
                     style = MaterialTheme.typography.headlineSmall,
                     color = MaterialTheme.colorScheme.onBackground,
                     maxLines = 1,
@@ -156,14 +182,14 @@ fun TransferScreen(
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (state.showSortButton) {
-                        TextButton(
+                        NLinkActionButton(
                             onClick = onClickSort,
                             contentPadding = PaddingValues(horizontal = NLinkSpacing.space8, vertical = 0.dp),
                         ) {
                             Text(text = state.sortLabel, style = MaterialTheme.typography.labelLarge)
                         }
                     }
-                    TextButton(
+                    NLinkActionButton(
                         onClick = onClickMultiSelect,
                         contentPadding = PaddingValues(horizontal = NLinkSpacing.space8, vertical = 0.dp),
                     ) {
@@ -268,34 +294,10 @@ fun TransferScreen(
                 }
             }
 
-            // Main Content: Skeleton / Empty / 3-column Photo Grid
+            // A single lazy grid keeps its scroll state while placeholders become photos.
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 when {
-                    state.showSkeleton -> {
-                        LazyVerticalGrid(
-                            columns = GridCells.Fixed(3),
-                            contentPadding = PaddingValues(
-                                start = NLinkSpacing.space4,
-                                end = NLinkSpacing.space4,
-                                top = NLinkSpacing.space4,
-                                bottom = dockBottomDp + 80.dp,
-                            ),
-                            horizontalArrangement = Arrangement.spacedBy(NLinkSpacing.space4),
-                            verticalArrangement = Arrangement.spacedBy(NLinkSpacing.space4),
-                            modifier = Modifier.fillMaxSize(),
-                        ) {
-                            items(12) {
-                                Box(
-                                    modifier = Modifier
-                                        .aspectRatio(1f)
-                                        .clip(MaterialTheme.shapes.extraSmall)
-                                        .background(c.surfaceSunken),
-                                )
-                            }
-                        }
-                    }
-
-                    state.photos.isEmpty() -> {
+                    state.photos.isEmpty() && waiting == 0 -> {
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
@@ -312,64 +314,129 @@ fun TransferScreen(
 
                     else -> {
                         val grid = rememberLazyGridState()
-                        var columns by rememberSaveable { mutableIntStateOf(3) }
+                        LaunchedEffect(grid, state.activeAlbum, state.sortLabel, state.photoFilter, state.onlyNotDownloaded) {
+                            grid.scrollToItem(0)
+                        }
+                        ObserveViewport(grid, columns, onViewport)
                         val current by rememberUpdatedState(state)
                         val groups = remember(state.photos, state.sortLabel) {
-                            val date = java.text.SimpleDateFormat("yyyy年M月d日", java.util.Locale.CHINA)
+                            val zone = java.time.ZoneId.systemDefault()
+                            val labels = mutableMapOf<java.time.LocalDate, String>()
                             state.photos.withIndex().groupBy { entry ->
-                                val day = entry.value.captureTimeMillis?.let { date.format(java.util.Date(it)) } ?: "日期未知"
+                                val day = entry.value.captureTimeMillis?.let { timestamp ->
+                                    val d = java.time.Instant.ofEpochMilli(timestamp).atZone(zone).toLocalDate()
+                                    labels.getOrPut(d) { d.year.toString() + "年" + d.monthValue + "月" + d.dayOfMonth + "日" }
+                                } ?: "日期未知"
                                 if (state.sortLabel.startsWith("类型")) entry.value.fileName.substringAfterLast('.', "").uppercase() + " · " + day else day
                             }
                         }
                         val handles = remember(groups) { groups.values.flatten().map { it.value.handle } }
                         val positions = remember(handles) { handles.withIndex().associate { it.value to it.index } }
+                        val selectRange by rememberUpdatedState(onSelectRange)
+                        val haptic = LocalHapticFeedback.current
                         val gesture = Modifier.pointerInput(grid) {
                             awaitEachGesture {
-                                awaitFirstDown(requireUnconsumed = false)
+                                awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                                 var factor = 1f
-                                var resized = false
+                                var pinching = false
                                 do {
                                     val event = awaitPointerEvent(PointerEventPass.Initial)
                                     if (event.changes.count { it.pressed } >= 2) {
+                                        pinching = true
                                         factor *= event.calculateZoom()
-                                        if (factor < .79f || factor > 1.24f) {
-                                            columns = (columns + if (factor < 1f) 1 else -1).coerceIn(1, 6)
+                                        val next = gridColumns(columns, factor)
+                                        if (next != columns) {
+                                            val center = event.calculateCentroid()
+                                            val anchor = grid.layoutInfo.visibleItemsInfo.firstOrNull {
+                                                it.key is Int && center.x >= it.offset.x && center.x < it.offset.x + it.size.width &&
+                                                    center.y >= it.offset.y && center.y < it.offset.y + it.size.height
+                                            }
+                                            columns = next
+                                            if (anchor != null) {
+                                                val edge = grid.layoutInfo.viewportSize.width / next
+                                                grid.requestScrollToItem(anchor.index, edge / 2 - center.y.toInt())
+                                            }
                                             factor = 1f
-                                            resized = true
                                         }
-                                        event.changes.forEach { it.consume() }
-                                    } else if (resized) event.changes.forEach { it.consume() }
+                                    }
+                                    if (pinching) event.changes.forEach { it.consume() }
                                 } while (event.changes.any { it.pressed })
                             }
-                        }.pointerInput(handles, state.studioPick) {
+                        }.pointerInput(handles, state.activeAlbum, state.studioPick) {
                             if (state.studioPick) return@pointerInput
-                            fun hit(point: androidx.compose.ui.geometry.Offset): Int? {
-                                val item = grid.layoutInfo.visibleItemsInfo.firstOrNull {
-                                    point.x >= it.offset.x && point.x < it.offset.x + it.size.width &&
-                                        point.y >= it.offset.y && point.y < it.offset.y + it.size.height
-                                } ?: return null
-                                return positions[item.key as? Int ?: return null]
+                            val padding = NLinkSpacing.space4.toPx()
+                            fun hit(point: Offset, exact: Boolean): Int? {
+                                val layout = grid.layoutInfo
+                                val x = point.x - padding
+                                val y = point.y - layout.beforeContentPadding
+                                var best = Float.POSITIVE_INFINITY
+                                var found: Int? = null
+                                for (item in layout.visibleItemsInfo) {
+                                    val index = positions[item.key as? Int ?: continue] ?: continue
+                                    val dx = maxOf(item.offset.x - x, x - item.offset.x - item.size.width, 0f)
+                                    val dy = maxOf(item.offset.y - y, y - item.offset.y - item.size.height, 0f)
+                                    val distance = dx * dx + dy * dy
+                                    if (distance == 0f) return index
+                                    if (!exact && distance < best) {
+                                        best = distance
+                                        found = index
+                                    }
+                                }
+                                return found
                             }
-                            var last: Int? = null
-                            var select = true
-                            detectDragGesturesAfterLongPress(
-                                onDragStart = { point ->
-                                    last = hit(point)
-                                    last?.let { index ->
-                                        val handle = handles[index]
-                                        select = handle !in current.selectedHandles
-                                        onSelectRange(listOf(handle), select)
+                            val edge = 56.dp.toPx()
+                            val maxStep = 16.dp.toPx()
+                            val toolbar = 72.dp.toPx()
+                            coroutineScope {
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                                    var point = down.position
+                                    val anchor = hit(point, true) ?: return@awaitEachGesture
+                                    var drag: AlbumDrag? = null
+                                    fun update() {
+                                        val index = hit(point, false) ?: return
+                                        drag?.move(index)?.let(selectRange)
                                     }
-                                },
-                                onDrag = { change, _ ->
-                                    val start = last
-                                    val end = hit(change.position)
-                                    if (start != null && end != null && start != end) {
-                                        onSelectRange(handles.subList(minOf(start, end), maxOf(start, end) + 1), select)
-                                        last = end
+                                    // Let taps, pinch and list scrolling use the unconsumed stream until
+                                    // the hold expires. The timer and hit test share the main dispatcher.
+                                    val timeout = viewConfiguration.longPressTimeoutMillis
+                                    val slop = viewConfiguration.touchSlop
+                                    val scrolling = launch(Dispatchers.Main.immediate) {
+                                        delay(timeout)
+                                        if (hit(point, true) != anchor || grid.isScrollInProgress) return@launch
+                                        drag = AlbumDrag(handles, current.selectedHandles, anchor)
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        update()
+                                        while (isActive) {
+                                            delay(16)
+                                            val bottom = grid.layoutInfo.viewportSize.height - current.dockBottomPaddingPx - toolbar
+                                            val speed = AlbumDrag.edgeSpeed(point.y, bottom, edge)
+                                            if (speed != 0f && grid.scrollBy(speed * maxStep) != 0f) update()
+                                        }
                                     }
-                                },
-                            )
+                                    try {
+                                        while (true) {
+                                            // Consume Up before the tile's clickable can toggle the anchor twice.
+                                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                                            if (event.changes.size != 1) break
+                                            val change = event.changes.first()
+                                            if (change.id != down.id) break
+                                            if (drag == null) {
+                                                if (!change.pressed || change.isConsumed ||
+                                                    (change.position - down.position).getDistance() > slop) break
+                                                point = change.position
+                                            } else {
+                                                change.consume()
+                                                if (!change.pressed) break
+                                                point = change.position
+                                                update()
+                                            }
+                                        }
+                                    } finally {
+                                        scrolling.cancel()
+                                    }
+                                }
+                            }
                         }
                         LazyVerticalGrid(
                             columns = GridCells.Fixed(columns),
@@ -390,7 +457,7 @@ fun TransferScreen(
                                         verticalAlignment = Alignment.CenterVertically) {
                                         Text("$day  ·  ${entries.size} 张", Modifier.weight(1f).padding(vertical = NLinkSpacing.rowGap),
                                             color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.titleSmall)
-                                        if (!state.studioPick) TextButton(onClick = { onSelectDay(entries.map { it.value.handle }) }) {
+                                        if (!state.studioPick) NLinkActionButton(onClick = { onSelectDay(entries.map { it.value.handle }) }) {
                                             Text(if (entries.all { it.value.handle in state.selectedHandles }) "取消全选" else "全选")
                                         }
                                     }
@@ -399,12 +466,14 @@ fun TransferScreen(
                                     val selected = file.handle in state.selectedHandles
                                     val marked = file.handle in state.markedHandles
                                     val downloaded = file.handle in state.downloadedHandles
-                                    val bitmap = remember(file.handle, state.thumbVersion) {
-                                        thumbLookup(file.handle)
+                                    var tile by remember(file.handle) { mutableStateOf(thumbLookup(file.handle)) }
+                                    LaunchedEffect(file.handle, thumbArrivals) {
+                                        tile = thumbLookup(file.handle)
+                                        thumbArrivals.collect { handle ->
+                                            if (handle == file.handle) tile = thumbLookup(handle)
+                                        }
                                     }
-                                    LaunchedEffect(file.handle) {
-                                        if (bitmap == null) onRequestThumb(file.handle)
-                                    }
+                                    val bitmap = tile
 
                                     Box(
                                         modifier = Modifier
@@ -492,6 +561,10 @@ fun TransferScreen(
                                     }
                                 }
                             }
+                            items(waiting, contentType = { "placeholder" }) {
+                                Box(Modifier.aspectRatio(1f).clip(MaterialTheme.shapes.extraSmall)
+                                    .background(c.surfaceSunken))
+                            }
                         }
                     }
                 }
@@ -520,25 +593,26 @@ fun TransferScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(56.dp)
+                            .horizontalScroll(rememberScrollState())
                             .padding(horizontal = NLinkSpacing.space8),
                         horizontalArrangement = Arrangement.SpaceEvenly,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        TextButton(onClick = onClickSelectAll) {
+                        NLinkActionButton(onClick = onClickSelectAll) {
                             Text("全选", style = MaterialTheme.typography.labelLarge)
                         }
                         if (state.activeAlbum != AlbumSource.LOCAL) {
-                            TextButton(onClick = onClickMark) {
+                            NLinkActionButton(onClick = onClickMark) {
                                 Text(state.markButtonLabel, style = MaterialTheme.typography.labelLarge)
                             }
-                            TextButton(onClick = onClickDownload) {
+                            NLinkActionButton(onClick = onClickDownload) {
                                 Text("下载", style = MaterialTheme.typography.labelLarge)
                             }
                         }
-                        TextButton(onClick = onClickShare) {
+                        NLinkActionButton(onClick = onClickShare) {
                             Text("分享", style = MaterialTheme.typography.labelLarge)
                         }
-                        TextButton(onClick = onClickDelete) {
+                        NLinkActionButton(onClick = onClickDelete) {
                             Text(
                                 text = if (state.activeAlbum == AlbumSource.LOCAL) "删除本地" else "删除",
                                 style = MaterialTheme.typography.labelLarge,
@@ -583,4 +657,17 @@ fun TransferScreen(
             }
         }
     }
+}
+
+@Composable
+private fun ObserveViewport(grid: LazyGridState, columns: Int, onViewport: (List<Int>, Boolean, Int) -> Unit) {
+    val report by rememberUpdatedState(onViewport)
+    val visible by remember(grid) {
+        derivedStateOf {
+            grid.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? Int }
+        }
+    }
+    val moving = grid.isScrollInProgress
+    LaunchedEffect(visible, moving, columns) { report(visible, moving, columns) }
+    DisposableEffect(grid) { onDispose { report(emptyList(), false, 3) } }
 }

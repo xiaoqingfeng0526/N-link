@@ -96,10 +96,11 @@ private fun sortByCaptureTime(
         )
     } else {
         withTime.sortedWith(
-            compareByDescending<CameraFile> { it.captureTimeMillis!! }.thenBy { it.fileName }
+            compareByDescending<CameraFile> { it.captureTimeMillis!! }.thenByDescending { it.fileName }
         )
     }
-    return sorted + withoutTime.sortedBy { it.fileName }
+    return sorted + if (direction == AlbumSortDirection.DESC) withoutTime.sortedByDescending { it.fileName }
+        else withoutTime.sortedBy { it.fileName }
 }
 
 /**

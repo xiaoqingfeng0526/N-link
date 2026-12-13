@@ -10,11 +10,14 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 
 /** Read-only Argus display layer, independent of the live JPEG loop and controls. */
-internal class CameraOsd(private val usb: UsbPtpManager) {
+internal class CameraOsd(private val usb: UsbPtpManager, private val busy: () -> Boolean = { false }) {
+    private val session = usb.sessionGeneration
+    private fun shouldYield() = busy() || session != usb.sessionGeneration ||
+        usb.lastFrameFailure != UsbPtpManager.LvFrameFailure.NONE
     data class Layer(val image: Bitmap? = null, val status: String = "检测中")
 
     companion object {
-        private const val POLL_MS = 270L
+        private const val POLL_MS = 420L
         private const val MAX_MISSES = 4
         private const val CHUNK = 65536
         private const val DISPLAY_CONTAINER = 0x94ff
@@ -32,14 +35,15 @@ internal class CameraOsd(private val usb: UsbPtpManager) {
     }
 
     private suspend fun read(address: Long, size: Int): ByteArray? {
-        if (!usb.isConnected() || size !in 1..CHUNK || !Z6RamMap.isReadableRange(address, size)) return null
+        if (shouldYield() || !usb.isConnected() || size !in 1..CHUNK || !Z6RamMap.isReadableRange(address, size)) return null
         return usb.sendCommandWithData(DISPLAY_CONTAINER, listOf(DISPLAY_READ, address.toInt(), size, 0, 0),
-            timeoutMs = 800, allowRetry = false)?.takeIf { it.size >= size }
+            timeoutMs = 350, allowRetry = false)?.takeIf { it.size >= size }
     }
 
     private suspend fun header() = read(OsdRleDecoder.TELEM_ADDR, OsdRleDecoder.TELEM_BYTES)
         ?.let(OsdRleDecoder::parseHeader)
 
+    private var sawHeader = false
     private var last: OsdRleDecoder.Header? = null
     private var pixels = IntArray(0)
     private var buffer = ByteArray(0)
@@ -48,6 +52,7 @@ internal class CameraOsd(private val usb: UsbPtpManager) {
     private suspend fun sample(): Layer? {
         val h = header() ?: return null
         if (!valid(h)) return null
+        sawHeader = true
         if (h.seq == last?.seq && h.bufAddr == last?.bufAddr && h.hash == last?.hash) return previous
         if (buffer.size < h.rleBytes) buffer = ByteArray(h.rleBytes)
         var offset = 0
@@ -57,6 +62,7 @@ internal class CameraOsd(private val usb: UsbPtpManager) {
             val chunk = read(h.bufAddr + offset, count) ?: return null
             chunk.copyInto(buffer, offset, 0, count)
             offset += count
+            if (offset < h.rleBytes) delay(8)
         }
         // The camera may switch banks during a multi-part transfer. Never display a torn layer.
         val after = header() ?: return null
@@ -81,15 +87,19 @@ internal class CameraOsd(private val usb: UsbPtpManager) {
         emit(Layer())
         var misses = 0
         var shown: Layer? = null
-        while (usb.isConnected() && usb.deviceInfo.value == device) {
-            delay(POLL_MS)
+        // Let live view settle. A missing module costs one header read per USB session.
+        delay(1200)
+        while (usb.isConnected() && usb.sessionGeneration == session && usb.deviceInfo.value == device) {
+            delay(if (usb.lastFrameLatencyMs > 70) 900L else POLL_MS)
+            if (shouldYield()) continue
             val next = try {
                 sample()
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) { null }
             if (next == null) {
-                if (++misses >= MAX_MISSES) {
+                if (shouldYield()) continue
+                if (++misses >= (if (shown == null && !sawHeader) 1 else MAX_MISSES)) {
                     emit(Layer(status = "不可用"))
                     return@flow
                 }

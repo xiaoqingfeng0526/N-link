@@ -113,3 +113,6 @@ skills-lock.json
 
 # 需求/调研/台账类文档只在本地维护，不入库（2026-10-20 起）
 docs/
+
+# Optional unmodified MiSans VF.ttf, embedded locally under the Xiaomi font license.
+/app/src/main/assets/misans.ttf

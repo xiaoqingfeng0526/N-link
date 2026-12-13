@@ -111,7 +111,7 @@ enum class InfoLevel { STANDARD, WITH_LENS }
  * 水印是独立序列化对象，不是版式函数里的坐标常量，
  * 所以才能做到「只换水印、保留版式与滤镜」。
  *
- * 注意：官方印记（厂商商标）我们不做，不要加。
+ * 机身标志留在各版式内，由版式单独开关。
  */
 data class MarksLayer(
     val signature: SignatureMark? = null,

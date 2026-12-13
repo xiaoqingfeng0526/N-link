@@ -1,5 +1,6 @@
 package com.nikonlink.app.ui.support
 
+import com.nikonlink.app.ui.component.NLinkActionButton
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -21,7 +22,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -180,7 +180,7 @@ fun SupportScreen(
 
             Spacer(modifier = Modifier.height(NLinkSpacing.inlineGap))
 
-            TextButton(onClick = onOpenGithub) {
+            NLinkActionButton(onClick = onOpenGithub) {
                 Text(
                     text = stringResource(R.string.btn_github_text),
                     style = MaterialTheme.typography.labelLarge,

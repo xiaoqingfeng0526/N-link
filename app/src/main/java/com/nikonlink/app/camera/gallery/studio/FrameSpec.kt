@@ -19,6 +19,8 @@ import kotlin.math.min
 /** 版式标识。只用于持久化与 UI 选中态；渲染只看 [FrameSpec] 的槽位，不按 id 分派。 */
 enum class FormatId(val displayName: String) {
     CLEAN_CANVAS("纯净画布"),
+    NIKON_ULTRA("尼康影像"),
+    NIKON_STRIP("极简铭牌"),
     PARAM_BAR("参数条"),
     CLASSIC_PRINT("经典白边"),
     POSTCARD("拍立得"),

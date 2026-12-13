@@ -8,6 +8,8 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
@@ -57,7 +59,7 @@ fun NLinkSecondaryButton(
         ),
         contentPadding = contentPadding,
         modifier = modifier
-            .height(NLinkSpacing.space48)
+            .heightIn(min = NLinkSpacing.space48)
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
@@ -65,6 +67,16 @@ fun NLinkSecondaryButton(
         content = content,
     )
 }
+/** Compact action for dense toolbars and secondary choices. Keep navigation and tabs unboxed. */
+@Composable
+internal fun NLinkActionButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    contentPadding: PaddingValues = PaddingValues(horizontal = NLinkSpacing.space8),
+    content: @Composable RowScope.() -> Unit,
+) = NLinkSecondaryButton(onClick, modifier.padding(horizontal = 2.dp), enabled, contentPadding, content)
+
 
 @Composable
 fun NLinkTonalButton(

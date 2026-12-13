@@ -1139,7 +1139,7 @@ class PtpSessionManager @Inject constructor(
      * 删除相机存储卡中的对象。
      */
     suspend fun deleteObject(handle: Int): Boolean {
-        return sendCommand(PtpConstants.OP_DELETE_OBJECT, listOf(handle)).isOk
+        return sendCommand(PtpConstants.OP_DELETE_OBJECT, PtpConstants.deleteParams(handle)).isOk
     }
 
     /**

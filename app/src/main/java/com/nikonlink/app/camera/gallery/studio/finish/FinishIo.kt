@@ -5,7 +5,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ColorSpace
-import android.graphics.Matrix
+import com.nikonlink.app.camera.gallery.PhotoOrientation
 import android.net.Uri
 import android.provider.MediaStore
 import androidx.exifinterface.media.ExifInterface
@@ -21,6 +21,7 @@ import kotlin.math.roundToInt
 
 /** Preview and publication use the same recipe, EXIF orientation and canvas geometry. */
 class FinishIo(private val context: Context) {
+    init { StudioFonts.register(context) }
     val assets = File(context.filesDir, "finish-assets")
     private val resolver = context.contentResolver
     internal data class Decoded(
@@ -31,9 +32,9 @@ class FinishIo(private val context: Context) {
     private fun decode(uri: Uri, name: String, recipe: FinishRecipe, preview: Boolean, captured: Long?): Decoded {
         fun open(): InputStream = requireNotNull(resolver.openInputStream(uri)) { "无法读取原片" }
         val exif = runCatching { open().use { ExifInterface(it) } }.getOrNull()
-        val embedded = if (name.endsWith(".nef", true)) {
-            requireNotNull(NefEmbeddedPreview.extract(context, uri)) { "NEF 没有可用的内嵌 JPEG" }
-        } else null
+        val nef = name.endsWith(".nef", true)
+        // With a complete NEF, allow the device decoder to try files without an embedded JPEG.
+        val embedded = if (nef) NefEmbeddedPreview.extract(context, uri) else null
         fun read(opts: BitmapFactory.Options): Bitmap? =
             if (embedded == null) open().use { BitmapFactory.decodeStream(it, null, opts) }
             else BitmapFactory.decodeByteArray(embedded, 0, embedded.size, opts)
@@ -41,7 +42,9 @@ class FinishIo(private val context: Context) {
         read(opts)
         val w = opts.outWidth
         val h = opts.outHeight
-        require(w in 1..65535 && h in 1..65535) { "原片尺寸无效" }
+        require(w in 1..65535 && h in 1..65535) {
+            if (nef) "NEF 没有可用的内嵌 JPEG，当前设备也无法解码" else "原片尺寸无效"
+        }
         val longest = maxOf(w, h)
         val source = recipe.export.sizeMode == SizeMode.SOURCE
         val runtime = Runtime.getRuntime()
@@ -50,8 +53,10 @@ class FinishIo(private val context: Context) {
         val fallback = source && longest > 2560 && projected > available
         val full = minOf(longest, if (source && !fallback) 8256 else 2560)
         val limit = if (preview) minOf(1280, full) else full
-        val rotation = exif?.rotationDegrees ?: 0
-        val swapped = rotation % 180 != 0
+        val orientation = (if (nef) open().use { PhotoOrientation.read(it) } else null)
+            ?: exif?.getAttributeInt(ExifInterface.TAG_ORIENTATION, 0)?.takeIf { it in 1..8 }
+            ?: embedded?.let { PhotoOrientation.read(it) }
+        val swapped = orientation in 5..8
         val fw = ((if (swapped) h else w) * full.toDouble() / longest).roundToInt().coerceAtLeast(1)
         val fh = ((if (swapped) w else h) * full.toDouble() / longest).roundToInt().coerceAtLeast(1)
         val plan = FrameCompiler.compile(recipe.layout.frameSpec(recipe.marks.exifPlate), fw, fh)
@@ -67,11 +72,7 @@ class FinishIo(private val context: Context) {
         val raw = requireNotNull(read(opts)) { "解码失败" }
         val bitmap = try {
             val scale = minOf(1f, target.toFloat() / maxOf(raw.width, raw.height))
-            val matrix = Matrix().apply {
-                setScale(if (exif?.isFlipped == true) -scale else scale, scale)
-                postRotate(rotation.toFloat())
-            }
-            Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true)
+            PhotoOrientation.apply(raw, orientation, scale)
         } catch (t: Throwable) {
             raw.recycle()
             throw t
@@ -90,9 +91,13 @@ class FinishIo(private val context: Context) {
 
     private fun render(input: Decoded, recipe: FinishRecipe): Bitmap {
         val result = PreviewShareExporter.renderRecipe(input.bitmap, recipe, input.photo, assets, input.scale)
+        return limit(result, input.limit)
+    }
+
+    private fun limit(result: Bitmap, limit: Int): Bitmap {
         val longest = maxOf(result.width, result.height)
-        if (longest <= input.limit) return result
-        val scale = input.limit.toFloat() / longest
+        if (longest <= limit) return result
+        val scale = limit.toFloat() / longest
         return try {
             Bitmap.createScaledBitmap(result, (result.width * scale).roundToInt().coerceAtLeast(1),
                 (result.height * scale).roundToInt().coerceAtLeast(1), true)
@@ -105,6 +110,37 @@ class FinishIo(private val context: Context) {
         decode(uri, name, recipe, true, null)
 
     internal fun preview(input: Decoded, recipe: FinishRecipe): Bitmap = render(input, recipe)
+
+    /** A single editor owns this cache. No recycled bitmap is handed to Compose. */
+    internal inner class PreviewLayers(
+        private val input: Decoded,
+        private val colorize: (Bitmap, ColorLayer) -> Bitmap = ColorPipeline::apply,
+    ) {
+        private var key: ColorLayer? = null
+        private var full: Bitmap? = null
+        private var small: Bitmap? = null
+
+        fun render(recipe: FinishRecipe, dragging: Boolean): Bitmap {
+            if (key != recipe.color) {
+                val next = colorize(input.bitmap, recipe.color)
+                small?.takeUnless { it === full }?.recycle()
+                full?.takeUnless { it === input.bitmap || it === next }?.recycle()
+                full = next
+                small = null
+                key = recipe.color
+            }
+            val colored = requireNotNull(full)
+            val size = if (dragging) minOf(input.limit, 720) else input.limit
+            val ratio = size.toFloat() / input.limit
+            val layer = if (ratio == 1f) colored else small ?: Bitmap.createScaledBitmap(
+                colored, (colored.width * ratio).roundToInt().coerceAtLeast(1),
+                (colored.height * ratio).roundToInt().coerceAtLeast(1), true,
+            ).also { small = it }
+            return limit(PreviewShareExporter.renderLayers(
+                layer, recipe, input.photo, assets, input.scale * ratio,
+            ), size)
+        }
+    }
 
     @Synchronized
     internal fun renderJpeg(

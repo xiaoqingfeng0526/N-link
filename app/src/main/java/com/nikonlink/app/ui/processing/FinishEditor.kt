@@ -37,20 +37,35 @@ private enum class Panel(val title: String, val icon: Int) {
 
 @Composable
 internal fun FinishEditor(store: FinishStore, state: ProcessingUiState, callbacks: ProcessingCallbacks, modifier: Modifier) {
-    val recipe by store.recipe.collectAsStateWithLifecycle()
+    val saved by store.recipe.collectAsStateWithLifecycle()
+    var dragging by remember { mutableStateOf(false) }
+    var draft by remember { mutableStateOf<FinishRecipe?>(null) }
     val status by store.status.collectAsStateWithLifecycle()
     var auto by remember { mutableStateOf(store.settings.autoFinishEnabled) }
     var sheet by rememberSaveable { mutableStateOf<Sheet?>(null) }
-    var history by remember { mutableStateOf(RecipeHistory(recipe)) }
+    var history by remember { mutableStateOf(RecipeHistory(saved)) }
+    val recipe = draft ?: history.current
     fun applyHistory(next: RecipeHistory) {
         history = next
         if (next.current != store.recipe.value) store.save(next.current)
     }
     fun edit(next: FinishRecipe, group: String? = null) {
-        applyHistory(history.edit(next, SystemClock.uptimeMillis(), group))
+        if (dragging) draft = next
+        else applyHistory(history.edit(next, SystemClock.uptimeMillis(), group))
     }
-    LaunchedEffect(recipe) {
-        if (history.current != store.recipe.value) history = RecipeHistory(store.recipe.value)
+    fun gesture(active: Boolean) {
+        dragging = active
+        if (!active) {
+            draft?.let { applyHistory(history.edit(it, SystemClock.uptimeMillis())) }
+            draft = null
+        }
+    }
+    LaunchedEffect(saved) {
+        if (history.current != store.recipe.value) {
+            draft = null
+            dragging = false
+            history = RecipeHistory(store.recipe.value)
+        }
     }
     var panel by rememberSaveable { mutableStateOf(Panel.COLOR) }
     var kind by rememberSaveable { mutableStateOf(Pick.PHOTO) }
@@ -75,18 +90,18 @@ internal fun FinishEditor(store: FinishStore, state: ProcessingUiState, callback
                     label = { Text("显示名称") }, supportingText = { if (!valid) Text("请输入不重复的名称") })
             },
             confirmButton = {
-                TextButton(onClick = {
+                NLinkActionButton(onClick = {
                     store.updateLook(editingLook, item.copy(name = title.trim()))
                     pendingLook = null
                 }, enabled = valid) { Text("保存") }
             },
             dismissButton = {
                 Row {
-                    if (editingLook != null) TextButton(onClick = {
+                    if (editingLook != null) NLinkActionButton(onClick = {
                         store.updateLook(editingLook, null)
                         pendingLook = null
                     }) { Text("移出列表", color = MaterialTheme.colorScheme.error) }
-                    TextButton(onClick = { pendingLook = null }) { Text("取消") }
+                    NLinkActionButton(onClick = { pendingLook = null }) { Text("取消") }
                 }
             })
     }
@@ -251,12 +266,12 @@ internal fun FinishEditor(store: FinishStore, state: ProcessingUiState, callback
             }
         }
         BoxWithConstraints(Modifier.weight(1f)) {
-            val preview = rememberPreview(store, photo, recipe)
+            val preview = rememberPreview(store, photo, recipe, dragging)
             val canvasHeight = minOf(maxHeight * .46f, maxWidth * 2 / 3)
             Column(Modifier.fillMaxSize()) {
                 StudioPreview(preview, Modifier.fillMaxWidth().height(canvasHeight),
                     recipe, photo == null, history, { sheet = Sheet.PICK }, ::applyHistory, ::edit,
-                    editingLayout = panel == Panel.LAYOUT)
+                    editingLayout = panel == Panel.LAYOUT, gesture = ::gesture)
                 HorizontalDivider(thickness = Dp.Hairline, color = c.borderHairline)
                 Row(Modifier.fillMaxWidth().padding(horizontal = NLinkSpacing.inlineGap)) {
                     Panel.entries.forEach { tab ->
@@ -278,47 +293,49 @@ internal fun FinishEditor(store: FinishStore, state: ProcessingUiState, callback
                 if (imported >= 0) Row(Modifier.fillMaxWidth().padding(horizontal = NLinkSpacing.blockGap),
                     verticalAlignment = Alignment.CenterVertically) {
                     Text("正在导入文件夹 · $imported 款", Modifier.weight(1f))
-                    TextButton(onClick = { importJob?.cancel() }) { Text("取消") }
+                    NLinkActionButton(onClick = { importJob?.cancel() }) { Text("取消") }
                 }
                 key(panel) {
-                    Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())
-                        .padding(NLinkSpacing.blockGap), verticalArrangement = Arrangement.spacedBy(NLinkSpacing.rowGap)) {
-                        if (!busy) when (panel) {
-                            Panel.COLOR -> {
-                                Colors(preview.input, recipe.color, files, ::pick, store.library, {
-                                    runCatching { tree.launch(null) }.onFailure { message = "无法打开系统文件夹选择器" }
-                                }, looks, { item, existing ->
-                                    editingLook = item.takeIf { existing }
-                                    pendingLook = item
-                                }, {
-                                    runCatching { parameters.launch("PICCON01.NP3") }
-                                        .onFailure { message = "无法创建 NP3 文件" }
-                                }) { color, group -> edit(recipe.copy(color = color), group) }
-                                recipe.color.notice().takeIf { it.isNotBlank() }?.let { Hint(it) }
-                            }
-                            Panel.ADJUST -> Adjustments(recipe.color) { color, group -> edit(recipe.copy(color = color), group) }
-                            Panel.LAYOUT -> Layout(preview.input, store, recipe, fonts, { pick(Pick.PLATE_FONT) }) {
-                                edit(recipe.copy(layout = it))
-                            }
-                            Panel.MARKS -> Marks(recipe.marks, fonts, ::pick,
-                                onFont = { id, label ->
-                                    operation {
-                                        if (label == null) files.deleteFont(id) else files.rename(id, label)
-                                        if (label == null) "字体已删除，自动回退系统字体" else "字体已重命名"
-                                    }
-                                },
-                            ) { edit(recipe.copy(marks = it), "marks") }
-                            Panel.PRESET -> {
-                                Hint("选择本次导入要替换的部分，其他设置保持原样。")
-                                Choices(RecipeScope.entries, scope, { it.label }) { scope = it }
-                                Row {
-                                    TextButton(onClick = { pick(Pick.PRESET) }) { Text("导入 JSON") }
-                                    TextButton(onClick = {
-                                        runCatching { export.launch("NLink-${FinishJson.fingerprint(recipe)}.json") }
-                                            .onFailure { message = "无法创建文件" }
-                                    }) { Text("导出完整配方") }
+                    CompositionLocalProvider(LocalStudioGesture provides ::gesture) {
+                        Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())
+                            .padding(NLinkSpacing.blockGap), verticalArrangement = Arrangement.spacedBy(NLinkSpacing.rowGap)) {
+                            if (!busy) when (panel) {
+                                Panel.COLOR -> {
+                                    Colors(preview.input, recipe.color, files, ::pick, store.library, {
+                                        runCatching { tree.launch(null) }.onFailure { message = "无法打开系统文件夹选择器" }
+                                    }, looks, { item, existing ->
+                                        editingLook = item.takeIf { existing }
+                                        pendingLook = item
+                                    }, {
+                                        runCatching { parameters.launch("PICCON01.NP3") }
+                                            .onFailure { message = "无法创建 NP3 文件" }
+                                    }) { color, group -> edit(recipe.copy(color = color), group) }
+                                    recipe.color.notice().takeIf { it.isNotBlank() }?.let { Hint(it) }
                                 }
-                                Hint("JSON 只保存配置。换手机时请先导入同一份 NP3、LUT、字体或印章文件。")
+                                Panel.ADJUST -> Adjustments(recipe.color) { color, group -> edit(recipe.copy(color = color), group) }
+                                Panel.LAYOUT -> Layout(preview.input, store, recipe, fonts, { pick(Pick.PLATE_FONT) }) {
+                                    edit(recipe.copy(layout = it))
+                                }
+                                Panel.MARKS -> Marks(recipe.marks, fonts, ::pick,
+                                    onFont = { id, label ->
+                                        operation {
+                                            if (label == null) files.deleteFont(id) else files.rename(id, label)
+                                            if (label == null) "字体已删除，自动回退系统字体" else "字体已重命名"
+                                        }
+                                    },
+                                ) { edit(recipe.copy(marks = it), "marks") }
+                                Panel.PRESET -> {
+                                    Hint("选择本次导入要替换的部分，其他设置保持原样。")
+                                    Choices(RecipeScope.entries, scope, { it.label }) { scope = it }
+                                    Row {
+                                        NLinkActionButton(onClick = { pick(Pick.PRESET) }) { Text("导入 JSON") }
+                                        NLinkActionButton(onClick = {
+                                            runCatching { export.launch("NLink-${FinishJson.fingerprint(recipe)}.json") }
+                                                .onFailure { message = "无法创建文件" }
+                                        }) { Text("导出完整配方") }
+                                    }
+                                    Hint("JSON 只保存配置。换手机时请先导入同一份 NP3、LUT、字体或印章文件。")
+                                }
                             }
                         }
                     }

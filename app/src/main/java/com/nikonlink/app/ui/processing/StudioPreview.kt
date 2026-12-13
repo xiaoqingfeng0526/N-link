@@ -19,8 +19,7 @@ import com.nikonlink.app.camera.gallery.studio.finish.*
 import com.nikonlink.app.ui.theme.NLinkSpacing
 import com.nikonlink.app.ui.theme.NLinkTheme
 import kotlinx.coroutines.*
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.flow.conflate
 
 internal class StudioImage {
     var input by mutableStateOf<FinishIo.Decoded?>(null)
@@ -30,30 +29,40 @@ internal class StudioImage {
 }
 
 @Composable
-internal fun rememberPreview(store: FinishStore, photo: Uri?, recipe: FinishRecipe): StudioImage {
+internal fun rememberPreview(store: FinishStore, photo: Uri?, recipe: FinishRecipe, dragging: Boolean): StudioImage {
     val uri = photo ?: Uri.parse("android.resource://${store.context.packageName}/${R.raw.studio_sample}")
     val image = remember(uri) { StudioImage() }
-    val mutex = remember { Mutex() }
-    val geometry = remember(uri, recipe.layout.formatId, recipe.layout.ratio, recipe.marks.exifPlate, recipe.export.sizeMode) { Any() }
-    var decodedFor by remember { mutableStateOf<Any?>(null) }
-    LaunchedEffect(uri, recipe) {
+    val current by rememberUpdatedState(recipe to dragging)
+    // Geometry changes cancel this producer. Within a geometry, a single renderer
+    // consumes the newest pending state; a continuous drag cannot starve it.
+    LaunchedEffect(uri, recipe.layout.formatId, recipe.layout.ratio, recipe.marks.exifPlate, recipe.export.sizeMode) {
         image.rendering = true
         try {
-            if (image.output != null) delay(75)
-            mutex.withLock {
-                if (decodedFor !== geometry) {
-                    image.input = withContext(Dispatchers.IO) {
-                        val decoded = store.io.previewSource(uri, if (photo == null) "Studio.png" else store.files.name(uri), recipe)
-                        if (photo != null) decoded else decoded.copy(photo = FinishPhoto(
-                            com.nikonlink.app.camera.gallery.export.ExportFrame.ExifSummary(
-                                "Nikon Z 6II", "NIKKOR Z 24–70mm f/4 S", "35 mm", "f/8", "1/250 s", "100"),
-                            "2026-12-12", "Studio.png", "07:15"))
-                    }
-                    decodedFor = geometry
-                }
-                val input = requireNotNull(image.input)
-                image.output = withContext(Dispatchers.Default) { store.io.preview(input, recipe) }
-                image.error = ""
+            val input = withContext(Dispatchers.IO) {
+                val decoded = store.io.previewSource(uri, if (photo == null) "Studio.png" else store.files.name(uri), recipe)
+                if (photo != null) decoded else decoded.copy(photo = FinishPhoto(
+                    com.nikonlink.app.camera.gallery.export.ExportFrame.ExifSummary(
+                        "Nikon Z 6II", "NIKKOR Z 24–70mm f/4 S", "35 mm", "f/8", "1/250 s", "100"),
+                    "2026-12-12", "Studio.png", "07:15"))
+            }
+            image.input = input
+            val layers = store.io.PreviewLayers(input)
+            snapshotFlow { current }.conflate().collect { (next, fast) ->
+                image.rendering = true
+                try {
+                    val result = withContext(Dispatchers.Default) { layers.render(next, fast) }
+                    ensureActive()
+                    // Discard a superseded final render, or a draft completed after release.
+                    // Intermediate drag frames are ordered, never concurrently published.
+                    if (current == (next to fast) || fast && current.second) {
+                        image.output = result
+                        image.error = ""
+                    } else result.recycle()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    image.error = e.message ?: "预览失败，请重新选择照片"
+                } finally { image.rendering = false }
             }
         } catch (e: CancellationException) {
             throw e
@@ -71,12 +80,13 @@ internal fun StudioPreview(
     image: StudioImage, modifier: Modifier, recipe: FinishRecipe, sample: Boolean,
     history: RecipeHistory, pick: () -> Unit, change: (RecipeHistory) -> Unit,
     edit: (FinishRecipe, String?) -> Unit,
-    editingLayout: Boolean = false,
+    editingLayout: Boolean = false, gesture: (Boolean) -> Unit = {},
 ) {
     val c = NLinkTheme.colors
     var original by remember(image) { mutableStateOf(false) }
     val update by rememberUpdatedState(edit)
     val current by rememberUpdatedState(recipe)
+    val onGesture by rememberUpdatedState(gesture)
     var dragStamp by rememberSaveable { mutableStateOf(false) }
     val wm = recipe.marks.watermark?.anchor == Anchor.FREE
     val stamp = recipe.marks.stamp?.anchor == Anchor.FREE
@@ -89,7 +99,8 @@ internal fun StudioPreview(
         } else if (bitmap != null) {
             val ratio = bitmap.width.toFloat() / bitmap.height
             val drag = if (movingField == null && !wm && !stamp) Modifier else Modifier.pointerInput(movingStamp, movingField) {
-                detectDragGestures { change, _ ->
+                detectDragGestures(onDragStart = { onGesture(true) },
+                    onDragEnd = { onGesture(false) }, onDragCancel = { onGesture(false) }) { change, _ ->
                     change.consume()
                     val x = (change.position.x / size.width).coerceIn(0f, 1f)
                     val y = (change.position.y / size.height).coerceIn(0f, 1f)

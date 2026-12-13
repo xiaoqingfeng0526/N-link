@@ -56,6 +56,12 @@ object PtpConstants {
     const val OP_GET_OBJECT = 0x1009
     const val OP_GET_THUMBNAIL = 0x100A
     const val OP_DELETE_OBJECT = 0x100B
+
+    // Never pass the PTP wildcard (all objects) to a single-file action.
+    internal fun deleteParams(handle: Int): List<Int> {
+        require(handle != 0 && handle != -1)
+        return listOf(handle, 0)
+    }
     const val OP_INITIATE_CAPTURE = 0x100E
     const val OP_INITIATE_OPEN_CAPTURE = 0x100F
     const val OP_TERMINATE_OPEN_CAPTURE = 0x1010
@@ -360,6 +366,8 @@ object PtpConstants {
     const val PROP_EXPOSURE_PROGRAM_MODE = 0x500E
     const val PROP_NIKON_ISO_AUTO = 0xD054 // UINT8, 0 = manual, 1 = auto
     const val PROP_EXPOSURE_INDEX = 0x500F  // ISO
+    const val PROP_NIKON_EXPOSURE_INDEX_EX = 0xD0B4 // configured, UINT32
+    const val PROP_NIKON_ISO_CONTROL = 0xD0B5 // Z6II read-only; diagnostic until metering validation
     const val PROP_EXPOSURE_BIAS_COMPENSATION = 0x5010
     const val PROP_DATE_TIME = 0x5011
     const val PROP_CAPTURE_DELAY = 0x5012
@@ -468,19 +476,34 @@ data class MtpObjectProps(
 /**
  * 0x9805 GetObjectPropList 响应解析器。
  *
- * 载荷是**没有 count 前缀**的连续条目流：
- *   u32 ObjectHandle + u16 PropCode + u16 DataType + Value(变长)，连续 N 条
- * 因此只能顺序解码直到缓冲区耗尽；遇到无法识别的 DataType 即判为不可信并整体放弃
- * （交由调用方回退到逐个 GetObjectInfo），避免解析错位产生脏数据。
+ * USB MTP may include a u32 property count. Legacy Nikon/IP fixtures start at
+ * the first object handle. Each entry is u32 handle, u16 code, u16 type, value.
+ * USB parsing never accepts a partial counted list or guesses missing properties.
  */
 object MtpObjectPropListParser {
 
     /**
      * @return 解析结果；返回 null 表示载荷不可信（调用方应回退）。
      */
-    fun parse(payload: ByteArray): List<MtpObjectProps>? {
-        if (payload.size < 8) return null
+    fun parse(payload: ByteArray): List<MtpObjectProps>? =
+        readEntries(java.nio.ByteBuffer.wrap(payload).order(java.nio.ByteOrder.LITTLE_ENDIAN))
+
+    /** USB 0x9805: count is the number of properties, NOT the number of objects.
+     * Prefer the counted layout only when its first property code and entire
+     * stream agree. A legacy handle can itself be a perfectly plausible count.
+     */
+    internal fun parseUsb(payload: ByteArray): List<MtpObjectProps>? {
+        if (payload.size < 9) return null
         val buffer = java.nio.ByteBuffer.wrap(payload).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        val count = buffer.int
+        fun propertyAt(offset: Int) = (buffer.getShort(offset).toInt() and 0xFFFF) in 0xD000..0xDFFF
+        if (count in 1..200_000 && count <= buffer.remaining() / 9 && propertyAt(8)) {
+            readEntries(buffer, count)?.let { return it }
+        }
+        return if (propertyAt(4)) parse(payload) else null
+    }
+
+    private fun readEntries(buffer: java.nio.ByteBuffer, expected: Int? = null): List<MtpObjectProps>? {
         // 按 handle 归并：同一对象的多个属性条目分散在流中
         val acc = LinkedHashMap<Int, MutableBuilder>()
         var entries = 0
@@ -489,7 +512,8 @@ object MtpObjectPropListParser {
             val handle = buffer.int
             val propCode = buffer.short.toInt() and 0xFFFF
             val dataType = buffer.short.toInt() and 0xFFFF
-
+            if (expected != null && (entries >= expected || handle == 0 || handle == -1 ||
+                    propCode !in 0xD000..0xDFFF)) return null
             val value: Any? = readValue(buffer, dataType) ?: return null
             val b = acc.getOrPut(handle) { MutableBuilder(handle) }
             when (propCode) {
@@ -509,7 +533,7 @@ object MtpObjectPropListParser {
             if (entries > 200_000) return null // 异常膨胀，判为脏数据
         }
 
-        if (acc.isEmpty()) return null
+        if (acc.isEmpty() || expected != null && (entries != expected || buffer.hasRemaining())) return null
         return acc.values.map { it.build() }
     }
 
@@ -517,12 +541,12 @@ object MtpObjectPropListParser {
     private fun readValue(buffer: java.nio.ByteBuffer, dataType: Int): Any? {
         return try {
             when (dataType) {
-                MtpDataType.INT8, MtpDataType.UINT8 ->
-                    if (buffer.remaining() >= 1) buffer.get().toLong() else null
-                MtpDataType.INT16, MtpDataType.UINT16 ->
-                    if (buffer.remaining() >= 2) buffer.short.toLong() else null
-                MtpDataType.INT32, MtpDataType.UINT32 ->
-                    if (buffer.remaining() >= 4) buffer.int.toLong() else null
+                MtpDataType.INT8 -> buffer.get().toLong()
+                MtpDataType.UINT8 -> buffer.get().toLong() and 0xFFL
+                MtpDataType.INT16 -> buffer.short.toLong()
+                MtpDataType.UINT16 -> buffer.short.toLong() and 0xFFFFL
+                MtpDataType.INT32 -> buffer.int.toLong()
+                MtpDataType.UINT32 -> buffer.int.toLong() and 0xFFFFFFFFL
                 MtpDataType.INT64, MtpDataType.UINT64 ->
                     if (buffer.remaining() >= 8) buffer.long else null
                 MtpDataType.INT128, MtpDataType.UINT128 -> {

@@ -107,6 +107,10 @@ class CameraParameterManager @Inject constructor(
 
     private val _exposureProgram = MutableStateFlow(CameraParam("拍摄模式", "--", emptyList()))
     val exposureProgram: StateFlow<CameraParam> = _exposureProgram.asStateFlow()
+    private val _exposureAccess = MutableStateFlow(ExposureAccess())
+    internal val exposureAccess = _exposureAccess.asStateFlow()
+    private val accessMutex = kotlinx.coroutines.sync.Mutex()
+    private var accessKey: Pair<Int, Int>? = null
 
     // ==================== 测光模式 ====================
 
@@ -123,6 +127,9 @@ class CameraParameterManager @Inject constructor(
     val paramsLocked: StateFlow<Boolean> = _paramsLocked.asStateFlow()
 
     fun start(scope: CoroutineScope) {
+        // Dashboard and shooting hold distinct ViewModels for this singleton.
+        // One collector per transport is enough, regardless of how often tabs reopen.
+        if (this.scope?.isActive == true) return
         this.scope = scope
         // 相机主动推送属性变更事件时立即刷新参数，避免轮询延迟
         scope.launch {
@@ -133,13 +140,44 @@ class CameraParameterManager @Inject constructor(
             }
         }
         scope.launch {
-            usbPtpManager.events.collect { event ->
-                if (event.eventCode == PtpConstants.EVENT_DEVICE_PROP_CHANGED) {
-                    refreshFromDeviceEvent()
+            usbPtpManager.events
+                .filter { it.eventCode == PtpConstants.EVENT_DEVICE_PROP_CHANGED }
+                .map { it.parameters.firstOrNull() }
+                .buffer(32, kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST)
+                .collect { prop ->
+                    try {
+                        onUsbPropertyChanged(prop)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Timber.tag(TAG).w(e, "USB property refresh failed")
+                    }
                 }
-            }
         }
         Timber.tag(TAG).i("CameraParameterManager started")
+    }
+
+    private suspend fun onUsbPropertyChanged(prop: Int?) {
+        when (prop) {
+            PtpConstants.PROP_EXPOSURE_INDEX, PtpConstants.PROP_NIKON_ISO_AUTO,
+            PtpConstants.PROP_NIKON_EXPOSURE_INDEX_EX, PtpConstants.PROP_NIKON_ISO_CONTROL -> {
+                isoChanged(prop)
+                return
+            }
+        }
+        // During bootstrap the visible controls get a single fresh snapshot.
+        if (usbPtpManager.warmingUp) return
+        if (usbPtpManager.previewActive || transferManager.hasPendingTransfers()) {
+            when (prop) {
+                PtpConstants.PROP_F_NUMBER -> readAperture()
+                PtpConstants.PROP_EXPOSURE_TIME, PtpConstants.PROP_NIKON_SHUTTER_SPEED -> readShutterSpeed()
+                PtpConstants.PROP_EXPOSURE_BIAS_COMPENSATION -> readEvCompensation()
+                PtpConstants.PROP_WHITE_BALANCE -> readWhiteBalance()
+                PtpConstants.PROP_FOCUS_MODE -> readFocusMode()
+                PtpConstants.PROP_EXPOSURE_PROGRAM_MODE -> readExposureProgram()
+                PtpConstants.PROP_BATTERY_LEVEL -> readBatteryLevel()
+            }
+        } else refreshFromDeviceEvent()
     }
 
     private fun refreshFromDeviceEvent() {
@@ -165,7 +203,7 @@ class CameraParameterManager @Inject constructor(
     /**
      * 模式快轮询（模块 2：机身拨盘切换模式 → 手机端 ≤500ms 同步）。
      *
-     * 只读单一属性 0x500E（ExposureProgramMode），不复用 2s 全参数轮询——
+     * 复用模式节拍做低频 ISO 事件遗漏兜底，避免每帧查询或全参数轮询。事件通道（0x4006
      * 全量读 9 项在 500ms 周期下会挤占 PTP 命令通道。事件通道（0x4006
      * DevicePropChanged）作为主同步路径已在 [start] 中接入，本快轮询是其兜底：
      * 覆盖事件丢失、USB 事件轮询间隙等场景。
@@ -175,8 +213,18 @@ class CameraParameterManager @Inject constructor(
         if (modeWatchJob?.isActive == true) return
         modeWatchJob = scope?.launch {
             while (isActive) {
-                if (ptpSession.isConnected() || usbPtpManager.isConnected() || apConnection.isConnected()) {
-                    runCatching { readExposureProgram() }
+                if (!(usbPtpManager.isConnected() && (usbPtpManager.warmingUp || usbPtpManager.isFocusing)) &&
+                    (ptpSession.isConnected() || usbPtpManager.isConnected() || apConnection.isConnected())) {
+                    runCatching {
+                        readExposureProgram()
+                        if (usbPtpManager.isConnected() && usbPtpManager.previewActive &&
+                            !usbPtpManager.isFocusing && !transferManager.hasPendingTransfers() &&
+                            isoEventJob?.isActive != true && (isoCheckedAt < 0L ||
+                                isoSession != exposureSession() ||
+                                android.os.SystemClock.elapsedRealtime() - isoCheckedAt >= 3_000L)) {
+                            readIso()
+                        }
+                    }
                         .onFailure { Timber.tag(TAG).w(it, "Mode watch read failed") }
                 }
                 // AP 取景期间把档位轮询放慢（2026-10-19）：AP 的命令通道全局串行，
@@ -184,7 +232,7 @@ class CameraParameterManager @Inject constructor(
                 // 真机日志实证这种争抢是量级可见的（11 次 AF 属性回读在 AP 上花了 3.7s，
                 // 同一组在 STA 上 0.3s）。取景期间 500ms 档 → 1.5s 档，
                 // 模式变化仍由 0x4006 事件通道兜底，用户拨盘不会失同步。
-                val effective = if (apConnection.isConnected() && apConnection.streaming) {
+                val effective = if (usbPtpManager.previewActive || (apConnection.isConnected() && apConnection.streaming)) {
                     maxOf(intervalMs, 1_500L)
                 } else {
                     intervalMs
@@ -210,10 +258,53 @@ class CameraParameterManager @Inject constructor(
     /**
      * 一次性读取所有参数
      */
+    private val refreshMutex = kotlinx.coroutines.sync.Mutex()
+    @Volatile private var controlsSession = -1
+    @Volatile private var controlsTime = 0L
+
+    suspend fun refreshMonitorControls() {
+        if (!usbPtpManager.isConnected()) return readAllParameters()
+        val session = usbPtpManager.sessionGeneration
+        while (usbPtpManager.warmingUp) {
+            delay(60)
+            if (session != usbPtpManager.sessionGeneration || !usbPtpManager.isConnected()) return
+        }
+        refreshMutex.withLock {
+            if (session != usbPtpManager.sessionGeneration ||
+                (controlsSession == session && android.os.SystemClock.elapsedRealtime() - controlsTime < 3000L))
+                return
+            readControls()
+        }
+    }
+
+    private suspend fun readControls() {
+        val session = usbPtpManager.sessionGeneration
+        readAperture()
+        readShutterSpeed()
+        readIso()
+        readEvCompensation()
+        readWhiteBalance()
+        readFocusMode()
+        readExposureProgram()
+        readMeteringMode()
+        if (usbPtpManager.isConnected()) {
+            controlsSession = session
+            controlsTime = android.os.SystemClock.elapsedRealtime()
+        }
+    }
+
     suspend fun readAllParameters() {
         if (!ptpSession.isConnected() && !usbPtpManager.isConnected() && !apConnection.isConnected()) {
             Timber.tag(TAG).w("PTP not connected")
             return
+        }
+
+        if (usbPtpManager.isConnected()) {
+            val session = usbPtpManager.sessionGeneration
+            while (usbPtpManager.warmingUp) {
+                delay(60)
+                if (session != usbPtpManager.sessionGeneration || !usbPtpManager.isConnected()) return
+            }
         }
 
         // v1.3.0 需求 4：每次重新读取（= 新会话）都复位「不支持远程切换模式」的判定，
@@ -233,16 +324,12 @@ class CameraParameterManager @Inject constructor(
 
         withContext(Dispatchers.IO) {
             try {
-                readAperture()
-                readShutterSpeed()
-                readIso()
-                readEvCompensation()
-                readWhiteBalance()
-                readFocusMode()
-                readExposureProgram()
-                readMeteringMode()
+                refreshMutex.withLock { readControls() }
+                ensureActive()
                 readCameraInfo()
                 Timber.tag(TAG).i("All parameters read")
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Timber.tag(TAG).e(e, "Read parameters failed")
             }
@@ -254,10 +341,15 @@ class CameraParameterManager @Inject constructor(
      * 与曝光参数分开读取，避免频繁轮询时增加 PTP 通道压力。
      */
     private suspend fun readCameraInfo() {
+        currentCoroutineContext().ensureActive()
         readStorageInfo()
+        currentCoroutineContext().ensureActive()
         readLensInfo()
+        currentCoroutineContext().ensureActive()
         readBatteryLevel()
+        currentCoroutineContext().ensureActive()
         readFirmwareAndModel()
+        currentCoroutineContext().ensureActive()
         ensureShutterCountQuery()
     }
 
@@ -569,6 +661,8 @@ class CameraParameterManager @Inject constructor(
      * 探测，但不会因一次抖动就把后续每个样本都推上 45MB 整文件下载。
      */
     private suspend fun runShutterCountQuery() {
+        while (usbPtpManager.isConnected() && (usbPtpManager.previewActive ||
+            transferManager.hasPendingTransfers())) delay(750)
         val samples = ShutterSamplePicker.candidates(transferManager.fetchPhotoList())
         if (samples.isEmpty()) {
             Timber.tag(TAG).w("Shutter count: no photo on card")
@@ -894,6 +988,7 @@ class CameraParameterManager @Inject constructor(
      * 保留「焦段 f/x」的规格回退。换镜头（lensKey 变化）会立即重新尝试。
      */
     private fun scheduleExifLensFetch(lensKey: String) {
+        if (usbPtpManager.previewActive || transferManager.hasPendingTransfers()) return
         if (exifLensFetchJob?.isActive == true) return
         val now = System.currentTimeMillis()
         if (exifLensKey == lensKey && now - exifLensLastAttemptMs < 60_000L) return
@@ -1043,31 +1138,109 @@ class CameraParameterManager @Inject constructor(
     }
 
     private val isoMutex = kotlinx.coroutines.sync.Mutex()
+    private var isoEventJob: Job? = null
+    private var pendingIso: Pair<Int, Int>? = null
+    @Volatile private var isoSession = -1
+    @Volatile private var isoCheckedAt = -1L
+    private var candidateSession = -1
+    private var candidateSupported = false
+    private var candidateAt = -1L
+
+    /** Dial changes can arrive in pairs, during warm-up or during autofocus.
+     * Keep the latest signal; do not cancel an in-flight USB transaction. */
+    private fun isoChanged(prop: Int) {
+        val session = usbPtpManager.sessionGeneration
+        if (prop == PtpConstants.PROP_NIKON_ISO_CONTROL) {
+            if (modeWatchJob?.isActive != true || pendingIso != null ||
+                android.os.SystemClock.elapsedRealtime() - candidateAt < 1_500L) return
+        }
+        pendingIso = session to prop
+        if (isoEventJob?.isActive == true) return
+        isoEventJob = scope?.launch {
+            while (isActive && pendingIso != null) {
+                delay(80L)
+                val (generation, property) = pendingIso ?: break
+                if (!usbPtpManager.isConnected() || generation != usbPtpManager.sessionGeneration) {
+                    pendingIso = null
+                    break
+                }
+                if (usbPtpManager.warmingUp || usbPtpManager.isFocusing || transferManager.hasPendingTransfers()) {
+                    delay(200L)
+                    continue
+                }
+                pendingIso = null
+                try {
+                    isoMutex.withLock {
+                        if (generation == exposureSession()) refreshIso(property)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Timber.tag(TAG).w(e, "ISO event refresh failed")
+                }
+            }
+        }
+    }
+
     private suspend fun autoIso(): Int? = readDeviceProp(PtpConstants.PROP_NIKON_ISO_AUTO)
         ?.singleOrNull()?.toInt()?.takeIf { it == 0 || it == 1 }
 
     private suspend fun readIso() = isoMutex.withLock { refreshIso() }
 
-    private suspend fun refreshIso(): Int? {
-        if (autoIso() == 1) {
-            _iso.value = _iso.value.copy(currentValue = "自动", rawValue = IsoCatalog.AUTO_ISO_RAW)
-            return IsoCatalog.AUTO_ISO_RAW
+    private suspend fun refreshIso(trigger: Int = 0): Int? {
+        val session = exposureSession()
+        val z6ii = session >= 0 && usbPtpManager.isZ6II
+        val auto = autoIso()
+        if (session != exposureSession()) return null
+        // A lost flag read isn't proof that the user disabled Auto.
+        if (auto == null && (z6ii || (isoSession == session && _iso.value.rawValue == IsoCatalog.AUTO_ISO_RAW))) {
+            if (isoSession != session) _iso.value = _iso.value.copy(currentValue = "--", rawValue = 0)
+            return null
         }
-        val data = readDeviceProp(PtpConstants.PROP_EXPOSURE_INDEX) ?: return null
-        if (data.size >= 2) {
-            val value = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN).short.toInt() and 0xFFFF
-            val display = when {
-                value == 0xFFFF -> "Auto"
-                value == 0xFFFE -> "Lo"
-                else -> "ISO $value"
-            }
-            _iso.value = _iso.value.copy(
-                currentValue = display,
-                rawValue = value
-            )
-            return value
+        val setting = if (auto != 1 || z6ii) {
+            val value = readDeviceProp(PtpConstants.PROP_EXPOSURE_INDEX)
+                ?.takeIf { it.size == 2 }?.let(::readUInt)?.takeIf { it > 0 }
+            if (z6ii && auto == 0 && (value == null || value == IsoCatalog.AUTO_ISO_RAW) &&
+                session == exposureSession()) {
+                readDeviceProp(PtpConstants.PROP_NIKON_EXPOSURE_INDEX_EX)
+                    ?.takeIf { it.size == 4 }?.let(::readUInt)?.takeIf { it in 1..819_200 && it != 0xffff }
+            } else value
+        } else null
+        if (session != exposureSession()) return null
+        val raw = if (auto == 1) IsoCatalog.AUTO_ISO_RAW else setting
+        if (raw == null && auto == 0) {
+            // Immediately remove a stale AUTO badge even if the dial is still changing.
+            _iso.value = _iso.value.copy(currentValue = "--", rawValue = 0)
+            isoCheckedAt = -1L
+        } else if (raw != null) {
+            _iso.value = _iso.value.copy(currentValue = isoLabel(raw), rawValue = raw)
+            isoSession = session
+            isoCheckedAt = android.os.SystemClock.elapsedRealtime()
         }
-        return null
+        if (z6ii && modeWatchJob?.isActive == true && !usbPtpManager.isFocusing &&
+            !usbPtpManager.warmingUp && !transferManager.hasPendingTransfers()) {
+            // D0B5 is a distinct read-only UINT32 on the Z 6II. Its behaviour during
+            // metering is NOT established by a manual-ISO dump. Keep it out of UI.
+            val candidate = isoCandidate(session)
+            if (session == exposureSession()) usbPtpManager.isoSample(trigger, auto, setting, candidate)
+        }
+        return raw
+    }
+
+    private suspend fun isoCandidate(session: Int): Int? {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val code = PtpConstants.PROP_NIKON_ISO_CONTROL
+        if (candidateSession != session) {
+            val desc = readDevicePropDesc(code)
+            if (session != exposureSession()) return null
+            candidateSupported = desc != null && desc.size >= 14 &&
+                ExposureAccess.writable(code, desc) == false && desc[2].toInt() == 6 && desc[3].toInt() == 0
+            candidateSession = session
+        } else if (candidateAt >= 0 && now - candidateAt < 1_500L) return null
+        candidateAt = now
+        if (!candidateSupported || usbPtpManager.isFocusing || transferManager.hasPendingTransfers()) return null
+        return readDeviceProp(code)?.takeIf { it.size == 4 }?.let(::readUInt)
+            ?.takeIf { it in 1..819_200 && it != 0xffff }
     }
 
     private suspend fun readEvCompensation() {
@@ -1127,15 +1300,43 @@ class CameraParameterManager @Inject constructor(
         }
     }
 
+    private fun exposureSession() = when {
+        usbPtpManager.isConnected() -> usbPtpManager.sessionGeneration
+        apConnection.isConnected() -> -2
+        else -> -1
+    }
+
     private suspend fun readExposureProgram() {
-        val data = readDeviceProp(PtpConstants.PROP_EXPOSURE_PROGRAM_MODE) ?: return
-        if (data.size >= 2) {
-            val value = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN).short.toInt() and 0xFFFF
-            _exposureProgram.value = _exposureProgram.value.copy(
-                currentValue = describeExposureProgram(value),
-                rawValue = value
-            )
+        val session = exposureSession()
+        val mode = readExposureProgramRaw() ?: return
+        if (session == exposureSession()) applyExposureMode(mode, session)
+    }
+
+    private suspend fun applyExposureMode(mode: Int, session: Int) = accessMutex.withLock {
+        val key = session to mode
+        if (session != exposureSession() || key == accessKey) return@withLock
+        _exposureAccess.value = ExposureAccess()
+        _exposureProgram.value = _exposureProgram.value.copy(
+            currentValue = describeExposureProgram(mode), rawValue = mode,
+        )
+        suspend fun writable(code: Int) = ExposureAccess.writable(code, readDevicePropDesc(code))
+        val hasShutter = mode == 1 || mode == 4 || mode in 0x8012..0x8014
+        val hasAperture = mode == 1 || mode == 3 || mode in 0x8012..0x8014
+        val standard = if (hasShutter) writable(PtpConstants.PROP_EXPOSURE_TIME) else false
+        val vendor = if (hasShutter) writable(PtpConstants.PROP_NIKON_SHUTTER_SPEED) else false
+        val aperture = if (hasAperture) writable(PtpConstants.PROP_F_NUMBER) else false
+        if (session == exposureSession()) {
+            accessKey = key
+            _exposureAccess.value = ExposureAccess.from(mode, standard, vendor, aperture)
         }
+    }
+
+    // Confirm the dial on a user write, not on every live-view frame.
+    private suspend fun currentAccess(): ExposureAccess {
+        val session = exposureSession()
+        val mode = readExposureProgramRaw() ?: return ExposureAccess()
+        applyExposureMode(mode, session)
+        return if (session == exposureSession() && !_paramsLocked.value) exposureAccess.value else ExposureAccess()
     }
 
     /** 0x500E 值 → 显示名（读路径与模式选择器共用，保证口径一致） */
@@ -1181,7 +1382,7 @@ class CameraParameterManager @Inject constructor(
      * 写入成功后回读比对，相机拒绝生效时给出警示。
      */
     suspend fun setAperture(fStopX100: Int): Boolean {
-        if (_paramsLocked.value) return false
+        if (_paramsLocked.value || !currentAccess().aperture) return false
         val options = apertureOptions()
         val clamped = ApertureCatalog.clampToNearest(fStopX100, options)
         if (clamped != fStopX100) {
@@ -1212,6 +1413,8 @@ class CameraParameterManager @Inject constructor(
      */
     suspend fun setShutterSpeed(exposureTime: Int): Boolean {
         if (_paramsLocked.value) return false
+        val access = currentAccess()
+        if (!access.shutter) return false
         val values = ShutterCatalog.VALUES
         val clamped = exposureTime.coerceIn(values.first(), values.last())
         if (clamped != exposureTime) {
@@ -1219,14 +1422,12 @@ class CameraParameterManager @Inject constructor(
         }
         val data = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
             .putInt(clamped).array()
-        val success = writeDeviceProp(PtpConstants.PROP_EXPOSURE_TIME, data)
-        if (success) {
-            ShutterCatalog.packedNikonShutterSpeed(clamped)?.let { packed ->
-                val nikonData = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
-                    .putInt(packed.toInt()).array()
-                writeDeviceProp(PtpConstants.PROP_NIKON_SHUTTER_SPEED, nikonData)
-            }
-        }
+        val standard = access.standardShutter && writeDeviceProp(PtpConstants.PROP_EXPOSURE_TIME, data)
+        val vendor = access.nikonShutter && ShutterCatalog.packedNikonShutterSpeed(clamped)?.let { packed ->
+            val nikonData = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(packed.toInt()).array()
+            writeDeviceProp(PtpConstants.PROP_NIKON_SHUTTER_SPEED, nikonData)
+        } == true
+        val success = standard || vendor
         if (success) readShutterSpeed()
         return success
     }
@@ -1299,10 +1500,7 @@ class CameraParameterManager @Inject constructor(
                 last = value
                 if (value == target) {
                     // 顺带把状态流刷新到真实值（不落本地假状态）
-                    _exposureProgram.value = _exposureProgram.value.copy(
-                        currentValue = describeExposureProgram(value),
-                        rawValue = value
-                    )
+                    applyExposureMode(value, exposureSession())
                     return value
                 }
             }
@@ -1339,6 +1537,7 @@ class CameraParameterManager @Inject constructor(
     suspend fun setIso(isoValue: Int): Boolean = isoMutex.withLock {
         if (_paramsLocked.value || isoValue !in 1..0xffff) return@withLock false
         val auto = autoIso()
+        if (auto == null && usbPtpManager.isConnected() && usbPtpManager.isZ6II) return@withLock false
         val targetAuto = isoValue == IsoCatalog.AUTO_ISO_RAW
         val changed = auto != null && (auto == 1) != targetAuto
         if (changed && !writeDeviceProp(PtpConstants.PROP_NIKON_ISO_AUTO,

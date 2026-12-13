@@ -11,6 +11,7 @@ package com.nikonlink.app.camera.gallery.studio
  */
 object FramePresets {
 
+    internal const val NIKON_ULTRA_BAND = .132f // trim equal top/bottom whitespace; keep the .044 side inset
     /** 旧白边：短边 4.5%，且不小于 12px。 */
     private val BORDER = EdgeRule(0.045f, LengthBase.SHORT, minPx = 12)
 
@@ -18,6 +19,14 @@ object FramePresets {
     private val BAR = EdgeRule(0.10f, LengthBase.HEIGHT, minPx = 72, maxPx = 280)
 
     fun of(id: FormatId): FrameSpec = when (id) {
+        FormatId.NIKON_ULTRA, FormatId.NIKON_STRIP -> FrameSpec(
+            palette = if (id == FormatId.NIKON_STRIP) FramePalette.DARK else FramePalette.LIGHT,
+            info = InfoBarSpec(
+                placement = BarPlacement.BOTTOM,
+                band = BarBand.Stacked(EdgeRule(if (id == FormatId.NIKON_ULTRA) NIKON_ULTRA_BAND else .087f, LengthBase.WIDTH)),
+                inset = .044f,
+            ),
+        )
         FormatId.SIDE_NOTES -> of(FormatId.CLASSIC_PRINT).copy(
             padding = PaddingSpec.all(BORDER),
             info = InfoBarSpec(

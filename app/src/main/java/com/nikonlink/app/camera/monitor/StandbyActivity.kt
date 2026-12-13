@@ -11,6 +11,11 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import com.nikonlink.app.R
 import com.nikonlink.app.databinding.ActivityStandbyBinding
+import com.nikonlink.app.device.usb.UsbPtpManager
+import com.nikonlink.app.shared.common.AppEventLogger
+import com.nikonlink.app.shared.common.UsbDiagnosticFiles
+import com.nikonlink.app.shared.common.UsbDiagnostics.Action as UsbAction
+import com.nikonlink.app.shared.common.UsbDiagnostics.Source as UsbSource
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -31,7 +36,7 @@ import javax.inject.Inject
  * - **保持常亮**：`FLAG_KEEP_SCREEN_ON`，不进系统休眠、不锁屏；
  * - **隐藏系统栏**：状态栏/导航栏也是会亮的像素。
  *
- * 屏幕上只留一行极暗的等待文案，秒级刷新；点任意位置 = 立即退出待机并马上重连。
+ * 点诊断按钮只保存最近30秒；点其他区域才退出待机并马上重连。
  */
 @AndroidEntryPoint
 class StandbyActivity : AppCompatActivity() {
@@ -54,12 +59,15 @@ class StandbyActivity : AppCompatActivity() {
 
     @Inject
     lateinit var controller: CameraStandbyController
+    @Inject lateinit var usb: UsbPtpManager
+    @Inject lateinit var eventLogger: AppEventLogger
 
     private lateinit var binding: ActivityStandbyBinding
     private var tickerJob: Job? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        usb.trace(UsbAction.CREATED, UsbSource.STANDBY)
         showing = true
         // 保持屏幕常亮：不进系统休眠、不锁屏（也不去动屏幕亮度）
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -71,7 +79,10 @@ class StandbyActivity : AppCompatActivity() {
 
         binding = ActivityStandbyBinding.inflate(layoutInflater)
         setContentView(binding.root)
-        // 点屏幕任意位置：立刻退出待机并马上尝试重连（根布局 clickable + 一处监听足够）
+        binding.standbySaveDiagnostic.setOnClickListener {
+            UsbDiagnosticFiles.save(this, eventLogger, usb, standby = true)
+        }
+        // Only taps outside the save control exit standby and retry.
         binding.standbyRoot.setOnClickListener { controller.onUserTap() }
 
         observeState()
@@ -79,6 +90,7 @@ class StandbyActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        usb.trace(UsbAction.DESTROY, UsbSource.STANDBY)
         tickerJob?.cancel()
         tickerJob = null
         showing = false

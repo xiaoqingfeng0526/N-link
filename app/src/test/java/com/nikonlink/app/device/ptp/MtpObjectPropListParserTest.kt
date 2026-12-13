@@ -88,4 +88,32 @@ class MtpObjectPropListParserTest {
         assertEquals(0x0000, all[1].protectionStatus)
         assertEquals(4096L, all[1].objectSize)
     }
+
+    private fun count(n: Int, entries: ByteArray) =
+        ByteBuffer.allocate(4 + entries.size).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(n).put(entries).array()
+
+    @Test fun usbCountIsNumberOfPropertiesAndUnsignedNefFieldsArePreserved() {
+        val entries = Payload()
+            .u32(0x11004000, MtpObjectProp.OBJECT_SIZE, 0x80000000.toInt())
+            .u16(0x11004000, MtpObjectProp.OBJECT_FORMAT, 0xB103)
+            .str(7, MtpObjectProp.OBJECT_FILE_NAME, "B.JPG")
+            .u16(0x11004000, MtpObjectProp.PROTECTION_STATUS, 1).bytes()
+        val objects = MtpObjectPropListParser.parseUsb(count(4, entries))!!
+        assertEquals(2, objects.size)
+        assertEquals(0xB103, objects.first().objectFormat)
+        assertEquals(0x80000000L, objects.first().objectSize)
+        assertEquals(1, objects.first().protectionStatus)
+        assertEquals("B.JPG", objects.last().fileName)
+        assertEquals(objects, MtpObjectPropListParser.parseUsb(entries))
+    }
+
+    @Test fun usbNeverPublishesTruncatedOrMiscountedBatches() {
+        val entries = Payload().u16(2, MtpObjectProp.OBJECT_FORMAT, 0x3801)
+            .str(2, MtpObjectProp.OBJECT_FILE_NAME, "A.JPG").bytes()
+        for (n in listOf(-1, 0, 1, 3, 200_001)) assertNull(MtpObjectPropListParser.parseUsb(count(n, entries)))
+        assertNull(MtpObjectPropListParser.parseUsb(count(2, entries.copyOf(entries.size - 1))))
+        assertNull(MtpObjectPropListParser.parseUsb(count(2, entries + byteArrayOf(0))))
+        assertEquals("A.JPG", MtpObjectPropListParser.parseUsb(entries)!!.single().fileName)
+    }
 }

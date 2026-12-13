@@ -100,7 +100,11 @@ class TransferFragment : Fragment() {
                     TransferScreen(
                         state = state,
                         thumbLookup = { handle -> thumbnailCache.fromMemory(handle) },
-                        onRequestThumb = { handle -> viewModel.requestThumbnail(handle) },
+                        thumbArrivals = viewModel.thumbArrivals,
+                        onViewport = { handles, moving, columns ->
+                            viewModel.setFastScrolling(moving)
+                            viewModel.notifyVisibleThumbWindow(handles, columns)
+                        },
                         onClickRefresh = { handleRefresh() },
                         onClickSort = { showSortDialog() },
                         onToggleSkipDownloaded = {
@@ -115,9 +119,9 @@ class TransferFragment : Fragment() {
                             viewModel.setOnlyNotDownloaded(!viewModel.onlyNotDownloaded.value)
                         },
                         onClickPhoto = { file, position -> handlePhotoClick(file, position) },
-                        onSelectRange = { handles, select ->
+                        onSelectRange = { handles ->
                             if (!multiSelectMode) setMultiSelectMode(true)
-                            viewModel.setSelectionRange(handles, select)
+                            viewModel.setDragSelection(handles)
                         },
                         onSelectDay = { handles ->
                             if (!multiSelectMode) setMultiSelectMode(true)
@@ -153,12 +157,13 @@ class TransferFragment : Fragment() {
         val dockSpace = (activity as? MainActivity)?.dockSpace() ?: 0
         uiState.update { it.copy(dockBottomPaddingPx = dockSpace) }
         observe()
-        viewModel.fetchPhotos(holdPages = true)
+        viewModel.setAlbumVisible(!isHidden)
         consumeDeepLink()
     }
 
     override fun onHiddenChanged(hidden: Boolean) {
         super.onHiddenChanged(hidden)
+        if (view != null) viewModel.setAlbumVisible(!hidden)
         if (hidden) {
             pickJob?.cancel()
             uiState.update { it.copy(studioPick = false, loadingStudioPhoto = false) }
@@ -170,6 +175,7 @@ class TransferFragment : Fragment() {
 
 
     override fun onDestroyView() {
+        viewModel.setAlbumVisible(false)
         queuePillHideJob?.cancel()
         queuePillHideJob = null
         super.onDestroyView()
@@ -259,11 +265,12 @@ class TransferFragment : Fragment() {
         }
         val list = uiState.value.photos
         if (list.isNotEmpty()) {
+            val twins = viewModel.previewJpegs()
             PreviewActivity.start(
                 context = requireContext(),
                 files = list,
                 position = position,
-                pairOf = { f -> viewModel.pairedFileOf(f) },
+                pairOf = { f -> twins[f.handle] },
             )
         }
     }
@@ -302,6 +309,15 @@ class TransferFragment : Fragment() {
             viewModel.showMessage("请先选择要下载的照片")
             return
         }
+        if (viewModel.canDownloadJpeg()) {
+            chooseDownload(requireContext(), viewModel.selectedHandles.value.size, viewModel.currentRecipe) { choice ->
+                if (choice == DownloadChoice.ORIGINAL) downloadOriginal()
+                else if (viewModel.downloadJpeg(choice)) finishMultiSelectAfterAction()
+            }
+        } else downloadOriginal()
+    }
+
+    private fun downloadOriginal() {
         if (viewModel.activeAlbum.value == AlbumSource.MARKED &&
             viewModel.selectedHandles.value.size > LARGE_SELECTION_WARNING
         ) {
@@ -325,17 +341,20 @@ class TransferFragment : Fragment() {
         val count = viewModel.selectedHandles.value.size
         if (count == 0) return
         val isLocal = viewModel.activeAlbum.value == AlbumSource.LOCAL
+        val targets = if (isLocal) null else viewModel.cardDeletionTargets()
+        val detail = targets?.joinToString("、", limit = 3) { it.fileName }.orEmpty()
         NlGlass.dialog(requireContext())
             .setTitle("删除")
             .setMessage(
                 if (isLocal) "确定要删除手机中的 $count 个本地文件吗？此操作不可恢复。"
-                else "确定要从相机存储卡删除 $count 个文件吗？此操作不可恢复。"
+                else "确定从相机存储卡删除 " + targets?.size + " 个文件？\n" + detail +
+                    "\n包含所列配对格式，手机副本不受影响。此操作不可恢复。"
             )
             .setPositiveButton(if (isLocal) "删除本地" else "删除") { _, _ ->
-                if (viewModel.deleteSelected()) finishMultiSelectAfterAction()
+                if (viewModel.deleteSelected(targets)) finishMultiSelectAfterAction()
             }
             .setNegativeButton("取消", null)
-            .show()
+            .show().also(NlGlass::spaceDeleteActions)
     }
 
     private fun shareSelected(): Boolean {
@@ -478,7 +497,7 @@ class TransferFragment : Fragment() {
             viewModel.uiPhotos.collect { list ->
                 if (list.isEmpty() &&
                     viewModel.activeAlbum.value == AlbumSource.CAMERA &&
-                    viewModel.onlyNotDownloaded.value &&
+                    viewModel.onlyNotDownloaded.value && !viewModel.isLoading.value &&
                     viewModel.photoList.value.isNotEmpty()
                 ) {
                     viewModel.setOnlyNotDownloaded(false)
@@ -505,11 +524,6 @@ class TransferFragment : Fragment() {
             }
         }
         viewLifecycleOwner.lifecycleScope.launch {
-            viewModel.thumbArrivals.collect {
-                uiState.update { it.copy(thumbVersion = it.thumbVersion + 1) }
-            }
-        }
-        viewLifecycleOwner.lifecycleScope.launch {
             viewModel.markedHandles.collect { handles ->
                 uiState.update { it.copy(markedHandles = handles) }
                 refreshMarkButton()
@@ -532,9 +546,10 @@ class TransferFragment : Fragment() {
             }
         }
         viewLifecycleOwner.lifecycleScope.launch {
-            viewModel.isLoading.collect { loading ->
-                val showSkeleton = loading && viewModel.photoList.value.isEmpty()
-                uiState.update { it.copy(showSkeleton = showSkeleton) }
+            combine(viewModel.isLoading, viewModel.cameraObjectCount, viewModel.photoList) { loading, count, photos ->
+                Triple(loading, count, photos.size)
+            }.collect { (loading, count, loaded) ->
+                uiState.update { it.copy(loading = loading, objectCount = count, loadedCount = loaded) }
             }
         }
         viewLifecycleOwner.lifecycleScope.launch {

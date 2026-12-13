@@ -1,5 +1,6 @@
 package com.nikonlink.app.ui.share
 
+import com.nikonlink.app.ui.component.NLinkActionButton
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -24,7 +25,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.Alignment
@@ -281,11 +281,11 @@ fun ShareScreen(
                                 }
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     if (state.hasLut) {
-                                        TextButton(onClick = onClearLut) {
+                                        NLinkActionButton(onClick = onClearLut) {
                                             Text(text = "清除", style = MaterialTheme.typography.labelLarge)
                                         }
                                     }
-                                    TextButton(onClick = onImportLut) {
+                                    NLinkActionButton(onClick = onImportLut) {
                                         Text(
                                             text = if (state.hasLut) "更换 LUT" else "导入 LUT",
                                             style = MaterialTheme.typography.labelLarge,
@@ -308,9 +308,9 @@ fun ShareScreen(
                                     )
                                 }
                                 if (state.curveName != null) {
-                                    TextButton(onClick = onClearCurve) { Text("清除") }
+                                    NLinkActionButton(onClick = onClearCurve) { Text("清除") }
                                 }
-                                TextButton(onClick = onImportCurve) {
+                                NLinkActionButton(onClick = onImportCurve) {
                                     Text(if (state.curveName == null) "导入 NP3" else "更换 NP3")
                                 }
                             }

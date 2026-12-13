@@ -61,6 +61,16 @@
         <item name="colorSecondary">@color/primary</item>
         <item name="colorOnSurfaceVariant">@color/on_surface_variant</item>
         <item name="dialogCornerRadius">@dimen/radius_dialog</item>
+        <item name="buttonBarPositiveButtonStyle">@style/NlDialogAction</item>
+        <item name="buttonBarNegativeButtonStyle">@style/NlDialogAction</item>
+        <item name="buttonBarNeutralButtonStyle">@style/NlDialogAction</item>
+    </style>
+
+    <style name="NlDialogAction" parent="Widget.Material3.Button.OutlinedButton">
+        <item name="android:minHeight">48dp</item>
+        <item name="android:textColor">@color/text_primary</item>
+        <item name="strokeColor">@color/text_secondary</item>
+        <item name="cornerRadius">12dp</item>
     </style>
 
     <!--

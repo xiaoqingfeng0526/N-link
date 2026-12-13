@@ -80,6 +80,16 @@ interface TransferHistoryDao {
     // S5: 唯一索引生效后，同一 handle 的重复写入直接忽略，不再产生第二条记录
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insert(record: TransferRecord)
+
+    @Query("""SELECT * FROM transfer_history WHERE file_handle IN (:handles)
+        AND status = 'completed' AND lower(substr(file_name, -4)) = '.jpg'""")
+    suspend fun jpegCopies(handles: List<Int>): List<TransferRecord>
+
+    // A JPEG copy can precede the original for the same camera handle.
+    @Query("""UPDATE transfer_history SET file_name = :name, file_size = :size, local_path = :path
+        WHERE file_handle = :handle AND (lower(substr(file_name, -10)) = '_share.jpg'
+        OR (lower(substr(:name, -4)) = '.nef' AND lower(substr(file_name, -4)) = '.jpg'))""")
+    suspend fun promoteOriginal(handle: Int, name: String, size: Long, path: String)
 }
 
 /**

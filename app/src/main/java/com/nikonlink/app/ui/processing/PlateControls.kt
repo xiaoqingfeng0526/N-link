@@ -1,5 +1,6 @@
 package com.nikonlink.app.ui.processing
 
+import com.nikonlink.app.ui.component.NLinkActionButton
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -19,7 +20,7 @@ import kotlinx.coroutines.withContext
 @Composable
 internal fun PhoneFonts(selected: String, choose: (String) -> Unit) {
     var open by remember { mutableStateOf(false) }
-    TextButton(onClick = { open = true }) {
+    NLinkActionButton(onClick = { open = true }) {
         Text(if (selected.startsWith("system:")) selected.substringAfter(':').substringBeforeLast('.').take(19) else "手机字体")
     }
     if (!open) return
@@ -41,7 +42,7 @@ internal fun PhoneFonts(selected: String, choose: (String) -> Unit) {
                     }
                 }
             }
-        }, confirmButton = { TextButton(onClick = { open = false }) { Text("关闭") } })
+        }, confirmButton = { NLinkActionButton(onClick = { open = false }) { Text("关闭") } })
 }
 
 @Composable
@@ -54,7 +55,7 @@ internal fun PlateControls(l: LayoutLayer, photo: FinishPhoto?, save: (LayoutLay
         NLinkChip("自动排版", !free, { save(automatic) }, borderWidth = Dp.Hairline)
         NLinkChip("自由排版", free, { save(l.setOption("mode", "free")) }, borderWidth = Dp.Hairline)
         NLinkChip("机身 + 镜头", !free && selected == pair, { save(automatic.withFields(pair)) }, borderWidth = Dp.Hairline)
-        TextButton(onClick = { save(l.copy(privateParams = l.privateParams.filterKeys { !it.startsWith(l.formatId + ".") })) }) {
+        NLinkActionButton(onClick = { save(l.copy(privateParams = l.privateParams.filterKeys { !it.startsWith(l.formatId + ".") })) }) {
             Text("恢复默认")
         }
     }
@@ -80,7 +81,7 @@ internal fun PlateControls(l: LayoutLayer, photo: FinishPhoto?, save: (LayoutLay
             Scale("单项字号", l.number("$field.size", 1f, .5f, 3f) * 100, 50f..300f) {
                 save(l.setOption("$field.size", (it / 100).toString()))
             }
-            TextButton(onClick = { save(l.copy(privateParams = l.privateParams.filterKeys {
+            NLinkActionButton(onClick = { save(l.copy(privateParams = l.privateParams.filterKeys {
                 !it.startsWith("${l.formatId}.$field.")
             })) }) { Text("重置${field.title}位置和大小") }
         }

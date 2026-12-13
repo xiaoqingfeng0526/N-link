@@ -47,6 +47,8 @@ internal fun <T> Choices(values: List<T>, current: T, label: (T) -> String, sele
     }
 }
 
+internal val LocalStudioGesture = compositionLocalOf<(Boolean) -> Unit> { {} }
+
 @Composable
 internal fun Scale(title: String, value: Float, range: ClosedFloatingPointRange<Float> = 0f..1f,
                   enabled: Boolean = true, update: (Float) -> Unit) {
@@ -55,11 +57,26 @@ internal fun Scale(title: String, value: Float, range: ClosedFloatingPointRange<
     var typing by remember(title) { mutableStateOf(false) }
     val lower = (range.start * factor).roundToInt()
     val upper = (range.endInclusive * factor).roundToInt()
+    val gesture = LocalStudioGesture.current
+    var moving by remember { mutableStateOf(false) }
+    val finish by rememberUpdatedState {
+        if (moving) {
+            moving = false
+            gesture(false)
+        }
+    }
+    DisposableEffect(Unit) { onDispose { finish() } }
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(title, Modifier.width(if (title.length <= 3) NLinkSpacing.space48 else NLinkSpacing.space64 + NLinkSpacing.space16),
             color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.bodyMedium)
-        Slider(value.coerceIn(range), update, Modifier.weight(1f).padding(horizontal = NLinkSpacing.inlineGap),
-            enabled = enabled, valueRange = range)
+        Slider(value.coerceIn(range), {
+            if (!moving) {
+                moving = true
+                gesture(true)
+            }
+            update(it)
+        }, Modifier.weight(1f).padding(horizontal = NLinkSpacing.inlineGap),
+            enabled = enabled, valueRange = range, onValueChangeFinished = finish)
         Text(if (enabled) "$percent%" else "—", style = MaterialTheme.typography.labelLarge,
             color = MaterialTheme.colorScheme.onSurface,
             modifier = Modifier.width(NLinkSpacing.space64).clip(MaterialTheme.shapes.small)
@@ -75,10 +92,10 @@ internal fun Scale(title: String, value: Float, range: ClosedFloatingPointRange<
                     label = { Text("$lower 至 $upper %") }, isError = valid == null,
                     keyboardOptions = KeyboardOptions(keyboardType = if (lower < 0) KeyboardType.Ascii else KeyboardType.Number))
             }, confirmButton = {
-                TextButton(onClick = { valid?.let { update(it.toFloat() / factor) }; typing = false }, enabled = valid != null) {
+                NLinkActionButton(onClick = { valid?.let { update(it.toFloat() / factor) }; typing = false }, enabled = valid != null) {
                     Text("确定")
                 }
-            }, dismissButton = { TextButton(onClick = { typing = false }) { Text("取消") } })
+            }, dismissButton = { NLinkActionButton(onClick = { typing = false }) { Text("取消") } })
     }
 }
 
@@ -210,7 +227,7 @@ private fun ImportLookButtons(c: ColorLayer, files: FinishFiles, pick: (Pick) ->
         }
     }
     if (c.source == ColorSource.CUBE || c.source == ColorSource.NP3) {
-        TextButton(onClick = { manage(StudioLook(c.np3?.displayName ?: "我的 LUT", c.copy(adjust = Adjust())), false) }) {
+        NLinkActionButton(onClick = { manage(StudioLook(c.np3?.displayName ?: "我的 LUT", c.copy(adjust = Adjust())), false) }) {
             Text("＋ 保存当前滤镜")
         }
     } else Hint("长按滤镜可添加预设或管理名称")
@@ -230,8 +247,8 @@ private fun ImportLookButtons(c: ColorLayer, files: FinishFiles, pick: (Pick) ->
             Hint(if (np3) "曲线精确，参数近似。手机只套曲线，跳过亮度和对比度。Z6II 不支持灵活颜色，底色会影响结果。"
                 else "已保存参数，手机不会模拟这份配方的颜色。可另存供机身试用。")
             Row(Modifier.horizontalScroll(rememberScrollState())) {
-                TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "收起参数" else "查看参数") }
-                TextButton(onClick = export) { Text("导出纯参数版") }
+                NLinkActionButton(onClick = { expanded = !expanded }) { Text(if (expanded) "收起参数" else "查看参数") }
+                NLinkActionButton(onClick = export) { Text("导出纯参数版") }
             }
             if (expanded) {
                 Hint("基础校准编号 ${data.base} · 混色和分级按色相 / 色度 / 亮度显示")
@@ -239,7 +256,7 @@ private fun ImportLookButtons(c: ColorLayer, files: FinishFiles, pick: (Pick) ->
                 if (data.note.isNotBlank()) Hint(data.note)
             }
         }
-        TextButton(onClick = { save(ColorLayer(adjust = c.adjust), null) }) { Text("清除当前 NP3") }
+        NLinkActionButton(onClick = { save(ColorLayer(adjust = c.adjust), null) }) { Text("清除当前 NP3") }
     }
     if (c.source == ColorSource.CUBE) Hint("3D LUT · ${c.cubeSha256.take(8)}")
 }
@@ -252,7 +269,7 @@ internal fun Adjustments(c: ColorLayer, save: (ColorLayer, String?) -> Unit) {
     Scale("亮度", if (np3) 0f else a.brightness, -1f..1f, !np3) { save(c.copy(adjust = a.copy(brightness = it)), "brightness") }
     Scale("对比度", if (np3) 0f else a.contrast, -1f..1f, !np3) { save(c.copy(adjust = a.copy(contrast = it)), "contrast") }
     Scale("饱和度", a.saturation, -1f..1f) { save(c.copy(adjust = a.copy(saturation = it)), "saturation") }
-    TextButton(onClick = { save(c.copy(adjust = Adjust()), null) }) { Text("重置三项调整") }
+    NLinkActionButton(onClick = { save(c.copy(adjust = Adjust()), null) }) { Text("重置三项调整") }
 }
 
 private fun LayoutLayer.forFormat(id: FormatId): LayoutLayer {
@@ -309,18 +326,25 @@ internal fun Layout(input: FinishIo.Decoded?, store: FinishStore, recipe: Finish
         Scale("垂直焦点", l.focus("Y")) { parameter("loupeFocusY", it.toString()) }
     }
     if (FramePresets.of(id).info == null && !recipe.marks.exifPlate) {
-        TextButton(onClick = { save(l.forFormat(FormatId.PARAM_BAR)) }) { Text("添加 EXIF 参数栏") }
+        NLinkActionButton(onClick = { save(l.forFormat(FormatId.PARAM_BAR)) }) { Text("添加 EXIF 参数栏") }
         return
     }
     if (input?.photo?.filename == "Studio.png") Hint("AI 样片使用示例拍摄参数")
     Text("参数排版", style = MaterialTheme.typography.titleMedium)
     PlateControls(l, input?.photo, save)
-    val fonts = mapOf("auto" to "跟随品牌", "sans" to "无衬线", "serif" to "衬线", "mono" to "等宽") + imported
-    val fontId = l.option("font") ?: "auto"
+    val bundled = if (StudioFonts.hasMiSans) mapOf("misans" to "MiSans") else emptyMap()
+    if (l.isSignaturePlate && l.option("mode") != "free") {
+        val badge = l.option("badge") != "off"
+        NLinkChip("Nikon 标志", badge, { save(l.setOption("badge", if (badge) "off" else "on")) },
+            borderWidth = Dp.Hairline)
+    }
+    val fonts = bundled + mapOf("auto" to "跟随品牌", "sans" to "无衬线", "serif" to "衬线", "mono" to "等宽") + imported
+    val fontId = l.option("font") ?: if (l.isSignaturePlate && bundled.isNotEmpty()) "misans" else "auto"
+    if (fontId == "misans") Hint("此版式使用小米 MiSans 字体")
     Choices(fonts.keys.toList(), fontId, { fonts.getValue(it) }) { save(l.setOption("font", it)) }
     Row {
         PhoneFonts(fontId) { save(l.setOption("font", it)) }
-        TextButton(onClick = pickFont) { Text("导入字体") }
+        NLinkActionButton(onClick = pickFont) { Text("导入字体") }
     }
     val scale = l.number("textSize", 1.2f, .8f, 1.8f)
     Scale("字号", scale * 100, 80f..180f) { save(l.setOption("textSize", (it / 100f).toString())) }
@@ -328,7 +352,7 @@ internal fun Layout(input: FinishIo.Decoded?, store: FinishStore, recipe: Finish
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(NLinkSpacing.inlineGap)) {
         NLinkChip("加粗", bold, { save(l.setOption("bold", (!bold).toString())) }, borderWidth = Dp.Hairline)
-        if (id != FormatId.SIDE_NOTES) {
+        if (id != FormatId.SIDE_NOTES && !l.isSignaturePlate) {
             mapOf("auto" to "默认", "left" to "左对齐", "center" to "居中", "right" to "右对齐").forEach { (key, title) ->
                 NLinkChip(title, (l.option("textAlign") ?: "auto") == key,
                     { save(l.setOption("textAlign", key)) }, borderWidth = Dp.Hairline)
@@ -388,8 +412,8 @@ internal fun Marks(
         }
         2 -> {
             Row {
-                TextButton(onClick = { pick(Pick.STAMP) }) { Text("选择个人印章图片") }
-                if (m.stamp != null) TextButton(onClick = { save(m.copy(stamp = null)) }) { Text("移除") }
+                NLinkActionButton(onClick = { pick(Pick.STAMP) }) { Text("选择个人印章图片") }
+                if (m.stamp != null) NLinkActionButton(onClick = { save(m.copy(stamp = null)) }) { Text("移除") }
             }
             m.stamp?.let { w ->
                 Position(w.anchor, w.sizePercent, w.opacity, w.insetPercent, true) { a, s, o, i ->
@@ -419,22 +443,23 @@ private fun TextOptions(
     pick: () -> Unit, onFont: (String, String?) -> Unit,
 ) {
     OutlinedTextField(text, editText, Modifier.fillMaxWidth(), singleLine = true, label = { Text("文字") })
-    val all = mapOf("default" to "系统", "cursive" to "手写", "serif" to "衬线", "monospace" to "等宽") + fonts
+    val bundled = if (StudioFonts.hasMiSans) mapOf("misans" to "MiSans") else emptyMap()
+    val all = bundled + mapOf("default" to "系统", "cursive" to "手写", "serif" to "衬线", "monospace" to "等宽") + fonts
     Choices(all.keys.toList(), id, { all.getValue(it) }, choose)
     PhoneFonts(id, choose)
     var rename by remember(id) { mutableStateOf(false) }
     var name by remember(id, fonts) { mutableStateOf(fonts[id].orEmpty()) }
-    Row {
-        TextButton(onClick = pick) { Text("导入字体") }
+    Row(Modifier.horizontalScroll(rememberScrollState())) {
+        NLinkActionButton(onClick = pick) { Text("导入字体") }
         if (id in fonts) {
-            TextButton(onClick = { rename = true }) { Text("重命名") }
-            TextButton(onClick = { onFont(id, null) }) { Text("删除字体") }
+            NLinkActionButton(onClick = { rename = true }) { Text("重命名") }
+            NLinkActionButton(onClick = { onFont(id, null) }) { Text("删除字体") }
         }
     }
     if (rename) AlertDialog(onDismissRequest = { rename = false },
         title = { Text("重命名字体") },
         text = { OutlinedTextField(name, { name = it }, singleLine = true) },
-        confirmButton = { TextButton(onClick = { onFont(id, name); rename = false }, enabled = name.isNotBlank()) {
+        confirmButton = { NLinkActionButton(onClick = { onFont(id, name); rename = false }, enabled = name.isNotBlank()) {
             Text("保存")
         } })
 }

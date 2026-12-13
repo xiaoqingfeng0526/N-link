@@ -117,6 +117,12 @@ fun SettingsScreen(
                         value = state.liveViewFpsLabel,
                         onClick = callbacks.onClickLiveViewFps,
                     )
+                    NLinkListRow(
+                        title = "直方图位置",
+                        subtitle = "直接拖动图表，横竖屏分别记忆；长按切换亮度 / RGB",
+                        value = state.histogramCorner,
+                        onClick = callbacks.onClickHistogramCorner,
+                    )
                 }
             }
 
@@ -196,6 +202,15 @@ fun SettingsScreen(
                         value = stringResource(R.string.tv_conn_diag_value_text),
                         onClick = callbacks.onClickConnDiag,
                     )
+                    if (com.nikonlink.app.BuildConfig.BUILD_TYPE == "preview") {
+                        NLinkListDivider()
+                        NLinkSwitchRow(
+                            title = "USB 详细调试 · 3 分钟",
+                            subtitle = "额外记录普通 PTP 耗时并开启本机调试日志。关闭时仍可在拍摄页保存最近30秒摘要。",
+                            checked = state.detailedUsb,
+                            onCheckedChange = callbacks.onToggleDetailedUsb,
+                        )
+                    }
                     if (state.showLabs) {
                         NLinkListDivider()
                         NLinkListRow(

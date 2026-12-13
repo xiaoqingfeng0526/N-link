@@ -258,6 +258,7 @@ class RemoteShootingManager @Inject constructor(
      */
     fun startContinuousFocus() {
         if (focusJob?.isActive == true) return
+        if (usbPtpManager.isConnected()) usbPtpManager.holdFocus(true)
         focusJob = managerScope.launch {
             // 按下立即启动对焦
             try {
@@ -276,11 +277,16 @@ class RemoteShootingManager @Inject constructor(
                     Timber.tag(TAG).w(e, "Continuous AF re-drive failed")
                 }
             }
+        }.also { job ->
+            job.invokeOnCompletion {
+                if (focusJob === job) usbPtpManager.holdFocus(false)
+            }
         }
         Timber.tag(TAG).i("Continuous focus started")
     }
 
     fun stopContinuousFocus() {
+        usbPtpManager.holdFocus(false)
         focusJob?.cancel()
         focusJob = null
         managerScope.launch {
@@ -755,7 +761,35 @@ class RemoteShootingManager @Inject constructor(
      * 不到一秒即退出且未开录——0x90C2 是 B 门/拍照的远程控制入口（仅在 B 门使用），
      * 不属于录像链路，本版已从录像路径移除。
      */
-    suspend fun startVideoRecording(): Boolean {
+    suspend fun startVideoRecording(): Boolean = movieOperation(start = true)
+    suspend fun stopVideoRecording(): Boolean = movieOperation(start = false)
+
+    private val movieLock = kotlinx.coroutines.sync.Mutex()
+
+    private suspend fun movieOperation(start: Boolean): Boolean {
+        if (!movieLock.tryLock()) return false
+        try {
+            if (start) {
+                if (_shootingState.value != ShootingState.IDLE) return false
+                return startMovie()
+            }
+            if (_shootingState.value != ShootingState.VIDEO_RECORDING) return false
+            return stopMovie()
+        } finally {
+            movieLock.unlock()
+        }
+    }
+
+    private suspend fun usbMovieHint(): String? {
+        if (!usbPtpManager.isConnected()) return null
+        val data = usbPtpManager.getDevicePropValue(0xD0A4) ?: return null
+        if (data.size < 4) return null
+        val bits = java.nio.ByteBuffer.wrap(data).order(java.nio.ByteOrder.LITTLE_ENDIAN).int
+        Timber.tag(TAG).i("MovieRecordProhibitCondition=0x" + bits.toUInt().toString(16))
+        return com.camerakit.ap.movieRestrictionHint(bits)
+    }
+
+    private suspend fun startMovie(): Boolean {
         if (!isRemoteReady()) {
             _shootingMessage.value = "相机尚未连接"
             return false
@@ -764,6 +798,15 @@ class RemoteShootingManager @Inject constructor(
             // v1.3.0（需求 7）：联动画面（相机屏同显）下，机身转入录像应用模式后会停止
             // 向 PTP 推 LV 帧 —— 这是**预期行为**，必须提前给监看开"期望停流"，
             // 否则连续 5 次取帧失败会把监看判死并 cancel 帧循环（用户看到"画面断开"）。
+            if (usbPtpManager.isConnected()) {
+                val selector = try { usbPtpManager.getDevicePropValue(0xD1A6) }
+                    catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { null }
+                if (selector != null && selector.size in listOf(1, 2, 4) && selector.all { it == 0.toByte() }) {
+                    _shootingMessage.value = "机身仍在照片档，请拨至视频档再点红色快门"
+                    return@withContext false
+                }
+            }
             val graceForMovie = isLinkedDisplay()
             if (graceForMovie) liveViewManager.beginExpectedStall("movie_recording")
             try {
@@ -795,7 +838,7 @@ class RemoteShootingManager @Inject constructor(
                             _shootingMessage.value = "正在启动监看…"
                             if (!liveViewManager.isRunning() && !liveViewManager.ensureRunning()) {
                                 _shootingState.value = ShootingState.IDLE
-                                _shootingMessage.value = describeMovieRejection(code)
+                                _shootingMessage.value = (usbMovieHint() ?: describeMovieRejection(code)) + " (0x" + code.toString(16) + ")"
                                 changeApplicationMode(enter = false)
                                 if (graceForMovie) liveViewManager.endExpectedStall()
                                 return@withContext false
@@ -809,7 +852,7 @@ class RemoteShootingManager @Inject constructor(
                         }
                         else -> {
                             _shootingState.value = ShootingState.IDLE
-                            _shootingMessage.value = describeMovieRejection(code)
+                            _shootingMessage.value = (usbMovieHint() ?: describeMovieRejection(code)) + " (0x" + code.toString(16) + ")"
                             changeApplicationMode(enter = false)
                             if (graceForMovie) liveViewManager.endExpectedStall()
                             return@withContext false
@@ -857,7 +900,7 @@ class RemoteShootingManager @Inject constructor(
     /**
      * 停止视频录制（Nikon 0x920B EndMovieRec），结束后退出应用模式并恢复拍照链路。
      */
-    suspend fun stopVideoRecording(): Boolean {
+    private suspend fun stopMovie(): Boolean {
         if (!isRemoteReady()) {
             _shootingMessage.value = "相机尚未连接"
             return false
@@ -884,12 +927,7 @@ class RemoteShootingManager @Inject constructor(
                             attempt++
                         }
                         else -> {
-                            // 停止失败也回归空闲，避免 UI 永远停在「录制中」
-                            _shootingState.value = ShootingState.IDLE
-                            _shootingMessage.value = describeMovieRejection(code)
-                            changeApplicationMode(enter = false)
-                            liveViewManager.endExpectedStall()
-                            ensureLiveViewAfterModeChange()
+                            _shootingMessage.value = "未确认停录，请检查机身或重试 (0x" + code.toString(16) + ")"
                             return@withContext false
                         }
                     }
@@ -899,11 +937,7 @@ class RemoteShootingManager @Inject constructor(
                 error("unreachable")
             } catch (e: Exception) {
                 Timber.tag(TAG).e(e, "Video stop failed")
-                _shootingState.value = ShootingState.IDLE
-                _shootingMessage.value = "停止录制异常：${e.message ?: "未知错误"}"
-                changeApplicationMode(enter = false)
-                liveViewManager.endExpectedStall()
-                ensureLiveViewAfterModeChange()
+                _shootingMessage.value = "未确认停录，请检查机身或重试"
                 false
             }
         }

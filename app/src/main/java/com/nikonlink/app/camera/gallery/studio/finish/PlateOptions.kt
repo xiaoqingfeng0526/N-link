@@ -7,6 +7,17 @@ import com.nikonlink.app.camera.gallery.studio.*
 import java.io.File
 
 internal object StudioFonts {
+    @Volatile private var bundled: android.content.res.AssetManager? = null
+    fun register(context: android.content.Context) { bundled = context.applicationContext.assets }
+    private val weights = mutableMapOf<Int, Typeface?>()
+    @Synchronized fun miSans(weight: Int): Typeface? {
+        val assets = bundled ?: return null
+        if (weight !in weights) weights[weight] = runCatching {
+            Typeface.Builder(assets, "misans.ttf").setFontVariationSettings("'wght' " + weight).build()
+        }.getOrNull()
+        return weights[weight]
+    }
+    val hasMiSans get() = miSans(330) != null
     // Only open entries returned by Android, never a path provided by a recipe.
     private val catalog by lazy {
         runCatching { SystemFonts.getAvailableFonts().mapNotNull { f ->
@@ -22,6 +33,7 @@ internal object StudioFonts {
 
     fun resolve(id: String, assets: File): Typeface? = runCatching {
         when {
+            id == "misans" -> miSans(330)
             id.startsWith("system:") -> catalog[id]?.let { font ->
                 Typeface.Builder(requireNotNull(font.file)).setTtcIndex(font.ttcIndex).build()
             }
@@ -54,7 +66,8 @@ internal fun LayoutLayer.setOption(key: String, value: String) =
 internal val LayoutLayer.fields: List<PlateField> get() =
     option("fields")?.split(',')?.mapNotNull { key -> PlateField.entries.find { it.name == key } }?.distinct()
         ?: PlateField.entries.filter { it != PlateField.FILE &&
-            (it != PlateField.LENS || infoLevel == InfoLevel.WITH_LENS) &&
+            (it != PlateField.LENS || infoLevel == InfoLevel.WITH_LENS || formatId == "NIKON_ULTRA") &&
+            (formatId != "NIKON_STRIP" || it != PlateField.DATE && it != PlateField.TIME) &&
             (it != PlateField.TIME || formatId != "SIDE_NOTES") }
 internal fun LayoutLayer.withFields(fields: List<PlateField>) =
     setOption("fields", fields.distinct().joinToString(",") { it.name })

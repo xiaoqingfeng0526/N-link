@@ -45,9 +45,8 @@ import dagger.hilt.android.EntryPointAccessors
 import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStream
-import java.util.ArrayDeque
 import java.util.Locale
-import java.util.concurrent.Semaphore
+import kotlinx.coroutines.sync.Semaphore
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -105,7 +104,7 @@ class TransferManager @Inject constructor(
         private const val TRANSFER_RECONNECT_WAIT_MS = 30_000L
         // 媒体列表分页 limit=18，逐页加载避免一次性阻塞
         private const val PAGE_SIZE = 18
-        /** ObjectInfo 读取并发窗口（PTP 命令通道本身串行，窗口用于 USB 多段与响应叠加） */
+        /** Keep only one USB UI metadata read in flight; other transports retain their pipeline. */
         private const val OBJECT_INFO_CONCURRENCY = 4
 
         /** 单个 ObjectInfo/对象列表请求的兜底超时：坏句柄/链路抖动不允许拖死整页加载 */
@@ -134,7 +133,6 @@ class TransferManager @Inject constructor(
         private const val THUMBNAIL_TIMEOUT_MS = 8000L
         /** 快图（0x100A 小图）超时：几 KB 级载荷，给足 5s 已远超正常耗时 */
         private const val THUMBNAIL_FAST_TIMEOUT_MS = 5000L
-        private const val SPEED_WINDOW_MS = 2000L
         /** 自动下载：单次同步上限与去抖间隔（防止相机连拍时涌进大量任务） */
         private const val AUTO_SYNC_MAX_FILES = 20
         private const val AUTO_SYNC_DEBOUNCE_MS = 60_000L
@@ -143,7 +141,7 @@ class TransferManager @Inject constructor(
         private const val COMPRESS_JPEG_QUALITY = 90
 
         /**
-         * PTP ObjectInfo 的日期格式：`yyyyMMddTHHmmss`（15 字符，UTC，无时区标记）。
+         * PTP ObjectInfo 的日期格式：`yyyyMMddTHHmmss`（15 字符，机身时间）。
          * DateTimeFormatter 是不可变且线程安全的，可安全用于 ObjectInfo 的并发解析。
          */
         private val PTP_DATE_TIME: java.time.format.DateTimeFormatter =
@@ -174,6 +172,8 @@ class TransferManager @Inject constructor(
     // 约定：临界区内只做内存状态修改，不做任何 IO / 下载，避免长时间占锁。
     private val queueMutex = Mutex()
     private val transferQueue = mutableListOf<TransferTask>()
+    private class Prefix(val task: TransferTask, val session: Int, val file: File)
+    private val prefixes = mutableMapOf<Int, Prefix>() // guarded by queueMutex
     private var currentTask: TransferTask? = null
     private var currentJob: Job? = null
     private var isPaused = false
@@ -202,7 +202,7 @@ class TransferManager @Inject constructor(
     private var batchFailed = 0
 
     private val ptpTransport: CameraTransport = PtpTransport(ptpSession)
-    private val usbTransport: CameraTransport = UsbTransport(usbPtpManager)
+    private val usbTransport = UsbTransport(usbPtpManager)
     private val apTransport: CameraTransport = ApTransport(apConnection)
 
     /** STA（「连接到电脑」）相册直读：固件锁住标准对象命令时改走尼康私有命令。 */
@@ -228,8 +228,9 @@ class TransferManager @Inject constructor(
     val queue: StateFlow<List<TransferTask>> = _queue.asStateFlow()
 
     /** 全链路优化: 面向用户的消息流（成功/失败/通道切换都有反馈，不再静默） */
-    private val _message = MutableStateFlow("")
-    val message: StateFlow<String> = _message.asStateFlow()
+    private val _message = MutableSharedFlow<String>(extraBufferCapacity = 16,
+        onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST)
+    val message = _message.asSharedFlow()
 
     /** 下载原图后本地高清缩略图生成完成的 handle 通知（UI 局部刷新用） */
     private val _thumbnailUpgrades = MutableSharedFlow<Int>(extraBufferCapacity = 8)
@@ -239,38 +240,30 @@ class TransferManager @Inject constructor(
     private val _transferSpeedBps = MutableStateFlow(0L)
     val transferSpeedBps: StateFlow<Long> = _transferSpeedBps.asStateFlow()
 
-    private val speedSamples = ArrayDeque<Pair<Long, Long>>()
+    private val throughput = BatchThroughput()
+    private val _batchAverageBps = MutableStateFlow(0L)
+    val batchAverageBps = _batchAverageBps.asStateFlow()
 
     private fun postMessage(msg: String) {
-        _message.value = msg
+        _message.tryEmit(msg)
         Timber.tag(TAG).i("Msg: $msg")
     }
 
-    /** 用最近 2 秒的累计字节滑动窗口计算实时速率。 */
-    private fun updateTransferSpeed(receivedBytes: Long) {
-        val now = System.currentTimeMillis()
-        val first = speedSamples.peekFirst()
-        if (first != null && receivedBytes < first.second) {
-            speedSamples.clear()
-            _transferSpeedBps.value = 0
-        }
-        speedSamples.addLast(now to receivedBytes)
-        while (speedSamples.size > 1 && speedSamples.first().first < now - SPEED_WINDOW_MS) {
-            speedSamples.removeFirst()
-        }
-
-        val windowFirst = speedSamples.peekFirst() ?: return
-        val windowLast = speedSamples.peekLast() ?: return
-        if (windowLast.first > windowFirst.first && windowLast.second >= windowFirst.second) {
-            val elapsedSec = (windowLast.first - windowFirst.first) / 1000.0
-            val bytes = windowLast.second - windowFirst.second
-            _transferSpeedBps.value = if (elapsedSec > 0) (bytes / elapsedSec).toLong() else 0
-        }
+    private var ratePublishedAt = -1L
+    @Synchronized private fun accountBytes(delta: Long) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val rates = throughput.add(now, delta)
+        if (ratePublishedAt >= 0 && now - ratePublishedAt < 75) return
+        ratePublishedAt = now
+        _transferSpeedBps.value = rates.current
+        _batchAverageBps.value = rates.average
     }
 
-    private fun resetTransferSpeed() {
-        speedSamples.clear()
+    @Synchronized private fun resetTransferSpeed() {
+        ratePublishedAt = -1L
+        throughput.reset()
         _transferSpeedBps.value = 0
+        _batchAverageBps.value = 0
     }
 
     /** 当前生效的数据通道（UI 展示用）：按连接偏好选择，断线自动回退另一通道 */
@@ -298,6 +291,78 @@ class TransferManager @Inject constructor(
     }
 
     private var captureDownloads: Job? = null
+    @Volatile private var usbListing: Pair<Int, Set<Int>>? = null
+    internal fun albumUsbGeneration(): Int? =
+        usbPtpManager.sessionGeneration.takeIf { currentTransport() === usbTransport && usbPtpManager.isConnected() }
+
+    // CaptureComplete does not always carry a handle. Share only a very recent enumeration
+    // with auto-download, never its "already seen" cursor or its enqueue/de-duplication state.
+    private val captureListMutex = Mutex()
+    private data class HandleSample(val session: Int, val at: Long, val handles: List<Int>)
+    private var lastSample: HandleSample? = null
+
+    internal suspend fun captureHandles(session: Int, fresh: Boolean = false): List<Int> = withContext(Dispatchers.IO) {
+        captureListMutex.withLock {
+            if (session != albumUsbGeneration()) return@withLock emptyList()
+            val now = android.os.SystemClock.elapsedRealtime()
+            lastSample?.takeIf { !fresh && it.session == session && now - it.at < 350L }
+                ?.let { return@withLock it.handles }
+            val ids = withTimeoutOrNull(STORAGE_IDS_TIMEOUT_MS) { usbTransport.storageIds() }.orEmpty()
+            if (session != albumUsbGeneration()) return@withLock emptyList()
+            val handles = relistHandles(usbTransport, ids)
+            ensureActive()
+            if (session != albumUsbGeneration()) return@withLock emptyList()
+            if (handles.isNotEmpty()) lastSample = HandleSample(session, now, handles)
+            handles
+        }
+    }
+
+    private var deferredSync: Job? = null
+    private val recentInfoMutex = Mutex()
+    private val recentInfo = linkedMapOf<Int, Pair<Long, CameraFile>>()
+    private var infoSession = -1
+
+    // Missing/bad handle, card replacement, or the first event before an album listing:
+    // reconcile when the foreground frame loop lets go. Merge bursts, keep their time range.
+    private fun reconcileWhenIdle(generation: Int, since: Long) {
+        if (deferredSync?.isActive == true) return
+        deferredSync = scope?.launch(Dispatchers.IO) {
+            try {
+                while (usbPtpManager.previewActive || hasPendingTransfers()) {
+                    delay(750)
+                    if (generation != usbPtpManager.sessionGeneration || !settings.autoDownload) return@launch
+                }
+                if (!settings.autoDownload || generation != usbPtpManager.sessionGeneration ||
+                    !usbPtpManager.isConnected() || isPaused) return@launch
+                val until = System.currentTimeMillis() + 2000
+                val files = fetchPhotoList().filter { (it.captureTimeMillis ?: 0L) in since..until }
+                if (files.isNotEmpty() && generation == usbPtpManager.sessionGeneration &&
+                    settings.autoDownload && !isPaused) enqueueAuto(files)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Timber.tag(TAG).w(e, "Deferred capture sync failed")
+            }
+        }
+    }
+
+    // A completion event without an object handle should not stall preview with
+    // an uninterruptible MTP property list for the entire card.
+    private suspend fun usbAdditions(since: Long): List<CameraFile>? {
+        if (!usbPtpManager.previewActive || currentTransport() !== usbTransport) return null
+        val generation = usbPtpManager.sessionGeneration
+        val previous = usbListing?.takeIf { it.first == generation }?.second
+        val handles = captureHandles(generation, fresh = true)
+        val current = handles.toSet()
+        val baseline = previous != null && current.containsAll(previous)
+        val added = if (baseline) handles.filterNot { it in previous!! } else handles
+        val bounded = if (baseline && added.size <= 100) added else added.takeLast(AUTO_SYNC_MAX_FILES)
+        val files = bounded.mapNotNull { fetchPhotoByHandle(it) }
+        if (generation != usbPtpManager.sessionGeneration) return emptyList()
+        if (!baseline || added.size != files.size || current.isEmpty()) reconcileWhenIdle(generation, since)
+        if (files.size == bounded.size && current.isNotEmpty()) usbListing = generation to current
+        return files
+    }
 
     // This scope also lives while the gallery tab is hidden or has never been opened.
     private suspend fun observeNewPhotos() = coroutineScope {
@@ -322,14 +387,22 @@ class TransferManager @Inject constructor(
             while (true) handles.add(signals.tryReceive().getOrNull() ?: break)
             if (!settings.autoDownload || !hasActiveSession() || isPaused) continue
             try {
+                val began = android.os.SystemClock.elapsedRealtime()
+                val usbSession = if (currentTransport() === usbTransport) usbPtpManager.sessionGeneration else null
                 val ids = handles.filter { it > 0 && it != PtpConstants.NIKON_EVENT_HANDLE_NONE }
                 val direct = ids.mapNotNull { fetchPhotoByHandle(it) }
                 val photos = if (direct.isNotEmpty() && direct.size == ids.size) direct else {
                     // A completion without an object handle must not import the entire card.
-                    val recent = fetchPhotoList().filter {
+                    val recent = (usbAdditions(since) ?: fetchPhotoList()).filter {
                         it.handle in handles || (it.captureTimeMillis ?: 0L) in since..System.currentTimeMillis() + 2000
                     }
                     (direct + recent).distinctBy { it.handle }
+                }
+                if (usbSession != null) {
+                    if (usbSession != usbPtpManager.sessionGeneration) continue
+                    eventLogger.event("usb_capture_scan", "ms" to (android.os.SystemClock.elapsedRealtime() - began),
+                        "handles" to ids.size, "found" to photos.size,
+                        "fallback" to (direct.isEmpty() || direct.size != ids.size))
                 }
                 if (photos.isNotEmpty() && settings.autoDownload && hasActiveSession()) enqueueAuto(photos)
             } catch (e: CancellationException) {
@@ -354,19 +427,25 @@ class TransferManager @Inject constructor(
             try {
                 lastAutoSyncAt = System.currentTimeMillis()
                 if (isPaused) return@launch
+                // Do not issue GetObjectPropList in the middle of the first live-view frames.
+                val session = usbPtpManager.sessionGeneration
+                if (currentTransport() === usbTransport) {
+                    delay(1200)
+                    while (usbPtpManager.previewActive || hasPendingTransfers()) {
+                        delay(750)
+                        if (!settings.autoDownload || session != usbPtpManager.sessionGeneration) return@launch
+                    }
+                    if (session != usbPtpManager.sessionGeneration || !usbPtpManager.isConnected() ||
+                        !settings.autoDownload || isPaused) return@launch
+                }
                 val photos = fetchPhotoList()
                 if (photos.isEmpty()) return@launch
                 // 按 handle 倒序取最新照片，过滤掉已传输过的
                 val outputs = autoOutputs(photos)
                 val newestFirst = photos.filter { it.handle in outputs }.sortedByDescending { it.handle }
-                val newFiles = mutableListOf<CameraFile>()
-                for (photo in newestFirst) {
-                    if (newFiles.size >= AUTO_SYNC_MAX_FILES) break
-                    val done = runCatching {
-                        transferRepository.isAlreadyTransferred(photo.handle)
-                    }.getOrDefault(false)
-                    if (!done) newFiles.add(photo)
-                }
+                val known = queryTransferredHandles(newestFirst.map { it.handle })
+                val newFiles = newestFirst.asSequence().filterNot { it.handle in known }
+                    .take(AUTO_SYNC_MAX_FILES).toList()
                 if (newFiles.isNotEmpty()) {
                     Timber.tag(TAG).i("Auto sync: ${newFiles.size} new photos")
                     enqueueInternal(newFiles, outputs)
@@ -384,6 +463,8 @@ class TransferManager @Inject constructor(
 
     fun stop() {
         captureDownloads?.cancel()
+        autoSyncJob?.cancel()
+        deferredSync?.cancel()
         cancelAll()
         scope = null
     }
@@ -536,17 +617,35 @@ class TransferManager @Inject constructor(
                     .getOrNull()
             }
         }
-        return withContext(Dispatchers.IO) {
+        suspend fun fetch() = withContext(Dispatchers.IO) {
             val info = runCatching {
                 withTimeoutOrNull(OBJECT_INFO_TIMEOUT_MS) { transport.objectInfo(handle) }
             }.onFailure { Timber.tag(TAG).d(it, "New-object info fetch failed: $handle") }
                 .getOrNull() ?: return@withContext null
             parseObjectInfo(handle, info)
         }
+        if (transport !== usbTransport || !usbPtpManager.previewActive) return fetch()
+        // The gallery and automatic capture consumers both receive ObjectAdded.
+        // Reuse only that event's immutable metadata, never this cache for deletions.
+        return recentInfoMutex.withLock {
+            val session = usbPtpManager.sessionGeneration
+            if (session != infoSession) {
+                recentInfo.clear()
+                infoSession = session
+            }
+            val now = android.os.SystemClock.elapsedRealtime()
+            recentInfo[handle]?.takeIf { now - it.first < 1800 }?.let { return@withLock it.second }
+            val file = fetch() ?: return@withLock null
+            if (session != usbPtpManager.sessionGeneration) return@withLock null
+            if (file.size > 0) recentInfo[handle] = now to file
+            while (recentInfo.size > 64) recentInfo.remove(recentInfo.keys.first())
+            file
+        }
     }
 
     suspend fun fetchPhotoListDetailed(
-        onPage: ((List<CameraFile>) -> Unit)? = null
+        onPage: ((List<CameraFile>) -> Unit)? = null,
+        onCount: ((Int) -> Unit)? = null
     ): PhotoListFetch {
         val transport = currentTransport()
         if (!transport.isConnected) {
@@ -556,21 +655,46 @@ class TransferManager @Inject constructor(
 
         return withContext(Dispatchers.IO) {
             try {
+                val generation = usbPtpManager.sessionGeneration
+                val usbAlbum = transport === usbTransport && onCount != null
+                val listingStart = android.os.SystemClock.elapsedRealtime()
+                fun checkListing() {
+                    ensureActive()
+                    if (usbAlbum && generation != albumUsbGeneration())
+                        throw CancellationException("USB album session changed")
+                }
+                fun record(stage: String, count: Int) {
+                    if (usbAlbum) eventLogger.usbDiagnostics.metric("usb_gallery", arrayOf(
+                        "stage" to stage, "session" to generation, "found" to count,
+                        "ms" to android.os.SystemClock.elapsedRealtime() - listingStart,
+                    ))
+                }
+                checkListing()
                 val storageIds = runCatching {
                     withTimeoutOrNull(STORAGE_IDS_TIMEOUT_MS) { transport.storageIds() }
                 }.getOrNull().orEmpty()
+                checkListing()
                 // 遍历所有存储（机身/双卡），避免只读第一张卡漏掉照片
-                var handles = storageIds.flatMap { storageId ->
+                val perCard = storageIds.map { storageId ->
+                    checkListing()
                     runCatching {
                         withTimeoutOrNull(OBJECT_HANDLES_TIMEOUT_MS) { transport.objectHandles(storageId) }
                     }.getOrNull().orEmpty()
-                }.distinct()
+                }
+                var handles = perCard.flatten().distinct()
+                checkListing()
                 if (handles.isEmpty()) {
                     handles = runCatching {
                         withTimeoutOrNull(OBJECT_HANDLES_TIMEOUT_MS) {
                             transport.objectHandles(0xFFFFFFFF.toInt())
                         }
                     }.getOrNull().orEmpty()
+                }
+                checkListing()
+                record("handles_ready", handles.size)
+                onCount?.invoke(handles.size)
+                if (transport === usbTransport && handles.isNotEmpty() && generation == usbPtpManager.sessionGeneration) {
+                    usbListing = generation to handles.toSet()
                 }
                 Timber.tag(TAG).i("Found ${handles.size} objects on camera")
                 // 专项 v1 §8.4 G4：机身在**存储层**就报了「不可用」时，后面的 ObjectInfo
@@ -644,65 +768,84 @@ class TransferManager @Inject constructor(
 
                 var failedInfoCount = 0
 
-                // ---- 快路径：MTP 批量元数据，1 次往返取回全部属性 ----
-                // 逐个 GetObjectInfo 是 N 次串行往返，2000 个对象约 80~200 秒，
-                // 这是「相册持续转圈」的真正根因。批量路径把它压到 1 次往返。
-                val batchStart = System.currentTimeMillis()
-                val props = runCatching {
-                    withTimeoutOrNull(BATCH_PROP_LIST_TIMEOUT_MS) { transport.objectPropList() }
-                }.getOrNull()
-
-                if (!props.isNullOrEmpty()) {
+                // #2296: on Z6II an all-card 0x9805 occupied USB for 2270 ms,
+                // then still fell back to 0x1008. The USB gallery can instead
+                // display a short prefix immediately. Keep the existing batch
+                // path for background consumers, non-Z6II and other transports.
+                val rowFirst = usbAlbum && usbPtpManager.isZ6II
+                val result = mutableListOf<CameraFile>()
+                var batchTried = false
+                suspend fun batch(): PhotoListFetch? {
+                    checkListing()
+                    batchTried = true
+                    val props = runCatching {
+                        withTimeoutOrNull(BATCH_PROP_LIST_TIMEOUT_MS) {
+                            if (rowFirst) usbPtpManager.getObjectPropList(allowCounted = true)
+                            else transport.objectPropList()
+                        }
+                    }.getOrNull()
+                    checkListing()
+                    record("batch_ready", props?.size ?: 0)
+                    if (props.isNullOrEmpty()) return null
                     val byHandle = props.associateBy { it.handle }
+                    // Missing properties must not silently remove a tile already
+                    // displayed or truncate the set used for mark reconciliation.
+                    if (rowFirst && handles.any { byHandle[it]?.objectFormat == null }) return null
                     val batchFiles = handles.mapNotNull { h -> byHandle[h]?.let(::cameraFileFromProps) }
                         .filter { it.format != CameraFileFormat.OTHER }
-                    val cost = System.currentTimeMillis() - batchStart
-                    if (batchFiles.isNotEmpty()) {
-                        Timber.tag(TAG).i(
-                            "photo list via MTP batch: ${batchFiles.size}/${handles.size} in ${cost}ms"
-                        )
-                        onPage?.invoke(batchFiles)
-                        return@withContext PhotoListFetch(
-                            batchFiles, handles.size,
-                            (handles.size - batchFiles.size).coerceAtLeast(0),
-                            transportOnline = true
-                        )
+                    if (batchFiles.isEmpty()) return null
+                    if (rowFirst) {
+                        if (batchFiles.any { it.fileName.isBlank() || it.size <= 0 }) return null
+                        val visible = batchFiles.associateBy { it.handle }
+                        if (result.any { old ->
+                                val file = visible[old.handle]
+                                file == null || file.size != old.size || file.fileName != old.fileName ||
+                                    file.storageId != old.storageId
+                            }) return null
                     }
-                    Timber.tag(TAG).w("MTP batch yielded no usable file (${cost}ms) -> fallback")
+                    checkListing()
+                    if (result.isEmpty()) record("first_rows", batchFiles.size)
+                    onPage?.invoke(batchFiles)
+                    return PhotoListFetch(batchFiles, handles.size,
+                        (handles.size - batchFiles.size).coerceAtLeast(0), transportOnline = true)
                 }
+                if (!rowFirst) batch()?.let { return@withContext it }
 
-                // ---- 回退路径：按 PAGE_SIZE 分页逐个读取 ObjectInfo（旧行为，页内并发 4）----
-                val result = mutableListOf<CameraFile>()
+                var read = 0
                 var breakerTripped = false
-                for (page in handles.chunked(PAGE_SIZE)) {
-                    val semaphore = Semaphore(OBJECT_INFO_CONCURRENCY)
-                    val pageFiles = coroutineScope {
-                        page.map { handle: Int ->
+                // Until dates arrive, probe the newest object numbers first. All visible
+                // items are re-ranked by their actual capture timestamp in the ViewModel.
+                val ordered = if (onCount != null) newestObjectPages(perCard.filter { it.isNotEmpty() }.ifEmpty { listOf(handles) }, PAGE_SIZE)
+                    else handles.chunked(PAGE_SIZE)
+                val pages = if (rowFirst && ordered.first().size > 4)
+                    listOf(ordered.first().take(4), ordered.first().drop(4)) + ordered.drop(1) else ordered
+                for (page in pages) {
+                    checkListing()
+                    // Never park the warm stream behind the all-card transaction.
+                    // Once the warm host expires, retain the large-card fast path.
+                    if (!batchTried && read >= PAGE_SIZE && handles.size - read > PAGE_SIZE &&
+                        !usbPtpManager.previewActive) batch()?.let { return@withContext it }
+                    suspend fun info(handle: Int): CameraFile? {
+                        checkListing()
+                        val raw = runCatching {
+                            withTimeoutOrNull(OBJECT_INFO_TIMEOUT_MS) { transport.objectInfo(handle) }
+                        }.getOrNull()
+                        checkListing()
+                        return raw?.let { parseObjectInfo(handle, it) }
+                    }
+                    val parsed = if (usbAlbum) page.map { info(it) } else coroutineScope {
+                        val semaphore = Semaphore(OBJECT_INFO_CONCURRENCY)
+                        page.map { handle ->
                             async(Dispatchers.IO) {
                                 semaphore.acquire()
-                                try {
-                                    val infoBytes = runCatching {
-                                        withTimeoutOrNull(OBJECT_INFO_TIMEOUT_MS) {
-                                            transport.objectInfo(handle)
-                                        }
-                                    }.getOrNull()
-                                    val parsed: CameraFile? =
-                                        if (infoBytes != null) parseObjectInfo(handle, infoBytes)
-                                        else {
-                                            failedInfoCount++
-                                            null
-                                        }
-                                    parsed
-                                } finally {
-                                    semaphore.release()
-                                }
+                                try { info(handle) } finally { semaphore.release() }
                             }
-                        }.awaitAll().filterNotNull()
-                    }.filter {
-                        it.format == CameraFileFormat.JPEG ||
-                                it.format == CameraFileFormat.RAW ||
-                                it.format == CameraFileFormat.VIDEO
+                        }.awaitAll()
                     }
+                    read += page.size
+                    failedInfoCount += parsed.count { it == null }
+                    val pageFiles = parsed.filterNotNull().filter { it.format != CameraFileFormat.OTHER }
+                    if (result.isEmpty() && pageFiles.isNotEmpty()) record("first_rows", pageFiles.size)
                     result.addAll(pageFiles)
                     onPage?.invoke(result.toList())
                     // 专项 v1 §3.4 熔断：一整页打下去**一条都没读到**、失败数已攒满一页 ——
@@ -712,6 +855,9 @@ class TransferManager @Inject constructor(
                     // 反而把 3×512KB 日志环整个冲掉，连「相机为什么拒绝」的现场一起冲走。
                     // 判据只看结果、不猜原因：任何原因的连续全失败都不值得再打满一张卡。
                     // 页里混着成功（result 非空）时不触发，部分失败仍按 partialFailure 呈现。
+                    // Keep 0x9805 as a bounded fallback if ObjectInfo itself is unavailable.
+                    if (!batchTried && result.isEmpty() && (failedInfoCount >= PAGE_SIZE || read == handles.size))
+                        batch()?.let { return@withContext it }
                     if (result.isEmpty() && failedInfoCount >= PAGE_SIZE) {
                         breakerTripped = true
                         eventLogger.event(
@@ -728,6 +874,8 @@ class TransferManager @Inject constructor(
                     result, handles.size, failedInfoCount,
                     transportOnline = true, breakerTripped = breakerTripped
                 )
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Timber.tag(TAG).e(e, "Failed to fetch photo list")
                 PhotoListFetch(emptyList(), 0, 0, transportOnline = transport.isConnected)
@@ -739,10 +887,12 @@ class TransferManager @Inject constructor(
     private suspend fun relistHandles(transport: CameraTransport, storageIds: List<Int>): List<Int> {
         val listed = storageIds.flatMap { storageId ->
             runCatching {
+            currentCoroutineContext().ensureActive()
                 withTimeoutOrNull(OBJECT_HANDLES_TIMEOUT_MS) { transport.objectHandles(storageId) }
             }.getOrNull().orEmpty()
         }.distinct()
         if (listed.isNotEmpty()) return listed
+        currentCoroutineContext().ensureActive()
         return runCatching {
             withTimeoutOrNull(OBJECT_HANDLES_TIMEOUT_MS) { transport.objectHandles(0xFFFFFFFF.toInt()) }
         }.getOrNull().orEmpty()
@@ -765,9 +915,27 @@ class TransferManager @Inject constructor(
         }
         return withContext(Dispatchers.IO) {
             try {
-                withTimeoutOrNull(THUMBNAIL_TIMEOUT_MS) { currentTransport().largeThumbnail(handle) }
+                val transport = currentTransport()
+                val jpeg = withTimeoutOrNull(THUMBNAIL_TIMEOUT_MS) { transport.largeThumbnail(handle) }
                     ?.takeIf { isPlausibleJpeg(it) }
-                    ?: withTimeoutOrNull(THUMBNAIL_TIMEOUT_MS) { currentTransport().thumbnail(handle) }
+                    ?: withTimeoutOrNull(THUMBNAIL_TIMEOUT_MS) { transport.thumbnail(handle) }
+                    ?: return@withContext null
+                // Do not add an object read to fast tiles. Only ask for a short header
+                // once the visible HD upgrade is underway and the camera is idle.
+                if (PhotoOrientation.read(jpeg) != null || hasPendingTransfers() || transport !== currentTransport())
+                    return@withContext jpeg
+                val head = try { transport.partialObject(handle, 0, 8192) }
+                    catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { null }
+                val orientation = head?.let { PhotoOrientation.read(it) } ?: return@withContext jpeg
+                if (orientation in 5..8) {
+                    val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, opts)
+                    if (opts.outHeight > opts.outWidth) return@withContext jpeg
+                }
+                PhotoOrientation.tag(jpeg, orientation)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Timber.tag(TAG).e(e, "Failed to fetch thumbnail for handle=$handle")
                 null
@@ -802,6 +970,8 @@ class TransferManager @Inject constructor(
             try {
                 withTimeoutOrNull(THUMBNAIL_FAST_TIMEOUT_MS) { currentTransport().thumbnail(handle) }
                     ?.takeIf { it.size > 256 && it.size >= 2 && (it[0].toInt() and 0xFF) == 0xFF && (it[1].toInt() and 0xFF) == 0xD8 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Timber.tag(TAG).d("fast thumbnail failed handle=$handle: ${e.message}")
                 null
@@ -823,8 +993,10 @@ class TransferManager @Inject constructor(
             var sample = 1
             while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) > 1024) sample *= 2
             val options = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
-            val bitmap = android.graphics.BitmapFactory.decodeFile(localFile.absolutePath, options)
+            val raw = android.graphics.BitmapFactory.decodeFile(localFile.absolutePath, options)
                 ?: return
+            val bitmap = PhotoOrientation.apply(raw, localFile.inputStream().use { PhotoOrientation.read(it) })
+            if (bitmap !== raw) raw.recycle()
             thumbnailCache.putBitmap(handle, bitmap)
             _thumbnailUpgrades.tryEmit(handle)
             // 磁盘缓存同步覆盖为高清版本，二次进相册不再回退 PTP 小图
@@ -909,8 +1081,9 @@ class TransferManager @Inject constructor(
             return TransferResult.Failed("相机未连接")
         }
 
-        resetTransferSpeed()
-        _transferState.value = TransferState.Downloading(file, 0L, file.size)
+        if (targetFile == null) resetTransferSpeed()
+        accountBytes(0)
+        _transferState.value = TransferState.Downloading(file, targetFile?.length() ?: 0L, file.size)
 
         return withContext(Dispatchers.IO) {
             val tempDir = File(context.cacheDir, "n-link_transfer").apply { mkdirs() }
@@ -1004,11 +1177,12 @@ class TransferManager @Inject constructor(
             "channel" to channelName(transport)
         )
         val startMs = System.currentTimeMillis()
+        var transferBytes = file.size
         // 口径：单个对象从「发出 GetObject」到「落终态」的耗时与结果（文档 §2）
         fun recordTransfer(outcome: String) = baselineMetrics.recordTransfer(
             BaselineMetrics.TransferSample(
                 channel = channelName(transport),
-                bytes = file.size,
+                bytes = transferBytes,
                 elapsedMs = System.currentTimeMillis() - startMs,
                 outcome = outcome
             )
@@ -1021,13 +1195,18 @@ class TransferManager @Inject constructor(
                 tempFile.delete()
             }
 
-            val outcome = downloadToFile(transport, file, tempFile) { received, total ->
-                val resolvedTotal = resolveProgressTotal(file.size, total, received)
+            val quickNef = transport === usbTransport && automatic?.jpeg == true && !automatic.nef &&
+                file.fileName.endsWith(".nef", true)
+            var accounted = tempFile.length()
+            val outcome = downloadToFile(transport, file, tempFile, quickNef) { received, total ->
+                val resolvedTotal = resolveProgressTotal(if (quickNef) total else file.size, total, received)
                 onProgress?.invoke(received, resolvedTotal)
                 _transferState.value = TransferState.Downloading(file, received, resolvedTotal)
-                updateTransferSpeed(received)
+                accountBytes((received - accounted).coerceAtLeast(0))
+                accounted = received
             }
 
+            if (quickNef) transferBytes = tempFile.length()
             if (!outcome.isComplete) {
                 // FR-05 验收③：「机身续传范围之外」与「链路断了」必须分开说 ——
                 // 前者重连一万次也不会好，得知道为什么；后者才是可以重试的。
@@ -1047,61 +1226,91 @@ class TransferManager @Inject constructor(
             } else {
                 file.fileName
             }
-            val save = if (automatic != null) {
-                saveAutomatic(tempFile, file, saveName, automatic)
-            } else {
-                val prepared = prepareFileToSave(tempFile, file)
-                try { saveFileToMediaStore(prepared, saveName, file.format) }
-                finally { if (prepared !== tempFile) prepared.delete() }
-            }
-            val savedPath = (save as? SaveOutcome.Saved)?.path
-            if (savedPath != null) {
-                // 已下载原图 → 用原图生成高清缩略图回填缓存（0x90C4/0x100A 的小图从此不再展示）。
-                // 挪到关键路径之外：全尺寸 JPEG 解码 + 缩放重编码要几百毫秒，串行卡在
-                // 队列里就是「批量下载每张都慢一截」的一部分，而它只影响相册显示质量。
-                val thumbSource = tempFile
-                val thumbJob = scope?.launch(Dispatchers.IO) {
-                    regenerateThumbnailFromLocal(file.handle, thumbSource)
-                    thumbSource.delete()
+            val receivedAt = android.os.SystemClock.elapsedRealtime()
+            _transferState.value = TransferState.Downloading(file, tempFile.length(), transferBytes, processing = true)
+            overlapNextPhoto(batched && transport === usbTransport, file, tempFile) {
+                val save = if (automatic != null) {
+                    saveAutomatic(tempFile, file, saveName, automatic)
+                } else {
+                    val renderAt = android.os.SystemClock.elapsedRealtime()
+                    val prepared = prepareFileToSave(tempFile, file)
+                    logPreparation("prepare", renderAt)
+                    try { saveFileToMediaStore(prepared, saveName, file.format) }
+                    finally { if (prepared !== tempFile) prepared.delete() }
                 }
-                if (thumbJob == null) tempFile.delete()
-                val storedName = if (automatic?.jpeg == true && !automatic.nef)
-                    saveName.substringBeforeLast('.') + ".JPG" else file.fileName
-                transferRepository.recordTransfer(file.handle, storedName, file.size, savedPath)
-                if (automatic == null) runCatching {
-                    finishStore.pipeline.onPhotoDownloaded(
-                        Uri.parse(savedPath), saveName, file.captureTimeMillis, batched,
+                if (batched) eventLogger.event("photo_publish", "ms" to
+                    (android.os.SystemClock.elapsedRealtime() - receivedAt), "bytes" to transferBytes,
+                    "batch_bps" to throughput.add(android.os.SystemClock.elapsedRealtime(), 0).average,
+                    "preview" to usbPtpManager.previewActive, "usb" to (transport === usbTransport),
+                    "saved" to (save is SaveOutcome.Saved))
+                val savedPath = (save as? SaveOutcome.Saved)?.path
+                if (savedPath != null) {
+                    // 已下载原图 → 用原图生成高清缩略图回填缓存（0x90C4/0x100A 的小图从此不再展示）。
+                    // 挪到关键路径之外：全尺寸 JPEG 解码 + 缩放重编码要几百毫秒，串行卡在
+                    // 队列里就是「批量下载每张都慢一截」的一部分，而它只影响相册显示质量。
+                    // Avoid another full decode during live view. Separate the thumbnail source
+                    // from the resume file before another explicit export can start.
+                    val thumbSource = File(tempFile.parentFile, "thumb_" + java.util.UUID.randomUUID() + ".bin")
+                    if (file.format == CameraFileFormat.JPEG && !usbPtpManager.previewActive &&
+                        tempFile.renameTo(thumbSource)) {
+                        val job = scope?.launch(Dispatchers.IO) { regenerateThumbnailFromLocal(file.handle, thumbSource) }
+                        if (job == null) thumbSource.delete() else job.invokeOnCompletion { thumbSource.delete() }
+                    } else tempFile.delete()
+                    val storedName = if (automatic?.jpeg == true && !automatic.nef)
+                        automatic.jpegName(saveName) else file.fileName
+                    val storedSize = (save as SaveOutcome.Saved).size
+                    transferRepository.recordTransfer(file.handle, storedName, storedSize, savedPath)
+                    if (automatic?.manualCopy != true) {
+                        historyDaoOrNull()?.promoteOriginal(file.handle, storedName, storedSize, savedPath)
+                    }
+                    if (automatic == null) runCatching {
+                        finishStore.pipeline.onPhotoDownloaded(
+                            Uri.parse(savedPath), saveName, file.captureTimeMillis, batched,
+                        )
+                    }.onFailure { Timber.tag(TAG).w(it, "Studio admission failed") }
+                    queueMutex.withLock {
+                        currentTask?.takeIf { it.file.handle == file.handle }?.let {
+                            it.outputPath = savedPath
+                            publishQueue()
+                        }
+                    }
+                    if (_queue.value.none { it.status == TransferTaskStatus.PENDING }) {
+                        _transferState.value = TransferState.Completed(file)
+                        if (batched && transport === usbTransport) {
+                            val (bytes, elapsed) = throughput.totals(android.os.SystemClock.elapsedRealtime())
+                            eventLogger.event("usb_batch_rate", "bytes" to bytes, "ms" to elapsed,
+                                "preview" to usbPtpManager.previewActive)
+                        }
+                        resetTransferSpeed()
+                    }
+                    recordTransfer("ok")
+                    var msg = "已保存: $storedName"
+                    eventLogger.event(
+                        "download_done",
+                        "handle" to file.handle,
+                        // 记实际落相册的名字：STA 直读下列表名是占位名，落盘前会从文件头补真名
+                        "name" to saveName,
+                        "list_name" to file.fileName.takeIf { it != saveName },
+                        "size" to file.size,
+                        "path" to savedPath
                     )
-                }.onFailure { Timber.tag(TAG).w(it, "Studio admission failed") }
-                _transferState.value = TransferState.Completed(file)
-                resetTransferSpeed()
-                recordTransfer("ok")
-                var msg = "已保存: $storedName"
-                eventLogger.event(
-                    "download_done",
-                    "handle" to file.handle,
-                    // 记实际落相册的名字：STA 直读下列表名是占位名，落盘前会从文件头补真名
-                    "name" to saveName,
-                    "list_name" to file.fileName.takeIf { it != saveName },
-                    "size" to file.size,
-                    "path" to savedPath
-                )
-                // 2.4GHz 链路下的速度提示：大文件传输在 5GHz 可提升 2-5 倍
-                val freq = wifiManager.wifiFrequencyMhz.value
-                if (ptpTransport.isConnected && freq in 2400..2495) {
-                    msg += "\n当前 2.4GHz 链路，可在设置开启 5GHz 优先提升下载速度"
+                    // 2.4GHz 链路下的速度提示：大文件传输在 5GHz 可提升 2-5 倍
+                    val freq = wifiManager.wifiFrequencyMhz.value
+                    if (ptpTransport.isConnected && freq in 2400..2495) {
+                        msg += "\n当前 2.4GHz 链路，可在设置开启 5GHz 优先提升下载速度"
+                    }
+                    if (!batched) postMessage(msg)
+                    TransferResult.Success(savedPath)
+                } else {
+                    val reason = (save as? SaveOutcome.Failed)?.reason
+                        ?: "保存失败：无法写入相册"
+                    recordTransfer("storage")
+                    eventLogger.event(
+                        "download_fail", "handle" to file.handle,
+                        "reason" to "storage", "detail" to reason
+                    )
+                    TransferResult.Failed(reason)
                 }
-                postMessage(msg)
-                TransferResult.Success(savedPath)
-            } else {
-                val reason = (save as? SaveOutcome.Failed)?.reason
-                    ?: "保存失败：无法写入相册"
-                recordTransfer("storage")
-                eventLogger.event(
-                    "download_fail", "handle" to file.handle,
-                    "reason" to "storage", "detail" to reason
-                )
-                TransferResult.Failed(reason)
             }
         } catch (e: CancellationException) {
             throw e
@@ -1112,6 +1321,99 @@ class TransferManager @Inject constructor(
             TransferResult.Failed(e.message ?: "未知错误")
         } finally {
             transport.setBulkTransferActive(false)
+        }
+    }
+
+    // While N is rendered, published and entered into history, one producer reads N+1
+    // (and possibly N+2). Rejoin only at a PTP boundary. No speculative publish.
+    private suspend fun overlapNextPhoto(
+        enabled: Boolean, file: CameraFile, source: File, save: suspend () -> TransferResult,
+    ): TransferResult {
+        if (!enabled || !usbPtpManager.isConnected() || usbPtpManager.isFocusing ||
+            usbPtpManager.warmingUp || shooting.shootingState.value != com.nikonlink.app.capture.ShootingState.IDLE)
+            return save()
+        val session = usbPtpManager.sessionGeneration
+        val hot = runCatching {
+            val power = context.getSystemService(android.os.PowerManager::class.java)
+            (power?.currentThermalStatus ?: 0) >= android.os.PowerManager.THERMAL_STATUS_SEVERE
+        }.getOrDefault(false)
+        val parent = source.parentFile ?: return save()
+        val reserve = source.length()
+        val depth = NextPhoto.depth(usbPtpManager.previewActive, usbPtpManager.lastFrameLatencyMs,
+            hot, parent.usableSpace - reserve)
+        if (depth == 0) return save()
+        val candidates = queueMutex.withLock {
+            if (isPaused || currentTask?.file != file) emptyList()
+            else transferQueue.asSequence().filter { it.status == TransferTaskStatus.PENDING }
+                .take(depth).toList()
+        }
+        if (candidates.isEmpty()) return save()
+        return coroutineScope {
+            val publishing = java.util.concurrent.atomic.AtomicBoolean(true)
+            val reader = launch(Dispatchers.IO) {
+                for ((index, next) in candidates.withIndex()) {
+                    if (!publishing.get() || session != usbPtpManager.sessionGeneration) break
+                    val candidate = next.file
+                    if (!candidate.isPhoto || candidate.size <= 0 || candidate.handle == file.handle ||
+                        parent.usableSpace < reserve + 96L * NextPhoto.MIB) break
+                    if (File(source.parentFile, "tmp_${candidate.handle}.bin").length() != 0L) break
+                    val existing = queueMutex.withLock { prefixes[candidate.handle] }
+                    val resume = existing?.file?.length() ?: 0L
+                    if (existing != null && (existing.task !== next || existing.session != session)) break
+                    if (resume == candidate.size) continue
+                    if (resume >= (if (usbPtpManager.previewActive) 1L else 64L) * NextPhoto.MIB) break
+                    if (existing != null && !queueMutex.withLock { prefixes.remove(candidate.handle) === existing }) break
+                    var discard: File? = null
+                    try {
+                        val temp = existing?.file ?: File.createTempFile("next_", ".part", source.parentFile)
+                        discard = temp
+                        val quick = candidate.fileName.endsWith(".nef", true) &&
+                            next.automatic?.let { it.jpeg && !it.nef } == true
+                        val window = PreviewTransfer()
+                        val chunk = initialChunkSize(usbTransport)
+                        val cap = if (usbPtpManager.previewActive) maxOf(NextPhoto.MIB.toLong(), resume) else candidate.size
+                        val received = NextPhoto.readPrefix(temp, minOf(cap, candidate.size), quick,
+                            { publishing.get() && usbPtpManager.isConnected() &&
+                                session == usbPtpManager.sessionGeneration &&
+                                !usbPtpManager.isFocusing && !usbPtpManager.warmingUp &&
+                                !usbPtpManager.frameBudget.congested &&
+                                shooting.shootingState.value == com.nikonlink.app.capture.ShootingState.IDLE &&
+                                (!usbPtpManager.previewActive || index == 0 && usbPtpManager.lastFrameLatencyMs <= 40) },
+                            { window.size(chunk, usbPtpManager.previewActive) }, resumeFrom = resume,
+                        ) { offset, count, sink ->
+                            val ok = usbTransport.readPart(candidate.handle, offset, count, sink, window) != null
+                            if (ok && temp.length() == offset.toLong() + count) {
+                                accountBytes(count.toLong())
+                                _transferState.update {
+                                    if (it is TransferState.Downloading && it.processing && it.file == file)
+                                        it.copy(stagedBytes = it.stagedBytes + count) else it
+                                }
+                            }
+                            ok
+                        }
+                        if (received > 0) queueMutex.withLock {
+                            if (!isPaused && currentTask?.file == file && session == usbPtpManager.sessionGeneration &&
+                                transferQueue.any { it === next && it.status == TransferTaskStatus.PENDING }) {
+                                prefixes[candidate.handle] = Prefix(next, session, temp)
+                                discard = null
+                            }
+                        }
+                        if (discard != null) break
+                        if (received > resume) eventLogger.event("usb_next_photo",
+                            "bytes" to received - resume, "slot" to index + 1)
+                        if (received < candidate.size) break
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Timber.tag(TAG).d(e, "Read ahead skipped")
+                        break
+                    } finally { discard?.delete() }
+                }
+            }
+            try { save() } finally {
+                publishing.set(false)
+                reader.join()
+            }
         }
     }
 
@@ -1130,6 +1432,7 @@ class TransferManager @Inject constructor(
         transport: CameraTransport,
         file: CameraFile,
         target: File,
+        quickNef: Boolean = false,
         onProgress: ((Long, Long) -> Unit)? = null
     ): DownloadOutcome {
         var totalReceived = target.length()
@@ -1161,15 +1464,49 @@ class TransferManager @Inject constructor(
         // 分块策略按当前 WiFi 频段选：5GHz/6GHz 用 8MB，2.4GHz/未知保持 4MB。
         // 必须在进入循环前定值——传输中途换频段时继续用原值，避免同一文件的分块
         // 大小来回跳。
+        val window = PreviewTransfer()
+        var nextProbe = if (quickNef) 1024L * 1024 else Long.MAX_VALUE
         var chunkSize = initialChunkSize(transport)
         var abortedBeyondRange = false
 
         // 整段下载共用一条输出流：旧实现每个分块都 open/close 一次，
         // 在 2.4GHz 上每张照片都要多做十几次文件系统调用，属于纯开销。
+        val usbSession = if (transport === usbTransport) usbPtpManager.sessionGeneration else null
         FileOutputStream(target, true).use { out ->
             while (totalReceived < file.size) {
                 val remaining = (file.size - totalReceived).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-                val size = minOf(chunkSize, remaining)
+                // Probe complete TIFF directories at 1, 2, 3 ... 8 MiB. A truncated
+                // prefix is usable ONLY for JPEG output. Resume at the same byte otherwise.
+                if (totalReceived >= nextProbe) {
+                    val ready = target.inputStream().use {
+                        com.nikonlink.app.camera.gallery.studio.finish.NefEmbeddedPreview
+                            .completePreview(it.channel, file.size)
+                    }?.let { data ->
+                        val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        android.graphics.BitmapFactory.decodeByteArray(data, 0, data.size, opts)
+                        maxOf(opts.outWidth, opts.outHeight) >= 2048 && minOf(opts.outWidth, opts.outHeight) > 0
+                    } == true
+                    if (ready) {
+                        onProgress?.invoke(totalReceived, totalReceived)
+                        Timber.tag(TAG).i("Embedded JPEG complete at %d of %d", totalReceived, file.size)
+                        return DownloadOutcome.Complete
+                    }
+                    val step = 1024L * 1024
+                    nextProbe = if (totalReceived >= 8 * step) Long.MAX_VALUE else (totalReceived / step + 1) * step
+                }
+                val preview = transport === usbTransport && usbPtpManager.previewActive
+                if (preview && shooting.shootingState.value == com.nikonlink.app.capture.ShootingState.CAPTURING) {
+                    // Give the shutter/AF priority between complete PTP transactions, never under commandMutex.
+                    withTimeoutOrNull(600L) {
+                        shooting.shootingState.first { it != com.nikonlink.app.capture.ShootingState.CAPTURING }
+                    }
+                }
+                if (usbSession != null && (usbSession != usbPtpManager.sessionGeneration ||
+                        !usbPtpManager.isConnected())) return DownloadOutcome.LinkBroken
+                val budget = window.size(chunkSize, preview,
+                    preview && (usbPtpManager.isFocusing || usbPtpManager.warmingUp ||
+                        usbPtpManager.frameBudget.congested || usbPtpManager.lastFrameLatencyMs > 30))
+                val size = minOf(budget, remaining, (nextProbe - totalReceived).coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
 
                 // v2.2（G10）：标准 PTP GetPartialObject 的 offset 是 **32 位**，>2GB 的文件
                 // 续传时 totalReceived.toInt() 会回绕成负数、把文件写坏（旧版 4K 长 MOV 必现）。
@@ -1186,17 +1523,23 @@ class TransferManager @Inject constructor(
 
                 // WiFi 与 USB 统一流式写盘：partialObject 的数据阶段直接写入 sink，
                 // 内存 O(64KB)（USB 事务层按容器重组流式转发，不再整块缓冲）
-                val before = target.length()
-                val result = transport.partialObject(file.handle, totalReceived.toInt(), size, out)
-                val wrote = if (result == null) -1L else (target.length() - before)
+                val before = totalReceived
+                val result = try {
+                    if (preview) usbTransport.readPart(file.handle, totalReceived.toInt(), size, out, window)
+                    else transport.partialObject(file.handle, totalReceived.toInt(), size, out)
+                } catch (e: Exception) {
+                    // Never append after a half-written, unacknowledged chunk on resume.
+                    out.channel.truncate(before)
+                    throw e
+                }
+                val delta = out.channel.position() - before
+                val wrote = if (result == null || delta !in 0L..size.toLong()) -1L else delta
                 if (wrote < 0L) {
                     // 命令失败前可能已经落了半块数据：截回分块起点，下一次续传
                     // 才不会被"旧偏移 + 新追加"拼出重复字节。
-                    if (target.length() > before) {
-                        runCatching { out.channel.truncate(before) }
-                    }
-                    if (chunkSize > MIN_PARTIAL_CHUNK_SIZE) {
-                        chunkSize /= 2
+                    out.channel.truncate(before)
+                    if (size > (if (preview) 64 * 1024 else MIN_PARTIAL_CHUNK_SIZE)) {
+                        chunkSize = size / 2
                         Timber.tag(TAG).w(
                             "Partial chunk degraded to ${chunkSize / 1024}KB for ${file.fileName}"
                         )
@@ -1206,8 +1549,9 @@ class TransferManager @Inject constructor(
                 }
                 if (wrote == 0L) break  // 相机返回 OK 但无新数据，视为文件尾
 
-                totalReceived = target.length()
+                totalReceived += wrote
                 onProgress?.invoke(totalReceived, file.size)
+                if (preview) kotlinx.coroutines.yield()
             }
         }
 
@@ -1262,21 +1606,57 @@ class TransferManager @Inject constructor(
             if (result == null) return false
         }
         onProgress?.invoke(target.length(), file.size)
-        return target.length() > 0
+        return target.length() > 0 && (file.size <= 0L || file.size == target.length())
     }
 
-    /**
-     * 批量删除相机存储卡文件（PTP DeleteObject）。
-     * 返回成功删除的 handle 列表。
-     */
-    suspend fun deleteFiles(files: List<CameraFile>): List<Int> {
+    private val deletionMutex = Mutex()
+    private val _removedFromCard = MutableSharedFlow<Set<Int>>(extraBufferCapacity = 8)
+    internal val removedFromCard = _removedFromCard.asSharedFlow()
+
+    internal fun hasPendingTransfers() = _transferState.value is TransferState.Downloading ||
+        _queue.value.any { it.status == TransferTaskStatus.PENDING || it.status == TransferTaskStatus.DOWNLOADING }
+
+    internal suspend fun deleteFiles(files: List<CameraFile>): CardDeleteResult {
         val transport = currentTransport()
-        if (!transport.isConnected) return emptyList()
-        return withContext(Dispatchers.IO) {
-            files.mapNotNull { file ->
-                val ok = runCatching { transport.deleteObject(file.handle) }.getOrDefault(false)
-                if (ok) file.handle else null
+        val generation = usbPtpManager.sessionGeneration
+        if (!transport.isConnected) return CardDeleteResult(emptyList(), "相机未连接")
+        if (!deletionMutex.tryLock()) return CardDeleteResult(emptyList(), "正在删除，请稍候")
+        val deleted = mutableListOf<Int>()
+        try {
+            return withContext(Dispatchers.IO) {
+                var failure: String? = null
+                for (file in files.distinctBy { it.handle }) {
+                    if (shooting.shootingState.value != com.nikonlink.app.capture.ShootingState.IDLE) {
+                        failure = "请先结束拍摄或录像"; break
+                    }
+                    if (hasPendingTransfers()) { failure = "请等下载结束后再删除"; break }
+                    if (transport !== currentTransport() || !transport.isConnected ||
+                        (transport === usbTransport && generation != usbPtpManager.sessionGeneration)) {
+                        failure = "连接已变化，请刷新相册"; break
+                    }
+                    val current = transport.objectInfo(file.handle)?.let { parseObjectInfo(file.handle, it) }
+                    val problem = CardDeletion.check(file, current)
+                    if (problem != null) { failure = file.fileName + " · " + problem; break }
+                    val code = if (transport === usbTransport) usbPtpManager.deleteResult(file.handle, generation)
+                        else if (transport.deleteObject(file.handle)) PtpConstants.RESPONSE_OK else null
+                    failure = CardDeletion.rejection(code)
+                    if (failure != null) {
+                        Timber.tag(TAG).w("DeleteObject rejected code=%s", code)
+                        break
+                    }
+                    deleted.add(file.handle)
+                    thumbnailCache.remove(file.handle)
+                }
+                CardDeleteResult(deleted, failure)
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Timber.tag(TAG).w(e, "Card deletion interrupted")
+            return CardDeleteResult(deleted, "删除中断，请刷新相册核对")
+        } finally {
+            if (deleted.isNotEmpty()) _removedFromCard.tryEmit(deleted.toSet())
+            deletionMutex.unlock()
         }
     }
 
@@ -1379,7 +1759,7 @@ class TransferManager @Inject constructor(
     /**
      * 解析 PTP 日期字符串为 epoch millis。
      * 兼容 `yyyyMMddTHHmmss` / `...ss.s` / `...ssZ` 三种写法，只取前 15 位。
-     * PTP 约定按 UTC 记录且不带时区标记，因此按 UTC 解释。
+     * 与批量 MTP 属性保持同一时区，避免双路径出现跨天和删除核对失败。
      * 解析失败（空串、格式异常）返回 null，由调用方走兜底。
      */
     private fun parsePtpDate(raw: String): Long? {
@@ -1387,7 +1767,7 @@ class TransferManager @Inject constructor(
         return try {
             java.time.LocalDateTime
                 .parse(raw.substring(0, 15), PTP_DATE_TIME)
-                .toInstant(java.time.ZoneOffset.UTC)
+                .atZone(java.time.ZoneId.systemDefault()).toInstant()
                 .toEpochMilli()
         } catch (e: Exception) {
             Timber.tag(TAG).d("Unparsable PTP date: $raw")
@@ -1417,6 +1797,22 @@ class TransferManager @Inject constructor(
      * 去重查询需要访问数据库，为避免阻塞 UI 线程，内部起协程异步入队；
      * 对外函数签名保持不变（TransferViewModel 直接调用本方法）。
      */
+    internal val currentRecipe get() = finishStore.recipe.value
+
+    internal fun enqueueJpeg(files: List<CameraFile>, choice: DownloadChoice): Boolean {
+        check(choice != DownloadChoice.ORIGINAL)
+        val worker = scope ?: return false
+        if (files.isEmpty() || files.any { !it.canMakeJpeg() }) {
+            postMessage("JPEG 出片仅支持 JPEG 与 NEF，请单独选择照片")
+            return false
+        }
+        val recipe = if (choice == DownloadChoice.CURRENT) currentRecipe
+            else com.nikonlink.app.camera.gallery.studio.finish.FinishRecipe()
+        val output = AutoOutput(jpeg = true, nef = false, recipe = recipe, manualCopy = true)
+        worker.launch { enqueueInternal(files, files.associate { it.handle to output }) }
+        return true
+    }
+
     fun enqueue(files: List<CameraFile>) {
         if (files.isEmpty()) {
             postMessage("没有可下载的文件")
@@ -1453,7 +1849,16 @@ class TransferManager @Inject constructor(
     private suspend fun enqueueInternal(files: List<CameraFile>, outputs: Map<Int, AutoOutput> = emptyMap()) {
         // 数据库查询放在锁外，避免长时间占锁
         val transferred = withContext(Dispatchers.IO) {
-            queryTransferredHandles(files.map { it.handle })
+            val handles = files.filterNot { outputs[it.handle]?.manualCopy == true }.map { it.handle }
+            val known = queryTransferredHandles(handles)
+            val dao = historyDaoOrNull()
+            if (dao == null || known.isEmpty()) known else {
+                val copies = known.chunked(800).flatMap { dao.jpegCopies(it) }.associateBy { it.fileHandle }
+                files.filter { file ->
+                    val copy = copies[file.handle]
+                    file.handle in known && (copy == null || alreadySaved(file, outputs[file.handle], copy.fileName))
+                }.mapTo(hashSetOf()) { it.handle }
+            }
         }
 
         val accepted = mutableListOf<CameraFile>()
@@ -1557,7 +1962,8 @@ class TransferManager @Inject constructor(
                     ProgressPhase.Queued -> flowOf(DownloadProgress.Queued)
                     ProgressPhase.Failed -> flowOf(DownloadProgress.Failed(""))
                     ProgressPhase.Done -> flow {
-                        emit(DownloadProgress.Completed(completedLocalPath(handle).orEmpty()))
+                        val current = queue.value.firstOrNull { it.file.handle == handle }?.outputPath
+                        emit(DownloadProgress.Completed(current ?: completedLocalPath(handle).orEmpty()))
                     }
                     ProgressPhase.Absent -> flow {
                         val path = completedLocalPath(handle)
@@ -1709,6 +2115,8 @@ class TransferManager @Inject constructor(
                 currentJob?.cancel()
                 currentJob = null
                 transferQueue.clear()
+                prefixes.values.forEach { it.file.delete() }
+                prefixes.clear()
                 currentTask = null
                 _queue.value = emptyList()
                 _transferState.value = TransferState.Idle
@@ -1770,6 +2178,7 @@ class TransferManager @Inject constructor(
                     it.file.handle == handle && it.status != TransferTaskStatus.DOWNLOADING
                 } ?: return@withLock null
                 transferQueue.remove(task)
+                prefixes.remove(handle)?.file?.delete()
                 publishQueue()
                 if (transferQueue.none { it.status == TransferTaskStatus.PENDING || it.status == TransferTaskStatus.DOWNLOADING }) {
                     _transferState.value = TransferState.Idle
@@ -1791,7 +2200,7 @@ class TransferManager @Inject constructor(
         val tempDir = File(context.cacheDir, "n-link_transfer").apply { mkdirs() }
 
         val nextTask = queueMutex.withLock {
-            if (isPaused || currentJob?.isActive == true) return
+            if (isPaused || currentTask != null || currentJob?.isActive == true) return
 
             val task = transferQueue.firstOrNull { it.status == TransferTaskStatus.PENDING }
             if (task == null) {
@@ -1802,9 +2211,13 @@ class TransferManager @Inject constructor(
             currentTask = task
             task.status = TransferTaskStatus.DOWNLOADING
             val tempFile = File(tempDir, "tmp_${task.file.handle}.bin")
+            prefixes.remove(task.file.handle)?.let { staged ->
+                if (staged.task !== task || staged.session != usbPtpManager.sessionGeneration ||
+                    !usbPtpManager.isConnected() || currentTransport() !== usbTransport ||
+                    tempFile.length() > 0 || !staged.file.renameTo(tempFile)) staged.file.delete()
+            }
             task.tempFile = tempFile
             publishQueue()
-            resetTransferSpeed()
             _transferState.value = TransferState.Downloading(
                 task.file,
                 tempFile.length(),
@@ -1814,7 +2227,9 @@ class TransferManager @Inject constructor(
         }
 
         // 先建 LAZY 任务，等到锁外再 start：避免协程体在持锁路径上同步执行造成重入
-        val job = scope?.launch(start = CoroutineStart.LAZY) {
+        val started = java.util.concurrent.atomic.AtomicBoolean(false)
+        val job = scope?.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            started.set(true)
             try {
                 runTask(nextTask)
             } catch (e: CancellationException) {
@@ -1836,19 +2251,59 @@ class TransferManager @Inject constructor(
             Timber.tag(TAG).w("scope unavailable, task stays PENDING: ${nextTask.file.fileName}")
             return
         }
-        queueMutex.withLock { currentJob = job }
+        // A pause between reservation and installation must not strand a lazy job.
+        queueMutex.withLock {
+            if (isPaused || currentTask !== nextTask) {
+                job.cancel()
+                if (currentTask === nextTask) {
+                    nextTask.status = TransferTaskStatus.PENDING
+                    currentTask = null
+                    publishQueue()
+                }
+                return
+            }
+            currentJob = job
+        }
+        // Cancellation before the dispatcher runs the first instruction never enters try/finally.
+        job.invokeOnCompletion {
+            if (!started.get()) scope?.launch {
+                queueMutex.withLock {
+                    if (currentTask !== nextTask) return@launch
+                    nextTask.status = TransferTaskStatus.PENDING
+                    currentTask = null
+                    if (currentJob === job) currentJob = null
+                    publishQueue()
+                }
+                processQueue()
+            }
+        }
         job.start()
     }
 
     /**
      * 单个任务的执行体：二次去重 → 下载（失败重试 1 次）→ 状态回退 → 调度下一个。
      */
+    private fun alreadySaved(file: CameraFile, output: AutoOutput?, saved: String): Boolean {
+        if (output?.manualCopy == true) return false
+        if (output?.jpeg == true && !output.nef) return true
+        // An earlier JPEG export of the NEF must never block a subsequent original.
+        return !saved.endsWith("_share.JPG", true) &&
+            (!file.fileName.endsWith(".nef", true) || saved.endsWith(".nef", true))
+    }
+
     private suspend fun runTask(task: TransferTask) {
         // S5: 真正的去重已前移到入队阶段（enqueueInternal），这里只作二次保险 ——
         // 覆盖「入队后到执行前该 handle 又被自动下载完成」这类时序竞态。
         val alreadyDone = runCatching {
             withContext(Dispatchers.IO) {
-                transferRepository.isAlreadyTransferred(task.file.handle)
+                val dao = historyDaoOrNull()
+                when {
+                    task.automatic?.manualCopy == true -> false
+                    dao == null -> transferRepository.isAlreadyTransferred(task.file.handle)
+                    else -> dao.getByHandle(task.file.handle)?.let {
+                        it.status == "completed" && alreadySaved(task.file, task.automatic, it.fileName)
+                    } == true
+                }
             }
         }.getOrDefault(false)
         if (alreadyDone) {
@@ -1913,15 +2368,6 @@ class TransferManager @Inject constructor(
     private suspend fun downloadOnce(task: TransferTask): TransferResult = try {
         downloadPhoto(
             file = task.file,
-            onProgress = { received, total ->
-                val resolvedTotal = resolveProgressTotal(task.file.size, total, received)
-                _transferState.value = TransferState.Downloading(
-                    task.file,
-                    received,
-                    resolvedTotal
-                )
-                updateTransferSpeed(received)
-            },
             targetFile = task.tempFile,
             automatic = task.automatic,
         )
@@ -1946,8 +2392,10 @@ class TransferManager @Inject constructor(
                     postMessage("${task.file.fileName} 已下载过，自动跳过")
                 }
                 publishQueue()
-                if (currentTask === task) currentTask = null
-                currentJob = null
+                if (currentTask === task) {
+                    currentTask = null
+                    currentJob = null
+                }
                 if (transferQueue.none { it.status == TransferTaskStatus.PENDING }) {
                     _transferState.value = TransferState.Idle
                     resetTransferSpeed()
@@ -1978,6 +2426,9 @@ class TransferManager @Inject constructor(
             }
             val (files, startedAt, failed) = snapshot
             if (files.isEmpty()) return@launch
+            // Once per drained batch, even if Android notifications are disabled.
+            if (files.size == 1 && failed == 0) postMessage("已保存: " + files.first().fileName)
+            else postMessage("本批已保存 " + files.size + " 张" + if (failed > 0) "，失败 $failed 张" else "")
 
             val notificationManager = context.getSystemService(
                 android.app.NotificationManager::class.java
@@ -2099,15 +2550,23 @@ class TransferManager @Inject constructor(
         }
     }
 
+    private fun logPreparation(stage: String, start: Long) {
+        if (usbPtpManager.isConnected()) {
+            eventLogger.event("usb_publish_stage", "stage" to stage,
+                "ms" to (android.os.SystemClock.elapsedRealtime() - start))
+        }
+    }
+
     /** Commit automatic outputs from the transfer cache. Never publish an NEF as a
      * temporary stepping stone to JPEG, or silently substitute an unfiltered file. */
     private suspend fun saveAutomatic(source: File, file: CameraFile, name: String, plan: AutoOutput): SaveOutcome {
         val job = currentCoroutineContext().job
-        val jpegName = name.substringBeforeLast('.') + ".JPG"
+        val jpegName = plan.jpegName(name)
         var temp: File? = null
         var jpeg: SaveOutcome.Saved? = null
         try {
             if (plan.jpeg) {
+                val renderAt = android.os.SystemClock.elapsedRealtime()
                 val output = when {
                     plan.recipe != null -> {
                         if (plan.recipe.color.source == com.nikonlink.app.camera.gallery.studio.finish.ColorSource.NP3 &&
@@ -2118,14 +2577,25 @@ class TransferManager @Inject constructor(
                     name.endsWith(".nef", true) -> {
                         val data = source.inputStream().use {
                             com.nikonlink.app.camera.gallery.studio.finish.NefEmbeddedPreview.extract(it.channel)
-                        } ?: error("NEF 不含可用的 JPEG，原片仍在相机中")
-                        File.createTempFile("capture-", ".jpg", context.cacheDir).also {
+                        }
+                        if (data == null) {
+                            finishStore.io.renderJpeg(Uri.fromFile(source), name,
+                                com.nikonlink.app.camera.gallery.studio.finish.FinishRecipe(),
+                                file.captureTimeMillis, finishStore::onWarning) { job.ensureActive() }.also { temp = it }
+                        } else File.createTempFile("capture-", ".jpg", context.cacheDir).also {
                             temp = it
                             it.writeBytes(data)
+                            val orientation = source.inputStream().use { input -> PhotoOrientation.read(input) }?.toString()
+                                ?: ExifInterface(source).getAttribute(ExifInterface.TAG_ORIENTATION)
+                            if (orientation != null && orientation != "1") ExifInterface(it).apply {
+                                setAttribute(ExifInterface.TAG_ORIENTATION, orientation)
+                                saveAttributes()
+                            }
                         }
                     }
                     else -> prepareFileToSave(source, file).also { if (it !== source) temp = it }
                 }
+                logPreparation(if (plan.recipe != null) "recipe" else "prepare", renderAt)
                 job.ensureActive()
                 val saved = saveFileToMediaStore(output, jpegName, CameraFileFormat.JPEG)
                 if (saved is SaveOutcome.Failed) error(saved.reason)
@@ -2157,8 +2627,11 @@ class TransferManager @Inject constructor(
         }
     }
 
+    private fun AutoOutput.jpegName(name: String) =
+        name.substringBeforeLast('.') + if (manualCopy) "_share.JPG" else ".JPG"
+
     private sealed class SaveOutcome {
-        data class Saved(val path: String) : SaveOutcome()
+        data class Saved(val path: String, val size: Long) : SaveOutcome()
         data class Failed(val reason: String) : SaveOutcome()
     }
 
@@ -2175,6 +2648,7 @@ class TransferManager @Inject constructor(
         fileName: String,
         format: CameraFileFormat
     ): SaveOutcome {
+        val mediaAt = android.os.SystemClock.elapsedRealtime()
         val relativePath = if (settings.savePath == AppSettings.SAVE_PATH_DOWNLOAD) {
             Environment.DIRECTORY_DOWNLOADS + "/N-Link"
         } else {
@@ -2222,12 +2696,14 @@ class TransferManager @Inject constructor(
                 return SaveOutcome.Failed("保存失败：无法打开相册写入流")
             }
             output.use { out ->
-                file.inputStream().use { input -> input.copyTo(out) }
+                val copied = file.inputStream().use { input -> input.copyTo(out, 256 * 1024) }
+                if (copied <= 0 || copied != file.length()) throw java.io.IOException("文件长度校验失败")
             }
 
             contentValues.clear()
             contentValues.put(MediaStore.MediaColumns.IS_PENDING, 0)
-            resolver.update(uri, contentValues, null, null)
+            if (resolver.update(uri, contentValues, null, null) != 1)
+                throw java.io.IOException("相册未确认发布")
 
             // B5/O3：补一次媒体库扫描。
             // MediaStore.insert + IS_PENDING=0 只保证文件进了媒体库，部分机型/相册 App
@@ -2235,8 +2711,9 @@ class TransferManager @Inject constructor(
             // 要手动刷新才看得到」。这里主动通知一次，让新照片即时可见。
             notifyMediaScanner(uri, relativePath, fileName)
 
+            logPreparation("media", mediaAt)
             Timber.tag(TAG).i("Saved to MediaStore(%s): %s", collectionName, fileName)
-            SaveOutcome.Saved(uri.toString())
+            SaveOutcome.Saved(uri.toString(), file.length())
         } catch (e: SecurityException) {
             Timber.tag(TAG).e(e, "No permission to save to MediaStore")
             inserted?.let { runCatching { resolver.delete(it, null, null) } }
@@ -2401,6 +2878,7 @@ data class TransferTask(
     /** 最近一次失败的原因（队列页展示用）；重新排队时清空。 */
     var failReason: String? = null,
     var automatic: AutoOutput? = null,
+    var outputPath: String? = null,
 )
 
 enum class TransferTaskStatus {
@@ -2412,7 +2890,10 @@ enum class TransferTaskStatus {
  */
 sealed class TransferState {
     data object Idle : TransferState()
-    data class Downloading(val file: CameraFile, val received: Long, val total: Long) : TransferState()
+    data class Downloading(
+        val file: CameraFile, val received: Long, val total: Long, val processing: Boolean = false,
+        val stagedBytes: Long = 0,
+    ) : TransferState()
     data object Paused : TransferState()
     data class Completed(val file: CameraFile) : TransferState()
 }
@@ -2523,6 +3004,10 @@ private class UsbTransport(
     override suspend fun largeThumbnail(handle: Int): ByteArray? = usb.getLargeThumbnail(handle)
     override suspend fun partialObject(handle: Int, offset: Int, size: Int, sink: OutputStream?): ByteArray? =
         usb.getPartialObject(handle, offset, size, sink)
+    suspend fun readPart(handle: Int, offset: Int, size: Int, sink: OutputStream, window: PreviewTransfer): ByteArray? =
+        usb.getPartialObject(handle, offset, size, sink) { held ->
+            if (usb.previewActive) window.observe(size, held)
+        }
     override suspend fun deleteObject(handle: Int): Boolean = usb.deleteObject(handle)
     override fun setBulkTransferActive(active: Boolean) = Unit
 }

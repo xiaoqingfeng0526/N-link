@@ -30,6 +30,7 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -350,6 +351,7 @@ class TransferViewModel @Inject constructor(
     val transferState: StateFlow<TransferState> = transferManager.transferState
     val queue: StateFlow<List<TransferTask>> = transferManager.queue
     val transferSpeedBps: StateFlow<Long> = transferManager.transferSpeedBps
+    val batchAverageBps = transferManager.batchAverageBps
 
     /**
      * O2：剩余下载进度 —— 「已下载 M / 总数 N / 剩余 K」。
@@ -365,17 +367,7 @@ class TransferViewModel @Inject constructor(
         DownloadStats(total, photos.count { it.handle in downloaded })
     }.stateIn(viewModelScope, SharingStarted.Eagerly, DownloadStats(0, 0))
 
-    /** 已完成缩略图加载的 handle 集合（只用于局部刷新负载），Bitmap 统一由 ThumbnailCache 管理 */
-    private val _thumbnails = MutableStateFlow<Set<Int>>(emptySet())
-    val thumbnails: StateFlow<Set<Int>> = _thumbnails.asStateFlow()
-
-    /**
-     * 单张缩略图"已就绪/已升级"事件。
-     *
-     * UI 不再监听整个 [thumbnails] 集合：集合每变一次就刷新整个可见范围，等于一张图到达
-     * 让二十个格子重绑。这里只告诉界面"哪一个 handle 变了"，由 UI 按单项 payload 刷新。
-     * `extraBufferCapacity` 只防 tryEmit 失败丢弃——真的丢了也有下一次全量提交兜底。
-     */
+    // Recompose only the tile whose bitmap arrived. Cache eviction is handled by each new viewport.
     private val _thumbArrivals = MutableSharedFlow<Int>(extraBufferCapacity = 256)
     val thumbArrivals: SharedFlow<Int> = _thumbArrivals.asSharedFlow()
 
@@ -385,8 +377,34 @@ class TransferViewModel @Inject constructor(
 
     /** 缩略图按需加载并发控制（可见项优先，最多 3 个并发 PTP 请求） */
     private val thumbSemaphore = Semaphore(3)
-    private val pendingThumbs = mutableSetOf<Int>()
-    private var prewarmJob: Job? = null
+    private val pendingThumbs = mutableMapOf<Int, Job>()
+    private val thumbRetries = mutableMapOf<Int, Job>()
+    private val thumbAttempts = mutableMapOf<Int, Int>()
+
+    // A new object can be listed before its embedded JPEG is readable. The grid
+    // emits a viewport only on changes, so a stationary tile otherwise stays blank.
+    private fun retryVisibleThumbnail(handle: Int, session: Int) {
+        if (session != transferManager.albumUsbGeneration() || handle in thumbRetries ||
+            visibleThumbWindow?.contains(handle) != true) return
+        if (!albumVisible) {
+            deferredThumbs.add(handle)
+            return
+        }
+        val attempt = thumbAttempts[handle] ?: 0
+        if (attempt >= 2) return
+        thumbAttempts[handle] = attempt + 1
+        thumbRetries[handle] = viewModelScope.launch {
+            delay(if (attempt == 0) 500L else 1_400L)
+            thumbRetries.remove(handle)
+            if (albumVisible && visibleThumbWindow?.contains(handle) == true &&
+                session == transferManager.albumUsbGeneration() && !thumbnailCache.hasInMemory(handle)) {
+                requestThumbnail(handle)
+            }
+        }
+    }
+
+    private val _cameraObjectCount = MutableStateFlow(0)
+    val cameraObjectCount = _cameraObjectCount.asStateFlow()
 
     /**
      * 网格快速滑动中（Fragment 的滚动回调同步进来）。
@@ -410,9 +428,23 @@ class TransferViewModel @Inject constructor(
     @Volatile
     private var visibleThumbWindow: Set<Int>? = null
 
-    /** Fragment 滚动停止时上报可见窗口，供排队中的缩略图请求做「可见项优先」判定 */
-    fun notifyVisibleThumbWindow(handles: Collection<Int>) {
-        visibleThumbWindow = handles.toSet()
+    /** One-column views can use a larger decode from disk without re-fetching. */
+    private var tileEdge = thumbnailCache.tileMaxEdgePx
+
+    fun notifyVisibleThumbWindow(handles: Collection<Int>, columns: Int) {
+        val old = visibleThumbWindow
+        val previousEdge = tileEdge
+        tileEdge = (context.resources.displayMetrics.widthPixels / columns).coerceIn(192, 1200)
+        val visible = handles.toSet()
+        visibleThumbWindow = visible
+        thumbAttempts.keys.retainAll(visible)
+        (thumbRetries.keys - visible).forEach { thumbRetries.remove(it)?.cancel() }
+        deferredThumbs.retainAll(visible)
+        deferredHdThumbs.retainAll(visible)
+        for (handle in handles) {
+            if (old == null || handle !in old || tileEdge > previousEdge || !thumbnailCache.hasInMemory(handle)) requestThumbnail(handle)
+            else if (!_fastScrolling.value) upgradeThumbnailToHd(handle)
+        }
     }
 
     /**
@@ -423,7 +455,7 @@ class TransferViewModel @Inject constructor(
      * 既不抢占首屏带宽，也不阻塞用户滚动。
      */
     private val hdThumbSemaphore = Semaphore(2)
-    private val pendingHdThumbs = mutableSetOf<Int>()
+    private val pendingHdThumbs = mutableMapOf<Int, Job>()
     /** 本进程内已确认高清（或磁盘已是高清）的 handle，避免重复发 0x90C4 */
     private val hdThumbDone = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
 
@@ -447,7 +479,7 @@ class TransferViewModel @Inject constructor(
     val message: StateFlow<String> = _message.asStateFlow()
 
     /** 全链路优化: TransferManager 的用户消息流（下载成功/失败/通道切换反馈） */
-    val managerMessage: StateFlow<String> = transferManager.message
+    val managerMessage: Flow<String> = transferManager.message
 
     /** 当前数据通道（USB 优先，USB 断开回退 WiFi） */
     fun activeChannel(): String = transferManager.activeChannel()
@@ -488,6 +520,7 @@ class TransferViewModel @Inject constructor(
     /** 相册加载守卫：防止自动刷新与手动刷新并发跑两个 fetchPhotoList */
     private val loadingGuard = AtomicBoolean(false)
     private var loadJob: Job? = null
+    @Volatile private var loadGeneration = 0
     /** 上一次的就绪状态，用于只在「未就绪 → 就绪」上升沿触发一次自动加载 */
     private var lastReady = false
 
@@ -506,6 +539,140 @@ class TransferViewModel @Inject constructor(
      * 会话未就绪），只置位不拉取，等条件满足时补一次，保证不漏照片。
      */
     private var pendingCaptureSync = false
+    private var albumVisible = false
+    private val captures = CaptureInbox()
+    private var albumSession: Int? = null
+    private var interruptedListing = false
+
+    // Discard only work that belongs to this UI. Transfers have an application scope.
+    private fun stopAlbumWork() {
+        if (albumSession != null) {
+            // Do not leave queued USB thumbnails in front of the next live frame.
+            // The transport will still drain any transaction already submitted.
+            for (tasks in listOf(pendingThumbs, pendingHdThumbs)) {
+                for (handle in tasks.keys.filter { it > 0 }) tasks.remove(handle)?.cancel()
+            }
+        }
+        if (captureSyncJob?.isActive == true || metaRetryJob?.isActive == true) pendingCaptureSync = true
+        deferredThumbs.addAll(thumbRetries.keys)
+        thumbRetries.values.forEach { it.cancel() }
+        thumbRetries.clear()
+        thumbAttempts.clear()
+        captureSyncJob?.cancel()
+        metaRetryJob?.cancel()
+        if (loadJob?.isActive == true) {
+            interruptedListing = true
+            ++loadGeneration
+            loadJob?.cancel()
+            loadingGuard.set(false)
+            _isLoading.value = false
+        }
+    }
+
+    private fun useAlbumSession(session: Int?) {
+        captures.resetFor(session)
+        if (albumSession == session) return
+        stopAlbumWork()
+        albumSession = session
+        // Handles are not unique across reconnects. Never merge new metadata into
+        // a previous body's list, even if an old request completes after reconnect.
+        _photoList.value = emptyList()
+        _selectedHandles.value = emptySet()
+        _downloadedHandles.value = emptySet()
+        visibleThumbWindow = null
+        deferredThumbs.clear()
+        deferredHdThumbs.clear()
+        hdThumbDone.clear()
+        localHdThumbs.clear()
+        metaRetryRound = 0
+        interruptedListing = true
+    }
+
+    private fun openCameraAlbum() {
+        val session = transferManager.albumUsbGeneration()
+        useAlbumSession(session)
+        val needsBase = interruptedListing || _photoList.value.isEmpty()
+        if (needsBase || (session == null && pendingCaptureSync)) {
+            if (transferManager.hasActiveSession()) {
+                lastReady = true
+                if (session == null) pendingCaptureSync = false
+                loadPhotos(force = false, holdPages = true, silent = _photoList.value.isNotEmpty())
+            } else {
+                fetchPhotos(holdPages = true)
+                return
+            }
+        }
+        if (session != null && _activeAlbum.value == AlbumSource.CAMERA &&
+            (pendingCaptureSync || usbPtpManager.previewActive || needsBase)) scheduleCaptureSync()
+    }
+
+    private fun queueUsbCapture(session: Int, handle: Int? = null) {
+        useAlbumSession(session)
+        captures.signal(session, handle)
+        scheduleCaptureSync()
+    }
+
+    private fun catchUpUsb(session: Int) {
+        captureSyncJob?.cancel()
+        pendingCaptureSync = true
+        captureSyncJob = viewModelScope.launch {
+            delay(CAPTURE_SYNC_WINDOW_MS)
+            // An ObjectAdded can race the very first listing. Publish its additions
+            // *after* that list, so a late page cannot erase the newly captured file.
+            loadJob?.join()
+            val baseline = loadGeneration
+            fun current() = albumVisible && _activeAlbum.value == AlbumSource.CAMERA &&
+                session == transferManager.albumUsbGeneration() && baseline == loadGeneration &&
+                remoteShootingManager.shootingState.value == ShootingState.IDLE
+            if (!current()) return@launch
+            var appended = false
+            var reload = false
+            try {
+                val complete = captures.drain(session, ::current,
+                    known = { _photoList.value.mapTo(hashSetOf()) { it.handle } },
+                    list = { transferManager.captureHandles(session) },
+                    fetch = { transferManager.fetchPhotoByHandle(it) },
+                    append = { files ->
+                        _photoList.value = (_photoList.value + files).distinctBy { it.handle }
+                        appended = true
+                    },
+                    reloadEmpty = { reload = true },
+                )
+                if (!complete || !current()) return@launch
+                pendingCaptureSync = false
+                if (reload) loadPhotos(holdPages = true)
+                else if (appended) refreshDownloadedHandles()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Timber.tag(TAG).w(e, "Deferred USB album refresh failed")
+            }
+        }
+    }
+
+
+    // MainActivity uses hide/show, so a RESUMED fragment can still be offscreen.
+    // The application-level TransferManager (not this UI) owns automatic downloads.
+    fun setAlbumVisible(visible: Boolean) {
+        if (albumVisible == visible) return
+        albumVisible = visible
+        if (!visible) {
+            stopAlbumWork()
+            return
+        }
+        if (_activeAlbum.value != AlbumSource.LOCAL) openCameraAlbum()
+        if (!transferManager.isBulkTransferRunning()) drainDeferredThumbnails()
+        visibleThumbWindow?.forEach { handle ->
+            if (handle > 0) {
+                if (!thumbnailCache.hasInMemory(handle)) requestThumbnail(handle)
+                else {
+                    publishThumbReady(handle)
+                    upgradeThumbnailToHd(handle)
+                }
+            }
+        }
+        viewModelScope.launch { refreshDownloadedHandles() }
+    }
 
     init {
         // F1：标记记录流驱动（打标/取消/指纹清理后自动广播到网格与「已标记」栏）
@@ -514,7 +681,10 @@ class TransferViewModel @Inject constructor(
         }
         // 优化项 3：拍摄完成后自动同步相册，用户无需手动刷新
         viewModelScope.launch {
-            remoteShootingManager.captureEvents.collect { scheduleCaptureSync() }
+            remoteShootingManager.captureEvents.collect {
+                val session = transferManager.albumUsbGeneration()
+                if (session != null) queueUsbCapture(session) else scheduleCaptureSync()
+            }
         }
         // v1.0.2 反馈：机身实体快门拍的照片相册不刷新——captureEvents 只覆盖 App 内
         // 遥控拍摄，机身拍照只会以 PTP ObjectAdded(0x4002) 事件上报（WiFi/USB 两条
@@ -527,7 +697,13 @@ class TransferViewModel @Inject constructor(
         }
         viewModelScope.launch {
             usbPtpManager.events.collect { event ->
-                handleCameraEvent(event.eventCode, event.parameters)
+                val session = transferManager.albumUsbGeneration() ?: return@collect
+                when (event.eventCode) {
+                    PtpConstants.EVENT_OBJECT_ADDED, PtpConstants.EVENT_NIKON_OBJECT_ADDED_IN_SDRAM ->
+                        queueUsbCapture(session, event.parameters.firstOrNull())
+                    PtpConstants.EVENT_CAPTURE_COMPLETE, PtpConstants.EVENT_NIKON_CAPTURE_COMPLETE_REC_IN_SDRAM ->
+                        queueUsbCapture(session)
+                }
             }
         }
         // 拍摄任务（间隔/定时）结束后补一次挂起的同步
@@ -545,11 +721,20 @@ class TransferViewModel @Inject constructor(
         // 缩略图到达事件 → 被 LruCache 驱逐的格子又发请求，形成自激循环。
         // 这即是「网格批量下载时单张明显变慢」的主要放大器。
         viewModelScope.launch {
+            transferManager.removedFromCard.collect { handles ->
+                if (loadJob?.isActive == true && _activeAlbum.value != AlbumSource.LOCAL)
+                    loadPhotos(force = true, silent = !_isLoading.value, holdPages = true)
+                _photoList.value = _photoList.value.filterNot { it.handle in handles }
+                hdThumbDone.removeAll(handles)
+                localHdThumbs.removeAll(handles)
+                _selectedHandles.value = _selectedHandles.value - handles
+            }
+        }
+        viewModelScope.launch {
             transferManager.thumbnailUpgrades.collect { handle ->
-                pendingThumbs.remove(handle)
-                pendingHdThumbs.remove(handle)
+                pendingThumbs.remove(handle)?.cancel()
+                pendingHdThumbs.remove(handle)?.cancel()
                 localHdThumbs.add(handle)
-                _thumbnails.value = _thumbnails.value + handle
                 publishThumbReady(handle)
             }
         }
@@ -562,14 +747,14 @@ class TransferViewModel @Inject constructor(
         viewModelScope.launch {
             transferManager.transferState.collect { state ->
                 GlassBudget.transferring = state is TransferState.Downloading
-                if (state !is TransferState.Downloading) drainDeferredThumbnails()
+                if (albumVisible && state !is TransferState.Downloading) drainDeferredThumbnails()
             }
         }
         // The worker can publish the next file immediately, without an Idle event.
         viewModelScope.launch {
             queue.collect { tasks ->
                 val completed = tasks.filter { it.status == TransferTaskStatus.COMPLETED }
-                if (completed.isNotEmpty()) {
+                if (albumVisible && completed.isNotEmpty()) {
                     val files = _photoList.value.associateBy { it.handle }
                     val done = completed.filter { files[it.file.handle]?.fileName == it.file.fileName }
                     _downloadedHandles.update { it + done.map { task -> task.file.handle } }
@@ -581,7 +766,7 @@ class TransferViewModel @Inject constructor(
         viewModelScope.launch {
             transferManager.transferState.collect { state ->
                 if (state is TransferState.Idle) {
-                    refreshDownloadedHandles()
+                    if (albumVisible || pendingClearCandidates.isNotEmpty()) refreshDownloadedHandles()
                     val pending = pendingClearCandidates
                     if (pending.isNotEmpty()) {
                         pendingClearCandidates = emptySet()
@@ -659,7 +844,7 @@ class TransferViewModel @Inject constructor(
         // （相机唯一 PTP/IP 客户端槽归 AP 会话，旧链路一动就会把活会话踢下线）。
         if (apConnection.engaged) {
             if (apConnection.isConnected()) {
-                loadPhotos(force)
+                loadPhotos(force, holdPages = holdPages)
                 return
             }
             if (!force) _message.value = "正在建立 AP 通道..."
@@ -676,7 +861,7 @@ class TransferViewModel @Inject constructor(
                     true
                 }
                 if (ok == true) {
-                    loadPhotos(force)
+                    loadPhotos(force, holdPages = holdPages)
                 } else {
                     _isLoading.value = false
                     _message.value = "AP 连接未就绪，请返回连接页重新连接相机"
@@ -691,7 +876,7 @@ class TransferViewModel @Inject constructor(
                 viewModelScope.launch {
                     val connected = usbPtpManager.isConnected()
                     if (connected) {
-                        loadPhotos(force)
+                        loadPhotos(force, holdPages = holdPages)
                     } else {
                         _isLoading.value = false
                         _message.value = "USB 连接尚未就绪，请稍后重试"
@@ -710,7 +895,7 @@ class TransferViewModel @Inject constructor(
                         true
                     } ?: false
                     if (connected) {
-                        loadPhotos(force)
+                        loadPhotos(force, holdPages = holdPages)
                     } else {
                         _isLoading.value = false
                         _message.value = "USB 连接尚未就绪，请检查相机 USB 模式（PTP）"
@@ -723,7 +908,7 @@ class TransferViewModel @Inject constructor(
             viewModelScope.launch {
                 val connected = usbPtpManager.isConnected() || connectionManager.awaitPtpSession()
                 if (connected) {
-                    loadPhotos(force)
+                    loadPhotos(force, holdPages = holdPages)
                 } else {
                     _isLoading.value = false
                     _message.value = "WiFi 通道未就绪，请先在连接页完成配对"
@@ -731,7 +916,7 @@ class TransferViewModel @Inject constructor(
             }
             return
         }
-        loadPhotos(force)
+        loadPhotos(force, holdPages = holdPages)
     }
 
     /**
@@ -753,23 +938,38 @@ class TransferViewModel @Inject constructor(
         silent: Boolean = false,
         holdPages: Boolean = false
     ) {
+        if (!albumVisible) {
+            pendingCaptureSync = true
+            return
+        }
+        if (_activeAlbum.value == AlbumSource.LOCAL) return
+        val usbSession = transferManager.albumUsbGeneration()
+        useAlbumSession(usbSession)
         if (!force && !loadingGuard.compareAndSet(false, true)) {
             Timber.tag(TAG).d("Photo loading already in progress, skip")
             return
         }
-        // 列表内容即将变化：旧「可见窗口」不可信，置回放行态，等滚动停止后重新收窄
-        visibleThumbWindow = null
         loadingGuard.set(true)
+        val generation = ++loadGeneration
         loadJob?.cancel()
-        if (!silent) _isLoading.value = true
+        if (usbSession != null && pendingCaptureSync && captureSyncJob?.isActive == true) {
+            // A user refresh supersedes a pass that might already have taken a snapshot.
+            catchUpUsb(usbSession)
+        }
+        interruptedListing = false
+        fun validListing() = generation == loadGeneration && usbSession == transferManager.albumUsbGeneration()
+        if (!silent) {
+            _selectedHandles.value = emptySet()
+            _cameraObjectCount.value = 0
+            _isLoading.value = true
+        }
         loadJob = viewModelScope.launch {
             var fetched: List<CameraFile> = emptyList()
             var fetchedViaHoldPages = false
             try {
                 // 媒体列表按 limit=18 分页，每页完成后立即刷新网格，
                 // 避免照片多时等待整份列表返回才看到内容。
-                // 这里存原始顺序即可：分页期间排序没有意义（数据不完整），
-                // 且每页重排会让列表不断跳动；排序统一由 filteredPhotos 在加载完成后做全量处理。
+                // 先按实际时间显示已读页，不用等全卡元数据返回。
                 //
                 // 失败兜底（转圈修复的 UI 侧闭环）：
                 // 1. 总体硬顶 60s——超时保留旧列表、复位加载态、给出可操作提示；
@@ -782,22 +982,23 @@ class TransferViewModel @Inject constructor(
                     // 现在改成发射「累积 + 已排序」的前缀：顺序与最终列表同构，后到的页只往尾部补，
                     // 不会再出现 v1.0.2 那种「中间页与倒序展示几乎完全逆序、视口被拖到底再弹回」。
                     // 用旧列表起积，是为了刷新时第一帧也不会把满屏缩成 18 张。
-                    val progressive = UiFlags.albumIncrementalEnabled(context)
+                    val progressive = !silent && (_photoList.value.isEmpty() || UiFlags.albumIncrementalEnabled(context))
                     val accumulator = AlbumPageAccumulator().apply { addAll(_photoList.value) }
                     var lastEmitAt = 0L
                     fetch = withTimeoutOrNull(LOAD_HARD_DEADLINE_MS) {
                         transferManager.fetchPhotoListDetailed(
+                            onCount = { if (!silent && coroutineContext.isActive && validListing()) _cameraObjectCount.value = it },
                             onPage = when {
                                 progressive -> ({ page: List<CameraFile> ->
-                                    accumulator.addAll(page)
-                                    val now = System.currentTimeMillis()
-                                    if (now - lastEmitAt >= PROGRESSIVE_EMIT_MIN_MS) {
+                                    val now = android.os.SystemClock.elapsedRealtime()
+                                    if (coroutineContext.isActive && validListing() && (lastEmitAt == 0L || now - lastEmitAt >= PROGRESSIVE_EMIT_MIN_MS)) {
+                                        accumulator.addAll(page)
                                         lastEmitAt = now
                                         _photoList.value = accumulator.snapshot(_sort.value)
                                     }
                                 })
                                 holdPages -> null
-                                else -> ({ page: List<CameraFile> -> _photoList.value = page })
+                                else -> ({ page: List<CameraFile> -> if (coroutineContext.isActive && validListing() && page.isNotEmpty()) _photoList.value = page })
                             }
                         )
                     } ?: run {
@@ -807,15 +1008,17 @@ class TransferViewModel @Inject constructor(
                     if (fetch == null || !fetch.totalFailure || fetch.staAccessLocked) break
                     if (attempt == 0) delay(800)
                 }
+                coroutineContext.ensureActive()
+                if (!validListing()) return@launch
                 val outcome = fetch ?: return@launch
                 val result = outcome.files
                 fetched = result
                 fetchedViaHoldPages = holdPages
-                if (!holdPages) _photoList.value = result
+                if (!holdPages && result.isNotEmpty()) _photoList.value = result
                 if (!silent) {
                     // 静默刷新不能清勾选：用户可能正勾着一批待下载项在连拍，
                     // 且 handle 是稳定的（新照片只会拿到新 handle），保留勾选是安全的。
-                    _selectedHandles.value = emptySet()
+                    // Preserve selections made while later pages were still arriving.
                     _message.value = when {
                         // 存储层就报了不可用（0x2013）：指引必须是「查卡」，
                         // 不是那句害人的「下拉重试」—— 规范里这个码不表示繁忙，
@@ -838,6 +1041,7 @@ class TransferViewModel @Inject constructor(
                                     "机身是否正在写卡或处于回放/拍摄占用、USB 模式是否为 MTP/PTP；处理后下拉刷新"
                             else
                                 "相册加载失败（${outcome.totalHandles} 个文件元数据不可读），正在自动重试…"
+                        result.isEmpty() && _photoList.value.isNotEmpty() -> "暂未读到照片，保留上次列表，可下拉重试"
                         outcome.nothingDisplayable -> "未发现可展示的照片或视频"
                         result.isEmpty() -> "存储卡为空或未连接"
                         outcome.partialFailure ->
@@ -860,14 +1064,12 @@ class TransferViewModel @Inject constructor(
                         .onFailure { Timber.tag(TAG).w(it, "Photo mark reconcile failed") }
                     refreshDownloadedHandles()
                 }
-                // 后台渐进取预热缩略图；可见项由 Adapter 按需触发
-                prewarmThumbnails(result.map { it.handle })
             } finally {
-                if (!silent) _isLoading.value = false
-                // holdPages：loading 复位后再写列表 → 这一次发射会直接走排序管线，
-                // 网格只看到一次「排序后的最终列表」提交，不再有中间态跳动
-                if (fetchedViaHoldPages && fetched.isNotEmpty()) _photoList.value = fetched
-                loadingGuard.set(false)
+                if (generation == loadGeneration) {
+                    if (coroutineContext.isActive && validListing() && fetchedViaHoldPages && fetched.isNotEmpty()) _photoList.value = fetched
+                    if (!silent) _isLoading.value = false
+                    loadingGuard.set(false)
+                }
             }
         }
     }
@@ -917,7 +1119,7 @@ class TransferViewModel @Inject constructor(
      *   交给连接页和手动刷新；等会话就绪后由 [onCameraReadyChanged] 兜底补拉。
      */
     private fun scheduleCaptureSync() {
-        if (_activeAlbum.value != AlbumSource.CAMERA) {
+        if (!albumVisible || _activeAlbum.value != AlbumSource.CAMERA) {
             pendingCaptureSync = true
             Timber.tag(TAG).d("Capture sync deferred: not on camera album")
             return
@@ -936,10 +1138,19 @@ class TransferViewModel @Inject constructor(
             Timber.tag(TAG).d("Capture sync deferred: shooting in progress ($shooting)")
             return
         }
+        val usbSession = transferManager.albumUsbGeneration()
+        if (usbSession != null) {
+            catchUpUsb(usbSession)
+            return
+        }
         pendingCaptureSync = false
         captureSyncJob?.cancel()
         captureSyncJob = viewModelScope.launch {
             delay(CAPTURE_SYNC_WINDOW_MS)
+            if (_activeAlbum.value != AlbumSource.CAMERA || !transferManager.hasActiveSession()) {
+                pendingCaptureSync = true
+                return@launch
+            }
             Timber.tag(TAG).i("Auto syncing album after capture")
             // holdPages：全程保持旧列表可见、结束时一次性提交排序结果——
             // v1.0.2 反馈"拍摄后自动刷新滚到最底部"的根因即静默刷新的逐页
@@ -962,7 +1173,10 @@ class TransferViewModel @Inject constructor(
             PtpConstants.EVENT_NIKON_OBJECT_ADDED_IN_SDRAM ->
                 onNikonObjectAdded(parameters.firstOrNull() ?: 0)
 
-            PtpConstants.EVENT_OBJECT_ADDED,
+            PtpConstants.EVENT_OBJECT_ADDED -> {
+                if (usbPtpManager.previewActive) onNikonObjectAdded(parameters.firstOrNull() ?: 0)
+                scheduleCaptureSync()
+            }
             PtpConstants.EVENT_CAPTURE_COMPLETE,
             PtpConstants.EVENT_NIKON_CAPTURE_COMPLETE_REC_IN_SDRAM ->
                 scheduleCaptureSync()
@@ -985,7 +1199,7 @@ class TransferViewModel @Inject constructor(
             scheduleCaptureSync()
             return
         }
-        if (_activeAlbum.value != AlbumSource.CAMERA) {
+        if (!albumVisible || _activeAlbum.value != AlbumSource.CAMERA) {
             pendingCaptureSync = true
             return
         }
@@ -1022,15 +1236,20 @@ class TransferViewModel @Inject constructor(
     fun onCameraReadyChanged(ready: Boolean) {
         val rising = ready && !lastReady
         lastReady = ready
+        if (!ready && _activeAlbum.value != AlbumSource.LOCAL) _selectedHandles.value = emptySet()
         if (!rising) return
-        if (_activeAlbum.value != AlbumSource.CAMERA) return
+        if (!albumVisible || _activeAlbum.value != AlbumSource.CAMERA) {
+            pendingCaptureSync = true
+            return
+        }
         _message.value = "相机已连接，正在加载相册…"
         // 这次全量加载已包含所有新照片，清掉此前累积的补拉脏标记
-        pendingCaptureSync = false
+        if (transferManager.albumUsbGeneration() == null) pendingCaptureSync = false
         // holdPages：首次就绪加载同样一次性提交排序结果——逐页中间发射是「handle 原始序」
         // （≈拍摄时间正序），与倒序展示几乎完全逆序，DiffUtil 会把视口拖到底再弹回，
         // 表现为「刚进相册页来回滚动/滚到最底」（2026-09-07 反馈）
         loadPhotos(force = true, holdPages = true)
+        if (transferManager.albumUsbGeneration() != null && pendingCaptureSync) scheduleCaptureSync()
     }
 
     /**
@@ -1038,6 +1257,7 @@ class TransferViewModel @Inject constructor(
      */
     fun setAlbum(source: AlbumSource) {
         if (_activeAlbum.value == source) return
+        stopAlbumWork()
         _activeAlbum.value = source
         _selectedHandles.value = emptySet()
         _message.value = ""
@@ -1054,7 +1274,7 @@ class TransferViewModel @Inject constructor(
             AlbumSource.CAMERA -> {
                 // 切进相机照片页同样强制对账：外部删除的照片在这里应当已是「未下载」
                 viewModelScope.launch { refreshDownloadedHandles(forceReconcile = true) }
-                if (pendingCaptureSync) scheduleCaptureSync()
+                if (albumVisible) openCameraAlbum()
             }
         }
     }
@@ -1090,7 +1310,6 @@ class TransferViewModel @Inject constructor(
             _selectedHandles.value = emptySet()
             _isLoading.value = false
             _message.value = if (items.isEmpty()) "尚未下载照片到手机" else "本地共 ${items.size} 个文件"
-            loadLocalThumbnails()
         }
     }
 
@@ -1183,20 +1402,7 @@ class TransferViewModel @Inject constructor(
         }
     }
 
-    private fun loadLocalThumbnails() {
-        viewModelScope.launch {
-            for (photo in _localPhotos.value) {
-                loadLocalThumbnailSuspend(photo.handle)
-            }
-        }
-    }
-
     private suspend fun loadLocalThumbnailSuspend(handle: Int) {
-        // 缓存命中即返回。**不能**用 _thumbnails.contains 判提前返回——
-        // 该集合记录的是「曾经加载过」，而网格的转圈判定看的是**内存缓存**
-        // （PhotoGridAdapter.applyThumb 用 cache.fromMemory）。内存项被 LruCache
-        // 驱逐后两者脱节：集合里有 handle、界面上却无图，旧逻辑第一行就返回、
-        // 永远不再加载 → 「再次打开本地相册全部转圈」。
         if (thumbnailCache.fromMemory(handle) != null) return
         // 网格档解码：本地缩略图只服务网格（预览走系统相册），按格子实际像素解码
         val bitmap = thumbnailCache.get(handle, thumbnailCache.tileMaxEdgePx) ?: withContext(Dispatchers.IO) {
@@ -1212,7 +1418,6 @@ class TransferViewModel @Inject constructor(
             // 本地缩略图同时落盘：进程重启后二次打开直接读盘秒出，
             // 不必再逐张走 MediaStore 解码
             thumbnailCache.putBitmap(handle, bitmap, persist = true)
-            _thumbnails.value = _thumbnails.value + handle
             publishThumbReady(handle)
         }
     }
@@ -1255,7 +1460,6 @@ class TransferViewModel @Inject constructor(
             }
             val deletedHandles = files.map { it.handle }.toSet()
             _localPhotos.value = _localPhotos.value.filterNot { it.handle in deletedHandles }
-            _thumbnails.value = _thumbnails.value - deletedHandles
             hdThumbDone.removeAll(deletedHandles)
             _selectedHandles.value = emptySet()
             _message.value = if (deleted > 0) "已删除 $deleted 个本地文件" else "删除失败，请检查文件权限"
@@ -1265,10 +1469,25 @@ class TransferViewModel @Inject constructor(
         }
     }
 
-    /**
-     * 按需加载缩略图（可见项优先，并发窗口 3）。
-     * 两级缓存优先：内存 → 磁盘，未命中才走 PTP 网络请求。
-     */
+    // The owner must be registered before the first suspension. Removing by
+    // identity keeps a late cancellation from untracking a newer visit's tile.
+    private fun launchTile(handle: Int, tasks: MutableMap<Int, Job>, load: suspend () -> Unit) {
+        if (handle in tasks) return
+        val task = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            try {
+                load()
+            } finally {
+                if (tasks[handle] === coroutineContext[Job]) {
+                    tasks.remove(handle)
+                    if (pendingThumbs.isEmpty() && deferredHdThumbs.isNotEmpty() &&
+                        !transferManager.isBulkTransferRunning()) drainDeferredHdThumbs()
+                }
+            }
+        }
+        tasks[handle] = task
+        task.start()
+    }
+
     /**
      * 缩略图请求（渐进式：缓存 → 小图秒出 → 后台升高清）。
      *
@@ -1279,79 +1498,40 @@ class TransferViewModel @Inject constructor(
      * **最终展示的仍是高清预览，画质不降低**，只是把等待从阻塞改为后台替换。
      */
     fun requestThumbnail(handle: Int) {
-        if (handle < 0) {
-            viewModelScope.launch { loadLocalThumbnailSuspend(handle) }
-            return
-        }
-        if (_thumbnails.value.contains(handle) || !pendingThumbs.add(handle)) {
-            // 已有图（哪怕是缓存的小图）→ 仍然尝试后台升高清，保证最终画质
-            if (_thumbnails.value.contains(handle)) {
-                if (!thumbnailCache.hasInMemory(handle)) {
-                    // 内存位图被 LruCache 驱逐的已加载格子：磁盘直接回填（网格档解码），
-                    // 免一次 PTP 往返——磁盘上存的就是高清字节（putBytes 原样落盘 /
-                    // 下载回填的 1024 JPEG），回填成功后向相机重取 0x90C4 纯属浪费。
-                    // 这是「往回翻已看过的照片全是白块 + 转圈」的主要成因。
-                    viewModelScope.launch {
-                        val bitmap = thumbnailCache.get(handle, thumbnailCache.tileMaxEdgePx)
-                        if (bitmap != null) {
-                            _thumbnails.value = _thumbnails.value + handle
-                            publishThumbReady(handle)
-                        }
-                        // 不管磁盘回填成功与否都尝试高清：旧实现磁盘命中就直接返回，
-                        // 于是上一版留下的 160/640 小图会永久占坑，重进相册永远不清晰。
-                        upgradeThumbnailToHd(handle)
-                    }
-                } else {
-                    upgradeThumbnailToHd(handle)
-                }
-            }
-            return
-        }
-        viewModelScope.launch {
+        if (!albumVisible && handle > 0) return
+        val usbSession = transferManager.albumUsbGeneration()
+        launchTile(handle, pendingThumbs) {
             thumbSemaphore.withPermit {
-                try {
-                    if (_thumbnails.value.contains(handle)) return@withPermit
-                    // 可见项优先：滚动停止后 Fragment 会刷新「可见窗口」（含预热边距），
-                    // 还排在信号量队列里、却已滚出窗口的旧请求在此让位（不发 PTP 请求），
-                    // 并发名额立即腾给刚停稳的可见项 —— 等价于给新请求插队。
-                    // 让位的请求不置任何状态，滚回来时重绑/补请求会再次发起。
-                    val window = visibleThumbWindow
-                    if (window != null && handle !in window) return@withPermit
-                    // 内存里可能只是首屏小图（160/640），不够格子尺寸时仍要走磁盘/网络，
-                    // 否则 fromMemory 会把低清图当成命中，高清永远没机会上屏；
-                    // 磁盘也还没有时再回退小图，避免重复发同一张小图请求。
-                    val mem = thumbnailCache.fromMemory(handle)
-                    var bitmap = mem?.takeIf {
-                        maxOf(it.width, it.height) >= thumbnailCache.tileMaxEdgePx
-                    } ?: thumbnailCache.get(handle, thumbnailCache.tileMaxEdgePx) ?: mem
-                    if (bitmap == null) {
-                        // 让路：原图批量传输期间不占用串行命令通道发缩略图，
-                        // 传输结束由 drainDeferredThumbnails 整批补发
-                        if (transferManager.isBulkTransferRunning()) {
-                            deferredThumbs.add(handle)
-                            return@withPermit
-                        }
-                        // 第一段：小图秒出
-                        bitmap = transferManager.fetchThumbnailFast(handle)
-                            ?.let { thumbnailCache.putBytes(handle, it) }
+                if (visibleThumbWindow?.contains(handle) == false) return@withPermit
+                if (handle < 0) {
+                    loadLocalThumbnailSuspend(handle)
+                    return@withPermit
+                }
+                val mem = thumbnailCache.fromMemory(handle)
+                var bitmap = mem?.takeIf { maxOf(it.width, it.height) >= tileEdge }
+                    ?: thumbnailCache.get(handle, tileEdge)
+                if (visibleThumbWindow?.contains(handle) == false) return@withPermit
+                if (bitmap == null) {
+                    // 让路：原图批量传输期间不占用串行命令通道发缩略图，
+                    // 传输结束由 drainDeferredThumbnails 整批补发
+                    if (!albumVisible || transferManager.isBulkTransferRunning()) {
+                        deferredThumbs.add(handle)
+                        return@withPermit
                     }
-                    if (bitmap != null) {
-                        _thumbnails.value = _thumbnails.value + handle
-                        publishThumbReady(handle)
-                        // 第二段：后台升高清（不阻塞本通道）
-                        upgradeThumbnailToHd(handle)
-                    }
-                } finally {
-                    pendingThumbs.remove(handle)
-                    // 首屏最后一批小图收尾时，把让路攒下的 HD 升级续上。
-                    // 旧实现只在 HD 任务自己的 finally 里续发，而首屏路径根本没有 HD
-                    // 任务跑起来（升级在 pendingThumbs 非空时被全部塞进让路队列），
-                    // 于是队列永远不消费——进相册看到的一直是 160/640 小图。
-                    if (pendingThumbs.isEmpty() && deferredHdThumbs.isNotEmpty() &&
-                        !transferManager.isBulkTransferRunning()
-                    ) {
-                        drainDeferredHdThumbs()
-                    }
+                    // 第一段：小图秒出
+                    if (usbSession != transferManager.albumUsbGeneration()) return@withPermit
+                    val bytes = transferManager.fetchThumbnailFast(handle)
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    if (usbSession != transferManager.albumUsbGeneration()) return@withPermit
+                    bitmap = bytes?.let { thumbnailCache.putBytes(handle, it) }
+                    if (bitmap == null && usbSession != null) retryVisibleThumbnail(handle, usbSession)
+                }
+                if (bitmap != null && usbSession == transferManager.albumUsbGeneration()) {
+                    thumbAttempts.remove(handle)
+                    thumbRetries.remove(handle)?.cancel()
+                    publishThumbReady(handle)
+                    // 第二段：后台升高清（不阻塞本通道）
+                    upgradeThumbnailToHd(handle)
                 }
             }
         }
@@ -1366,8 +1546,9 @@ class TransferViewModel @Inject constructor(
      * ② 原图批量传输在跑，让路到传输结束后补发。
      */
     private fun upgradeThumbnailToHd(handle: Int) {
-        if (handle < 0 || handle in localHdThumbs || handle in hdThumbDone) return
-        if (transferManager.isBulkTransferRunning()) {
+        if (handle < 0 || handle in localHdThumbs || handle in hdThumbDone ||
+            visibleThumbWindow?.contains(handle) == false) return
+        if (!albumVisible || transferManager.isBulkTransferRunning()) {
             deferredHdThumbs.add(handle)
             return
         }
@@ -1378,18 +1559,19 @@ class TransferViewModel @Inject constructor(
         // 注意要排除**当前 handle 自己**：首屏路径是在自己的小图请求还没结束时调用
         // 本函数的，旧判据 pendingThumbs.isNotEmpty() 恒为 true，所有升级都被无限
         // 让路，网格永远停在低清。
-        if (pendingThumbs.any { it != handle }) {
+        if (pendingThumbs.keys.any { it != handle }) {
             deferredHdThumbs.add(handle)
             return
         }
-        if (!pendingHdThumbs.add(handle)) return
-        viewModelScope.launch {
+        val usbSession = transferManager.albumUsbGeneration()
+        launchTile(handle, pendingHdThumbs) {
             // 快速滑动期间挂起（不占并发名额，等在挂起点上），停止后统一放行：
             // 滑动中触发升级的格子大概率马上滚出视野，数百 KB 的 0x90C4 会白白
             // 占住串行 PTP 通道，拖慢停下后真正可见的那一批
             _fastScrolling.first { !it }
             hdThumbSemaphore.withPermit {
                 try {
+                    if (_fastScrolling.value || visibleThumbWindow?.contains(handle) == false) return@withPermit
                     // 磁盘里已经是高清（例如上次会话已升级）就不再向相机重取；
                     // 旧的单键磁盘缓存可能还留着 160/640 小图，此时继续升级。
                     val diskEdge = withContext(Dispatchers.IO) {
@@ -1399,24 +1581,25 @@ class TransferViewModel @Inject constructor(
                         hdThumbDone.add(handle)
                         return@withPermit
                     }
+                    if (visibleThumbWindow?.contains(handle) == false) return@withPermit
+                    if (!albumVisible || transferManager.isBulkTransferRunning()) {
+                        deferredHdThumbs.add(handle)
+                        return@withPermit
+                    }
+                    if (usbSession != transferManager.albumUsbGeneration()) return@withPermit
                     val hd = transferManager.fetchThumbnail(handle) ?: return@withPermit
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    if (usbSession != transferManager.albumUsbGeneration()) return@withPermit
                     // 内存位图按网格档解码：磁盘原样存高清字节，预览页要大图时
                     // 会按预览档从磁盘现解（见 ThumbnailCache.get 的档位策略）
-                    if (thumbnailCache.putBytes(handle, hd, thumbnailCache.tileMaxEdgePx) != null) {
+                    if (thumbnailCache.putBytes(handle, hd, tileEdge) != null) {
                         hdThumbDone.add(handle)
-                        _thumbnails.value = _thumbnails.value + handle
                         publishThumbReady(handle)
                     }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     Timber.tag("TransferVM").d("HD thumb upgrade failed handle=$handle: ${e.message}")
-                } finally {
-                    pendingHdThumbs.remove(handle)
-                    // 自己这一单做完，队列里若还有攒着的 HD 且小图已清空，续上
-                    if (pendingThumbs.isEmpty() && deferredHdThumbs.isNotEmpty() &&
-                        !transferManager.isBulkTransferRunning()
-                    ) {
-                        drainDeferredHdThumbs()
-                    }
                 }
             }
         }
@@ -1424,7 +1607,7 @@ class TransferViewModel @Inject constructor(
 
     /** HD 让路队列的续发（与 [drainDeferredThumbnails] 的小图段分离，避免互相递归） */
     private fun drainDeferredHdThumbs() {
-        if (deferredHdThumbs.isEmpty()) return
+        if (!albumVisible || deferredHdThumbs.isEmpty()) return
         val pending = deferredHdThumbs.toList()
         deferredHdThumbs.clear()
         pending.forEach { upgradeThumbnailToHd(it) }
@@ -1432,32 +1615,16 @@ class TransferViewModel @Inject constructor(
 
     /** 原图传输停了：把让路期间攒下的缩略图请求整批补发 */
     private fun drainDeferredThumbnails() {
+        if (!albumVisible) return
         if (deferredThumbs.isNotEmpty()) {
             val pending = deferredThumbs.toList()
             deferredThumbs.clear()
-            pending.forEach { if (it !in _thumbnails.value) requestThumbnail(it) }
+            pending.forEach { if (!thumbnailCache.hasInMemory(it)) requestThumbnail(it) }
         }
         if (deferredHdThumbs.isNotEmpty()) {
             val pending = deferredHdThumbs.toList()
             deferredHdThumbs.clear()
             pending.forEach { upgradeThumbnailToHd(it) }
-        }
-    }
-
-    /** 后台低优先级预热已缓存缩略图（磁盘命中免网络），新照片留给可见项触发下载 */
-    private fun prewarmThumbnails(handles: List<Int>) {
-        prewarmJob?.cancel()
-        prewarmJob = viewModelScope.launch {
-            for (handle in handles) {
-                if (_thumbnails.value.contains(handle)) continue
-                val bitmap = thumbnailCache.fromMemory(handle)
-                    ?: thumbnailCache.get(handle, thumbnailCache.tileMaxEdgePx) ?: continue
-                _thumbnails.value = _thumbnails.value + handle
-                publishThumbReady(handle)
-                // 预热命中的可能只是上一版留下的 160/640 小图；这里补一次高清升级，
-                // 否则 adapter 看到内存已有图就再也不会触发 requestThumbnail。
-                upgradeThumbnailToHd(handle)
-            }
         }
     }
 
@@ -1530,15 +1697,9 @@ class TransferViewModel @Inject constructor(
         _selectedHandles.value = current
     }
 
-    /**
-     * 模块 4.4 长按滑动多选：批量选中/取消一段连续项。
-     * 一次调用一次状态发射，DiffUtil 以 payload 批量播放勾选动画（滑动过程中连续反馈）。
-     */
-    fun setSelectionRange(handles: List<Int>, select: Boolean) {
-        if (handles.isEmpty()) return
-        val current = _selectedHandles.value.toMutableSet()
-        if (select) current.addAll(handles) else current.removeAll(handles.toSet())
-        _selectedHandles.value = current
+    /** One snapshot per crossed tile, including restoration of previously selected handles. */
+    fun setDragSelection(handles: Set<Int>) {
+        _selectedHandles.value = handles
     }
 
     fun selectAllFiltered() {
@@ -1726,6 +1887,39 @@ class TransferViewModel @Inject constructor(
     /**
      * 批量下载
      */
+    internal val currentRecipe get() = transferManager.currentRecipe
+
+    internal fun canDownloadJpeg() = _activeAlbum.value != AlbumSource.LOCAL &&
+        selectedCameraFiles().all { it.canMakeJpeg() }
+
+    internal fun downloadJpeg(choice: DownloadChoice): Boolean {
+        if (!transferManager.hasActiveSession()) {
+            showMessage("相机未连接，无法下载")
+            return false
+        }
+        val marked = _activeAlbum.value == AlbumSource.MARKED
+        val selected = selectedCameraFiles().filterNot {
+            marked && _skipDownloadedInMarks.value && it.handle in _downloadedHandles.value
+        }
+        if (selected.isEmpty()) {
+            showMessage("没有待下载的照片")
+            return false
+        }
+        val files = shareSources(selected, _photoList.value)
+        if (!transferManager.enqueueJpeg(files, choice)) return false
+        if (marked) pendingClearCandidates = selected.mapTo(mutableSetOf()) { it.handle }
+        showMessage("已加入队列 · ${files.size} 张 JPEG")
+        return true
+    }
+
+    internal fun previewJpegs(): Map<Int, CameraFile> {
+        val all = _photoList.value
+        val index = all.associateBy { it.handle }
+        return RawJpegPairing.plan(all).jpegOfRaw.mapNotNull { (raw, jpg) ->
+            index[jpg]?.let { raw to it }
+        }.toMap()
+    }
+
     fun downloadSelected(files: List<CameraFile>) {
         enqueuePairs(files)
         _message.value = "已加入队列: ${files.size} 个文件"
@@ -1785,7 +1979,9 @@ class TransferViewModel @Inject constructor(
     }
 
     /** @return 是否真的发起了删除（false = 前置校验没过，调用方应保留选中） */
-    fun deleteSelected(): Boolean {
+    fun cardDeletionTargets() = expandForDelete(selectedCameraFiles())
+
+    fun deleteSelected(confirmed: List<CameraFile>? = null): Boolean {
         // F1：已标记栏的删除目标取「标记 ∩ 相机列表」，不落到本地相册
         val selected = selectedCameraFiles()
         if (selected.isEmpty()) {
@@ -1793,6 +1989,7 @@ class TransferViewModel @Inject constructor(
             return false
         }
         if (_activeAlbum.value == AlbumSource.LOCAL) {
+            if (confirmed != null) return false
             deleteLocalSelected(selected)
             return true
         }
@@ -1805,20 +2002,18 @@ class TransferViewModel @Inject constructor(
         // "删了却在卡里还剩一张"的半吊子结果 —— 用户以为删干净了，下次连上又看到它。
         // 删除目标必须把成对的两种格式都带上；未开启成对显示时行为不变。
         val targets = expandForDelete(selected)
+        if (confirmed != targets) {
+            _message.value = "待删除文件已变化，请重新选择"
+            return false
+        }
         viewModelScope.launch {
-            val deleted = transferManager.deleteFiles(targets)
-            if (deleted.isEmpty()) {
-                _message.value = "删除失败，相机可能不支持该操作"
-                return@launch
-            }
-            val deletedSet = deleted.toSet()
-            _photoList.value = _photoList.value.filterNot { it.handle in deletedSet }
-            _thumbnails.value = _thumbnails.value - deletedSet
-            hdThumbDone.removeAll(deletedSet)
-            _selectedHandles.value = _selectedHandles.value - deletedSet
-            // F1 AC-6：相机端文件已删，对应标记即时失效清理，避免「已标记」栏出现残影
-            photoMarkRepository.unmark(selected.filter { it.handle in deletedSet })
-            _message.value = "已从相机删除 ${deleted.size} 个文件"
+            val result = transferManager.deleteFiles(targets)
+            val deleted = result.deleted.toSet()
+            if (deleted.isNotEmpty()) photoMarkRepository.unmark(targets.filter { it.handle in deleted })
+            _message.value = listOfNotNull(
+                if (deleted.isNotEmpty()) "已从相机删除 " + deleted.size + " 个文件" else null,
+                result.failure
+            ).joinToString(" · ")
         }
         return true
     }

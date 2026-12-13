@@ -22,7 +22,7 @@ android {
         applicationId = "com.nikonlink.app"
         minSdk = 29 // Android 10 - PRD requirement: BLE 5.0 full support
         targetSdk = 35
-        versionCode = 41
+        versionCode = 49
         versionName = "3.5.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -62,7 +62,7 @@ android {
         create("preview") {
             initWith(getByName("debug"))
             isDebuggable = false
-            versionNameSuffix = "-preview.20261212.3"
+            versionNameSuffix = "-preview.20261213.8"
             matchingFallbacks += "release"
         }
     }

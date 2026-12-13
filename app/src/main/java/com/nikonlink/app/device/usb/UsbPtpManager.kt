@@ -12,6 +12,9 @@ import com.nikonlink.app.device.ptp.MtpObjectPropListParser
 import com.nikonlink.app.device.ptp.MtpObjectProps
 import com.nikonlink.app.device.ptp.PtpConstants
 import com.nikonlink.app.shared.common.AppEventLogger
+import com.nikonlink.app.shared.common.UsbDiagnostics.Action as UsbAction
+import com.nikonlink.app.shared.common.UsbDiagnostics.Stage as UsbStage
+import com.nikonlink.app.shared.common.UsbDiagnostics.Source as UsbSource
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
@@ -46,6 +49,18 @@ class UsbPtpManager @Inject constructor(
         private const val TAG = "UsbPtp"
         private const val ACTION_USB_PERMISSION = "com.nikonlink.app.USB_PERMISSION"
         private const val BULK_TIMEOUT_MS = 5000
+        // Local sentinel only; not an error response returned by the body.
+        internal const val NOT_SUBMITTED = -2
+        private fun traceEvenIfFast(op: Int): Boolean = when (op) {
+            PtpConstants.OP_NIKON_UPDATE_LOCATION, PtpConstants.OP_NIKON_CHANGE_AF_AREA,
+            PtpConstants.OP_NIKON_AF_DRIVE, PtpConstants.OP_NIKON_AF_DRIVE_CANCEL,
+            PtpConstants.OP_INITIATE_CAPTURE, PtpConstants.OP_INITIATE_OPEN_CAPTURE,
+            PtpConstants.OP_NIKON_INITIATE_CAPTURE_REC_IN_MEDIA,
+            PtpConstants.OP_NIKON_INITIATE_CAPTURE_REC_IN_SDRAM,
+            PtpConstants.OP_NIKON_AF_CAPTURE_SDRAM -> true
+            else -> false
+        }
+
 
         /**
          * FR-28④：拆链路前那次 CloseSession 的超时。故意远小于正常事务超时 ——
@@ -93,6 +108,8 @@ class UsbPtpManager @Inject constructor(
          * 容器边界由事务层重组，不依赖一次读取拿到完整消息。
          */
         private const val READ_CHUNK_SIZE = 16 * 1024
+        // Only use wider reads for complete payload spans after the PTP length is validated.
+        private const val STREAM_READ_SIZE = 64 * 1024
         private const val WRITE_CHUNK_SIZE = 16 * 1024
 
         private const val EVENT_POLL_INTERVAL_MS = 200L
@@ -108,6 +125,17 @@ class UsbPtpManager @Inject constructor(
 
     private val transactionId = AtomicInteger(0)
     private val commandMutex = Mutex()
+    // All executeTransactOnce callers hold commandMutex. Never return either scratch buffer.
+    private val readScratch = ByteArray(READ_CHUNK_SIZE)
+    private val streamScratch = ByteArray(STREAM_READ_SIZE)
+    private class TxMeasurements(val acquired: Long) {
+        var stage = UsbStage.BEGIN
+        var firstMs = -1L
+        var bytes = 0L
+        var reads = 0
+        var sinkNanos = 0L
+    }
+    internal val frameBudget = UsbFrameBudget()
 
     /**
      * RC-13 链路观测：最近一次命令尝试/成功时间戳。
@@ -120,7 +148,11 @@ class UsbPtpManager @Inject constructor(
     private var scope: CoroutineScope? = null
     private var eventPollJob: Job? = null
     private var keepAliveJob: Job? = null
-    private var started = false
+    @Volatile private var started = false
+    // MainActivity can receive the launch before ConnectionService creates its scope.
+    // Keep only an in-memory routing hint, never a grant or an Activity/Intent.
+    private data class AttachHint(val address: String, val vendor: Int, val product: Int)
+    private var startupTarget: AttachHint? = null
 
     private val _usbState = MutableStateFlow(UsbConnectionState.DISCONNECTED)
     val usbState: StateFlow<UsbConnectionState> = _usbState.asStateFlow()
@@ -171,6 +203,72 @@ class UsbPtpManager @Inject constructor(
     private val connectionMutex = Mutex()
     @Volatile private var connectionGeneration = 0
     @Volatile private var activeDeviceName: String? = null
+    @Volatile private var recoveringDeviceName: String? = null
+    internal val recoveringMonitor: Boolean get() = recoveringDeviceName != null
+    // Confined to commandMutex: don't queue slow property reads in front of DeviceReady.
+    private var failedFrameSession = -1
+    private var failedFrameAt = 0L
+    // This in-process ordinal changes on a different bus address or a real DETACHED,
+    // but not for PTP retry on an unchanged device. Never emit the system path.
+    @Volatile private var observedDevice: String? = null
+    @Volatile private var enumeration = 0
+    private val timing = UsbStartupTrace { stage, ms, delta, attempt ->
+        eventLogger.event("usb_timing", "stage" to stage, "ms" to ms, "delta_ms" to delta,
+            "attempt" to attempt, "enum_id" to enumeration, "session" to sessionGeneration)
+    }
+    private val focusClock = UsbFocusClock()
+    internal fun trace(action: UsbAction, source: UsbSource, granted: Boolean? = null, matched: Boolean? = null) {
+        eventLogger.usbDiagnostics.observe(action, source, enumeration, sessionGeneration,
+            granted, permissionDeviceName != null, matched)
+    }
+
+    private fun checkGrant(device: UsbDevice, source: UsbSource): Boolean =
+        usbManager.hasPermission(device).also { trace(UsbAction.CHECK, source, granted = it) }
+
+    internal val isZ6II get() = CameraModelCatalog.model(deviceInfo.value?.cameraModel) ==
+        com.nikonlink.app.device.model.CameraModel.Z6II
+
+    internal fun isoSample(property: Int, auto: Int?, setting: Int?, candidate: Int?) {
+        // Memory-only snapshot fields, no raw property dump, EXIF or identifier.
+        eventLogger.usbDiagnostics.metric("usb_iso", arrayOf(
+            "session" to sessionGeneration, "iso_prop" to property,
+            "iso_auto" to (auto ?: -1), "iso_set" to (setting ?: -1),
+            "iso_candidate" to (candidate ?: -1),
+        ))
+    }
+
+    internal val isFocusing get() = focusClock.active
+    internal val warmingUp get() = timing.warming
+    internal fun holdFocus(pressed: Boolean) = focusClock.hold(pressed)
+    internal fun focusFeedback(drive: Int) = focusClock.feedback(drive)
+    internal fun startupStage(stage: String, session: Int) {
+        if (session == sessionGeneration) timing.mark(stage)
+    }
+    private var monitorEntry: Pair<Int, Long>? = null
+
+    internal fun monitorEntered() {
+        if (!isConnected()) return
+        monitorEntry = sessionGeneration to android.os.SystemClock.elapsedRealtime()
+        eventLogger.event("usb_return", "session" to sessionGeneration, "preview" to previewActive)
+    }
+
+    internal fun decodedFrame(visible: Boolean) {
+        if (previewActive && isConnected()) {
+            frameBudget.decoded(visible)
+            timing.frame(frameBudget.interval, visible)
+            if (visible) monitorEntry?.let { (session, enter) ->
+                monitorEntry = null
+                if (session == sessionGeneration) eventLogger.event("usb_return", "session" to session,
+                    "stage" to "first_decoded", "ms" to android.os.SystemClock.elapsedRealtime() - enter)
+            }
+        }
+    }
+    private var identityJob: Job? = null
+
+    @Volatile internal var handedOff = false
+        private set
+    @Volatile private var grantProbe: Job? = null
+    @Volatile private var probeDeviceName: String? = null
     @Volatile private var permissionDeviceName: String? = null
 
     private val _deviceInfo = MutableStateFlow<UsbCameraInfo?>(null)
@@ -186,6 +284,7 @@ class UsbPtpManager @Inject constructor(
                 UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
                     val device = intent.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE)
                     if (device != null && UsbPtpProtocol.isNikonCamera(device.vendorId, device.productId)) {
+                        trace(UsbAction.ATTACH, UsbSource.BROADCAST, matched = device.deviceName == observedDevice)
                         Timber.tag(TAG).i("Nikon camera attached: ${device.deviceName}")
                         // v2.6 FR-27：attach/detach 只进 Timber，导出日志里一行都没有。
                         // 而本次真机日志最需要回答的就是"这台设备到底在总线上反复插断，
@@ -195,17 +294,26 @@ class UsbPtpManager @Inject constructor(
                         )
                         // FR-27：物理重插 = 用户按指引做了一次动作，退避计数归零重来
                         reconnectRound = 0
-                        requestPermissionAndConnect(device)
+                        // A USB re-enumeration isn't consent to reclaim a deliberately released body.
+                        requestPermissionAndConnect(device, source = UsbSource.BROADCAST)
                     }
                 }
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> {
                     val detached = intent.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE)
-                    if (detached == null ||
-                        (detached.deviceName != activeDeviceName && detached.deviceName != permissionDeviceName)
-                    ) return
+                    // A local stream failure can clear ownership before Android sends DETACHED.
+                    // Record that broadcast without tearing down a newer session or re-claiming USB.
+                    if (detached == null) return
+                    val owned = detached.deviceName == activeDeviceName ||
+                        detached.deviceName == permissionDeviceName || detached.deviceName == probeDeviceName ||
+                        detached.deviceName == recoveringDeviceName
+                    val observed = detached.deviceName == observedDevice
+                    if (observed || owned) trace(UsbAction.DETACH, UsbSource.BROADCAST, matched = observed)
+                    if (!owned) return
                     Timber.tag(TAG).w("USB 相机已拔出")
+                    if (observedDevice == detached.deviceName) observedDevice = null
                     eventLogger.event(
-                        "usb_detach",
+                        "usb_detach", "enum_id" to enumeration, "session" to sessionGeneration,
+                        "preview" to previewActive, "pending" to (permissionDeviceName != null),
                         "vid" to detached.vendorId, "pid" to detached.productId,
                         "is_camera" to UsbPtpProtocol.isNikonCamera(
                             detached.vendorId, detached.productId),
@@ -226,14 +334,19 @@ class UsbPtpManager @Inject constructor(
                 ACTION_USB_PERMISSION -> {
                     val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
                     val device = intent.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE)
+                    trace(UsbAction.PERMISSION_RESULT, UsbSource.CALLBACK, granted,
+                        device != null && device.deviceName == permissionDeviceName && started)
                     if (device == null || permissionDeviceName == null ||
                         device.deviceName != permissionDeviceName || !started
                     ) return
                     permissionDeviceName = null
-                    if (granted) {
+                    probeDeviceName = device.deviceName
+                    if (granted && checkGrant(device, UsbSource.CALLBACK)) {
+                        timing.mark("grant_result_yes")
                         Timber.tag(TAG).i("USB permission granted")
                         openConnection(device)
                     } else {
+                        timing.mark("grant_result_no")
                         Timber.tag(TAG).w("USB permission denied")
                         // 模块 6：无权限 ≠ 未检测到相机，单独提示
                         _usbErrorMessage.value =
@@ -246,6 +359,7 @@ class UsbPtpManager @Inject constructor(
         }
     }
 
+    @Synchronized
     fun start(scope: CoroutineScope) {
         if (started) {
             this.scope = scope
@@ -254,8 +368,13 @@ class UsbPtpManager @Inject constructor(
         started = true
         this.scope = scope
         registerReceivers()
-        // 检查是否已有相机连接
-        checkExistingDevice()
+        val requested = startupTarget
+        startupTarget = null
+        val current = requested?.let { hint ->
+            usbManager.deviceList[hint.address]?.takeIf { it.vendorId == hint.vendor && it.productId == hint.product }
+        }
+        if (current != null) requestPermissionAndConnect(current, source = UsbSource.STARTUP)
+        else checkExistingDevice(source = UsbSource.STARTUP)
         Timber.tag(TAG).i("UsbPtpManager started")
     }
 
@@ -270,9 +389,42 @@ class UsbPtpManager @Inject constructor(
         scope = null
     }
 
-    /**
-     * 检查是否已有尼康相机通过 USB 连接
-     */
+    /** A default-handler launch can arrive before the broadcast, or after a grant
+     * probe. Match EXTRA_DEVICE against the current bus instead of accidentally
+     * opening whichever Nikon appears first. The Intent itself never grants access. */
+    @Synchronized
+    internal fun onActivityAttach(intent: Intent, source: UsbSource): Boolean {
+        if (intent.action != UsbManager.ACTION_USB_DEVICE_ATTACHED || apConnection.engaged) return false
+        val requested = runCatching { intent.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE) }
+            .getOrElse { trace(UsbAction.ATTACH_TARGET, source, matched = false); return false }
+        val devices = usbManager.deviceList
+        val camera = if (requested == null) {
+            devices.values.singleOrNull { UsbPtpProtocol.isNikonCamera(it.vendorId, it.productId) }
+        } else devices[requested.deviceName]?.takeIf {
+            UsbPtpProtocol.isNikonCamera(it.vendorId, it.productId) &&
+                it.vendorId == requested.vendorId && it.productId == requested.productId
+        }
+        trace(UsbAction.ATTACH_TARGET, source, matched = camera != null)
+        if (camera == null || handedOff) return false
+        // Log the permission at Activity entry even if a concurrent broadcast already opened it.
+        val granted = checkGrant(camera, source)
+        if (!started) {
+            startupTarget = AttachHint(camera.deviceName, camera.vendorId, camera.productId)
+        } else requestPermissionAndConnect(camera, source = source, activityGranted = granted)
+        return true
+    }
+
+    /** A chooser may return to an existing Activity without delivering a new Intent.
+     * Reconcile an outstanding probe only. No grant dialog or timer here. */
+    internal fun onActivityResumed() {
+        val name = probeDeviceName ?: return
+        if (!started || handedOff || apConnection.engaged || isConnected()) return
+        val present = usbManager.deviceList[name] ?: return
+        if (UsbPtpProtocol.isNikonCamera(present.vendorId, present.productId)) {
+            requestPermissionAndConnect(present, source = UsbSource.ACTIVITY_RESUME)
+        }
+    }
+
     /**
      * 检查是否已有尼康相机通过 USB 连接。
      *
@@ -282,19 +434,25 @@ class UsbPtpManager @Inject constructor(
      *   结果 WiFi 连接页面上也会跳出 USB 专属文案（v1.3.0 反馈问题 1）。
      *   只有用户**主动点了 USB 的连接按钮**（[DashboardViewModel.connectUsb]）才传 true。
      */
-    fun checkExistingDevice(notifyWhenAbsent: Boolean = false) {
+    internal fun checkExistingDevice(
+        notifyWhenAbsent: Boolean = false,
+        source: UsbSource = if (notifyWhenAbsent) UsbSource.DEVICE_BUTTON else UsbSource.DISCOVERY,
+    ) {
         if (apConnection.engaged) {
             if (notifyWhenAbsent) _usbErrorMessage.value = "AP 链路使用中，请先显式断开 AP，再连接 USB"
             return
         }
+        val search = System.nanoTime()
         val deviceList = usbManager.deviceList
         for ((_, device) in deviceList) {
             if (UsbPtpProtocol.isNikonCamera(device.vendorId, device.productId)) {
                 Timber.tag(TAG).i("Found existing Nikon camera: VID=0x${device.vendorId.toString(16)} PID=0x${device.productId.toString(16)}")
-                requestPermissionAndConnect(device)
+                requestPermissionAndConnect(device, source = source, explicit = notifyWhenAbsent,
+                    enumerationMs = (System.nanoTime() - search) / 1_000_000L)
                 return
             }
         }
+        trace(UsbAction.NO_DEVICE, source)
         Timber.tag(TAG).d("No Nikon camera found on USB bus (notify=$notifyWhenAbsent)")
         if (!notifyWhenAbsent) return
         // 用户主动连接 USB 但总线上没有相机：给出明确终态，否则 UI 会停在「正在建立 USB 通道...」
@@ -319,23 +477,92 @@ class UsbPtpManager @Inject constructor(
      * 请求 USB 权限并连接
      */
     @Synchronized
-    private fun requestPermissionAndConnect(device: UsbDevice) {
+    private fun requestPermissionAndConnect(
+        device: UsbDevice, source: UsbSource, explicit: Boolean = false, enumerationMs: Long = 0L,
+        activityGranted: Boolean = false,
+    ) {
         if (!started) return
         if (apConnection.engaged) return
+        // An old DETACHED can be delivered after the replacement has enumerated.
+        // Retire stale ownership before a new grant probe, not after it has already started.
+        val oldDevice = activeDeviceName
+        if (oldDevice != null && oldDevice != device.deviceName) {
+            val present = usbManager.deviceList
+            if (oldDevice in present || device.deviceName !in present) return
+            disconnect()
+            reconnectRound = 0
+        }
         if (activeDeviceName == device.deviceName &&
             (connectJob?.isActive == true || isConnected())
         ) return
-        if (usbManager.hasPermission(device)) {
+        if (explicit) {
+            handedOff = false
+            reconnectRound = 0
+        } else if (handedOff || (!activityGranted && reconnectJob?.isActive == true) ||
+            (reconnectRound >= RECONNECT_ROUNDS_MAX && activeDeviceName == device.deviceName)) return
+
+        // A missed DETACH must not let a previous chooser or grant probe block a new device.
+        if (permissionDeviceName != null && permissionDeviceName != device.deviceName) {
+            if (permissionDeviceName?.let { usbManager.deviceList.containsKey(it) } == true) return
+            permissionDeviceName = null
+        }
+        if (observedDevice != device.deviceName) {
+            observedDevice = device.deviceName
+            enumeration++
+            trace(UsbAction.ENUMERATED, source)
+        }
+        val newProbe = probeDeviceName != device.deviceName
+        if (newProbe) {
+            timing.reset()
+            grantProbe?.cancel()
+            grantProbe = null
+            probeDeviceName = device.deviceName
+        }
+        val granted = checkGrant(device, source)
+        timing.detected(granted, enumerationMs)
+        val decision = UsbPermissionPolicy.decide(granted, explicit,
+            permissionDeviceName != null, handedOff)
+        if (decision == UsbPermissionPolicy.IGNORE) return
+        if (decision == UsbPermissionPolicy.WAIT_FOR_SYSTEM) {
+            if (grantProbe?.isActive == true ||
+                (!newProbe && _usbState.value == UsbConnectionState.PERMISSION_DENIED)) return
+            eventLogger.event("usb_permission", "action" to "wait_for_system")
+            // The attach broadcast can arrive before Android grants the selected handler.
+            val generation = sessionGeneration
+            grantProbe = scope?.launch(Dispatchers.IO) {
+                // Catch a system picker grant on the next few UI frames, back off thereafter.
+                val delays = longArrayOf(40, 80, 130, 250, 250, 250, 400, 500, 500, 600)
+                for ((index, wait) in delays.withIndex()) {
+                    delay(wait)
+                    if (generation != sessionGeneration || !started || handedOff ||
+                        probeDeviceName != device.deviceName) return@launch
+                    val present = usbManager.deviceList[device.deviceName] ?: return@launch
+                    if (checkGrant(present, UsbSource.GRANT_PROBE)) {
+                        requestPermissionAndConnect(present, source = UsbSource.GRANT_PROBE)
+                        return@launch
+                    }
+                    // Show a manual recovery path after 0.5 s, not after the entire 3 s
+                    // probe. Continue listening for a late grant; never prompt by timer.
+                    if (index == 3) synchronized(this@UsbPtpManager) {
+                        if (generation == sessionGeneration && probeDeviceName == device.deviceName &&
+                            !handedOff && permissionDeviceName == null && !isConnected() &&
+                            usbManager.deviceList.containsKey(device.deviceName)) {
+                            timing.mark("grant_still_absent")
+                            _usbErrorMessage.value = "系统尚未授权本次 USB 连接，请点「授权并恢复监看」"
+                            _usbFailCode.value = "permission_required"
+                            _usbState.value = UsbConnectionState.PERMISSION_DENIED
+                        }
+                    }
+                }
+            }
+            return
+        }
+        grantProbe?.cancel()
+        eventLogger.event("usb_permission", "action" to decision.name.lowercase())
+        if (decision == UsbPermissionPolicy.OPEN) {
             openConnection(device)
         } else {
-            if (detachGraceJob?.isActive == true) {
-                _usbErrorMessage.value = "USB 设备已重新识别，请在设备页点连接确认授权"
-                _usbState.value = UsbConnectionState.PERMISSION_DENIED
-                detachGraceJob?.cancel()
-                detachGraceJob = null
-                return
-            }
-            if (permissionDeviceName == device.deviceName) return
+            timing.mark("explicit_request")
             permissionDeviceName = device.deviceName
             _usbState.value = UsbConnectionState.REQUESTING_PERMISSION
             // Fix P0-3: Android 12+ 必须用 FLAG_MUTABLE，系统才能向广播附加
@@ -346,10 +573,11 @@ class UsbPtpManager @Inject constructor(
                 0
             }
             val permissionIntent = PendingIntent.getBroadcast(
-                context, 0,
+                context, device.deviceName.hashCode(),
                 Intent(ACTION_USB_PERMISSION).setPackage(context.packageName),
                 flags
             )
+            trace(UsbAction.REQUEST, source)
             usbManager.requestPermission(device, permissionIntent)
         }
     }
@@ -367,14 +595,20 @@ class UsbPtpManager @Inject constructor(
         if (activeDeviceName == device.deviceName &&
             (connectJob?.isActive == true || isConnected())
         ) return
+        timing.detected(granted = true, enumerationMs = 0)
+        timing.mark("grant_ready")
         reconnectJob?.cancel()
         reconnectJob = null
         detachGraceJob?.cancel()
         detachGraceJob = null
         connectJob?.cancel()
         val generation = ++connectionGeneration
+        trace(UsbAction.OPENING, UsbSource.PTP)
         activeDeviceName = device.deviceName
+        if (recoveringDeviceName != device.deviceName) recoveringDeviceName = null
         permissionDeviceName = null
+        probeDeviceName = null
+        grantProbe?.cancel()
         _usbState.value = UsbConnectionState.CONNECTING
         val job = host.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
             connectionMutex.withLock {
@@ -405,6 +639,24 @@ class UsbPtpManager @Inject constructor(
         var opened: UsbDeviceConnection? = null
         var openedTransport: UsbPtpTransport? = null
         try {
+            // Permission is scoped to the enumerated address. Avoid opening a stale
+            // object if the device vanished or its grant changed while waiting.
+            val live = usbManager.deviceList[device.deviceName]
+            val matches = live != null && live.vendorId == device.vendorId && live.productId == device.productId
+            val granted = matches && checkGrant(requireNotNull(live), UsbSource.PTP)
+            ensureCurrentConnection(generation)
+            trace(UsbAction.OPEN_CHECK, UsbSource.PTP, granted, matches)
+            if (!granted) {
+                synchronized(this@UsbPtpManager) {
+                    requireCurrentConnection(generation)
+                    recoveringDeviceName = null
+                    activeDeviceName = null
+                    probeDeviceName = if (matches) device.deviceName else null
+                    _usbFailCode.value = if (matches) "permission_required" else null
+                    _usbState.value = if (matches) UsbConnectionState.PERMISSION_DENIED else UsbConnectionState.DISCONNECTED
+                }
+                return
+            }
             val connection = usbManager.openDevice(device)
             opened = connection
             ensureCurrentConnection(generation)
@@ -473,6 +725,7 @@ class UsbPtpManager @Inject constructor(
 
             // 打开 PTP 会话
             run {
+                timing.mark("open_ptp")
                 val sessionOk = openPtpSession()
                 ensureCurrentConnection(generation)
                 // v1.3.0（需求 6）：首次会话失败时做一次「残留会话恢复」再判定，
@@ -496,31 +749,7 @@ class UsbPtpManager @Inject constructor(
                 }
                 if (connected) {
                     eventLogger.event("usb_session", "ok" to true)
-                    // 相机名称以**机身自报的 Model** 为准：PID 映射表覆盖不全且存在
-                    // 一 PID 多机型，用它做显示名必然出现「名称不正确」。
-                    // 拿到 Model 即回填，拿不到就保留 PID 兜底名，行为不劣于旧版。
-                    val pidFallback = _deviceInfo.value?.cameraModel
-                    val infoResult = runCatching {
-                        getDeviceInfo()?.let { UsbPtpProtocol.parseDeviceInfoModel(it) }
-                    }
-                    val model = infoResult.getOrNull()?.takeIf { it.isNotBlank() }
-                    // 专项 v1 §4.2：USB 侧的 Model 历来只写 Timber，不进导出日志。
-                    // 2026-10-11 小米真机那份日志里设备页停在 `Nikon Camera (0x452)`，
-                    // 却没有任何一行能回答「是 GetDeviceInfo 没回来、还是解析失败、
-                    // 还是拿到了没上屏」—— 三种成因在日志里长得一模一样。
-                    // 这里只补观测，不改取名字的时序（重试属已跑通链路，本轮不动）。
-                    eventLogger.event(
-                        "usb_model",
-                        "parsed" to (model != null),
-                        "len" to (model?.length ?: -1),
-                        "chars" to CameraModelCatalog.describeRaw(model),
-                        "pid_fallback" to (pidFallback ?: "unknown"),
-                        "err" to infoResult.exceptionOrNull()?.javaClass?.simpleName
-                    )
-                    model?.let {
-                        _deviceInfo.value = _deviceInfo.value?.copy(cameraModel = it)
-                        Timber.tag(TAG).i("USB camera model from DeviceInfo: $it (pid fallback was $pidFallback)")
-                    }
+                    timing.mark("ptp_ready")
                     // 会话建立后向相机反馈，保持相机处于持续连接状态
                     val ready = sendCommand(PtpConstants.OP_NIKON_DEVICE_READY)
                     Timber.tag(TAG).d("USB DeviceReady response=${ready?.responseCode}")
@@ -529,14 +758,35 @@ class UsbPtpManager @Inject constructor(
                     synchronized(this) {
                         requireCurrentConnection(generation)
                         _usbErrorMessage.value = null
+                        recoveringDeviceName = null
                         _usbFailCode.value = null
                         // 连接成功后重置退避，下次瞬断从最短间隔开始。
                         reconnectRound = 0
+                        timing.mark("connected")
+                        trace(UsbAction.OPEN, UsbSource.PTP)
                         _usbState.value = UsbConnectionState.CONNECTED
                         startEventPolling()
                         startKeepAlive()
                     }
                     sessionOpen = true
+                    // DeviceInfo is cosmetic: don't serialize the first frame behind the model lookup.
+                    identityJob = scope?.launch(Dispatchers.IO) {
+                        while (timing.warming || isFocusing) {
+                            delay(60)
+                            if (generation != sessionGeneration || !isConnected()) return@launch
+                        }
+                        val model = runCatching {
+                            transact(PtpConstants.OP_GET_DEVICE_INFO, emptyList(), expectedSession = generation).data
+                                ?.let(UsbPtpProtocol::parseDeviceInfoModel)?.takeIf { it.isNotBlank() }
+                        }.getOrNull()
+                        synchronized(this@UsbPtpManager) {
+                            if (generation != sessionGeneration || !isConnected()) return@synchronized
+                            eventLogger.event("usb_model", "parsed" to (model != null),
+                                "len" to (model?.length ?: -1), "chars" to CameraModelCatalog.describeRaw(model),
+                                "pid_fallback" to (_deviceInfo.value?.cameraModel ?: "unknown"))
+                            if (model != null) _deviceInfo.value = _deviceInfo.value?.copy(cameraModel = model)
+                        }
+                    }
                     Timber.tag(TAG).i("✓ USB PTP connected: ${_deviceInfo.value?.cameraModel}")
                 } else {
                     eventLogger.event("usb_session", "ok" to false)
@@ -606,7 +856,7 @@ class UsbPtpManager @Inject constructor(
                     revived = true
                     Timber.tag(TAG).i("Camera returned within grace window, reconnecting")
                     eventLogger.event("usb_grace_revived")
-                    requestPermissionAndConnect(device)
+                    requestPermissionAndConnect(device, source = UsbSource.GRACE)
                     detachGraceJob = null
                     break
                 }
@@ -684,12 +934,12 @@ class UsbPtpManager @Inject constructor(
                 Timber.tag(TAG).i("USB reconnect round $round (waited ${delayMs}ms)")
                 // 先交还定时任务槽，避免 openConnection 取消正在交接的任务自身。
                 reconnectJob = null
-                if (usbManager.hasPermission(device)) {
+                if (checkGrant(device, UsbSource.RETRY)) {
                     openConnection(device)
                 } else {
                     // A timed retry must not reopen a system permission dialog.
                     if (permissionDeviceName == null) {
-                        _usbErrorMessage.value = "USB 授权已失效，请在设备页点连接重新授权"
+                        _usbErrorMessage.value = "USB 授权已失效，请点「授权并恢复监看」"
                         _usbState.value = UsbConnectionState.PERMISSION_DENIED
                     }
                     return@launch
@@ -780,6 +1030,9 @@ class UsbPtpManager @Inject constructor(
         params: List<Int> = emptyList(),
         retryOnTimeout: Boolean = false
     ): UsbPtpResponse? {
+        if (operationCode == PtpConstants.OP_NIKON_CHANGE_AF_AREA || operationCode == PtpConstants.OP_NIKON_AF_DRIVE)
+            focusClock.start()
+        if (operationCode == PtpConstants.OP_NIKON_AF_DRIVE_CANCEL) focusClock.hold(false)
         val outcome = transact(
             operationCode = operationCode,
             params = params,
@@ -816,19 +1069,22 @@ class UsbPtpManager @Inject constructor(
 
     /**
      * 发送带数据出的 USB PTP 事务（如 0x9523 位置写入）。
-     * @return 相机响应码；-1 = 链路/事务失败，没有拿到响应
+     * Location writes are optional and cannot start during preview or on another session.
+     * NOT_SUBMITTED means no packet was sent. Never retry a write after it reaches the wire.
      */
-    suspend fun sendCommandDataOut(
-        operationCode: Int,
-        params: List<Int> = emptyList(),
-        data: ByteArray
+    internal suspend fun sendCommandDataOut(
+        operationCode: Int, params: List<Int>, data: ByteArray,
+        session: Int = sessionGeneration, canBegin: () -> Boolean = { true },
     ): Int {
+        val location = operationCode == PtpConstants.OP_NIKON_UPDATE_LOCATION
+        fun admitted() = !location || (session == sessionGeneration && isConnected() &&
+            !handedOff && !previewActive && !warmingUp && !isFocusing && canBegin())
+        if (!admitted()) return NOT_SUBMITTED
         val outcome = transact(
-            operationCode = operationCode,
-            params = params,
-            dataOut = data,
-            allowRetry = false
+            operationCode = operationCode, params = params, dataOut = data, allowRetry = false,
+            admit = if (location) ::admitted else null,
         )
+        if (outcome === TransactOutcome.DEFERRED) return NOT_SUBMITTED
         return outcome.response?.responseCode ?: -1
     }
 
@@ -840,6 +1096,7 @@ class UsbPtpManager @Inject constructor(
     ) {
         companion object {
             val FAILURE = TransactOutcome(null, null, 0L)
+            val DEFERRED = TransactOutcome(null, null, 0L)
         }
     }
 
@@ -867,38 +1124,110 @@ class UsbPtpManager @Inject constructor(
         sink: java.io.OutputStream? = null,
         onProgress: ((Long, Long) -> Unit)? = null,
         timeoutMs: Int = BULK_TIMEOUT_MS,
-        allowRetry: Boolean = false
+        allowRetry: Boolean = false,
+        expectedSession: Int? = null,
+        admit: (() -> Boolean)? = null,
+        onSpan: ((Long, Long) -> Unit)? = null,
+        enqueuedSession: Int = sessionGeneration,
     ): TransactOutcome = withContext(Dispatchers.IO) {
-        commandMutex.withLock {
-            // 外部流无法回滚，重发会把已写出的前缀追加两遍。
-            val maxAttempts = if (allowRetry && sink == null) 2 else 1
-            repeat(maxAttempts) { attempt ->
-                currentCoroutineContext().ensureActive()
-                if (attempt > 0) {
-                    Timber.tag(TAG).w("transact retry op=0x${operationCode.toString(16)} attempt=$attempt")
-                    clearHaltBothEndpoints()
-                    delay(150)
-                }
+        val frame = operationCode == PtpConstants.OP_NIKON_GET_LIVE_VIEW_IMAGE
+        val chunk = operationCode == PtpConstants.OP_GET_PARTIAL_OBJECT
+        val catalog = operationCode == PtpConstants.OP_GET_OBJECT_INFO ||
+            operationCode == PtpConstants.OP_GET_OBJECT_HANDLES || operationCode == PtpConstants.OP_GET_STORAGE_IDS ||
+            operationCode == PtpConstants.OP_GET_STORAGE_INFO || operationCode == PtpConstants.OP_MTP_GET_OBJECT_PROP_LIST
+        val propertyRead = operationCode == PtpConstants.OP_GET_DEVICE_PROP_VALUE ||
+            operationCode == PtpConstants.OP_GET_DEVICE_PROP_DESC
+        val albumRead = catalog || operationCode == PtpConstants.OP_GET_THUMBNAIL ||
+            operationCode == PtpConstants.OP_NIKON_GET_LARGE_THUMB
+        val background = chunk || albumRead || propertyRead || operationCode == PtpConstants.OP_GET_DEVICE_INFO
+        fun now() = System.nanoTime() / 1_000_000L
+        val arrived = now()
+        if (frame) frameBudget.queued()
+        try {
+            // Never delay with the bulk pair locked. Bound this wait for long exposures.
+            if (background && previewActive) {
+                val limit = if (chunk) frameBudget.interval.coerceAtMost(50L) else 18L
+                while (previewActive && frameBudget.shouldYield(now(), chunk) && now() - arrived < limit) delay(2)
+            }
+            val queued = now()
+            commandMutex.withLock {
+                // The user can start LV, disable sharing or reconnect while this caller is queued.
+                // Do not consume a tx id, report a fake timeout, or send stale data in that case.
+                if (admit != null && !admit()) return@withContext TransactOutcome.DEFERRED
+                if (enqueuedSession != sessionGeneration) return@withContext TransactOutcome.FAILURE
+                // A failed LV read needs a fast readiness probe. A queued 0x1015 can
+                // otherwise hold the bulk pair 5s each (reports 2296/2297).
+                if (propertyRead && failedFrameSession == enqueuedSession &&
+                    now() - failedFrameAt < 2_000L) return@withContext TransactOutcome.DEFERRED
+                val acquired = now()
+                if (frame) frameBudget.acquired(acquired)
+                val measure = if (albumRead || propertyRead || (previewActive && (frame || chunk)) ||
+                    operationCode == PtpConstants.OP_NIKON_UPDATE_LOCATION ||
+                    operationCode == PtpConstants.OP_NIKON_DEVICE_READY) TxMeasurements(acquired) else null
+                val diagnostic = eventLogger.usbDiagnostics
+                val span = diagnostic.begin(sessionGeneration, operationCode, acquired - queued)
+                var code = -1
+                var attempts = 0
                 try {
-                    if (operationCode == PtpConstants.OP_GET_DEVICE_PROP_VALUE ||
-                        operationCode == PtpConstants.OP_GET_DEVICE_PROP_DESC) {
-                        // Mode watch and option sheets can disappear mid-read. Finish
-                        // this small response before releasing the shared endpoint.
-                        return@withContext withContext(NonCancellable) {
-                            executeTransactOnce(operationCode, params, dataOut, sink, onProgress, timeoutMs)
+                    if (expectedSession != null && (expectedSession != sessionGeneration || !isConnected()))
+                        return@withContext TransactOutcome.FAILURE
+                    // 外部流无法回滚，重发会把已写出的前缀追加两遍。
+                    // A failed metadata read can wait for the next poll, not hold the endpoint 150 ms.
+                    val maxAttempts = if (allowRetry && sink == null && !(background && previewActive)) 2 else 1
+                    repeat(maxAttempts) { attempt ->
+                        currentCoroutineContext().ensureActive()
+                        if (attempt > 0) {
+                            Timber.tag(TAG).w("transact retry op=0x${operationCode.toString(16)} attempt=$attempt")
+                            clearHaltBothEndpoints()
+                            delay(150)
+                        }
+                        currentCoroutineContext().ensureActive()
+                        if (enqueuedSession != sessionGeneration) return@withContext TransactOutcome.FAILURE
+                        attempts++
+                        try {
+                            if (operationCode == PtpConstants.OP_DELETE_OBJECT ||
+                                operationCode == PtpConstants.OP_NIKON_UPDATE_LOCATION ||
+                                propertyRead || albumRead || operationCode == PtpConstants.OP_GET_DEVICE_INFO ||
+                                (chunk && (previewActive || sink == null) &&
+                                    (params.getOrNull(2) ?: 0) in 1..(512 * 1024))) {
+                                // Stop unsent requests immediately. Once a catalog command is
+                                // on the wire, read through its matching RESPONSE under the
+                                // same lock even if its page was hidden. Never retry on cancel.
+                                return@withContext withContext(NonCancellable) {
+                                    executeTransactOnce(operationCode, params, dataOut, sink, onProgress, timeoutMs, measure)
+                                }.also { code = it.response?.responseCode ?: -1 }
+                            }
+                            return@withContext executeTransactOnce(
+                                operationCode, params, dataOut, sink, onProgress, timeoutMs, measure
+                            ).also { code = it.response?.responseCode ?: -1 }
+                        } catch (e: TransactException) {
+                            Timber.tag(TAG).w("transact fail op=0x${operationCode.toString(16)}: ${e.message}")
+                            // FR-28：失败原因此前只进 Timber，导出日志里看不到。留最后一次的原始原因，
+                            // 让 usb_ptp 能区分"写没送出去"与"送出去了没人答"。
+                            lastTransactError = e.message
                         }
                     }
-                    return@withContext executeTransactOnce(
-                        operationCode, params, dataOut, sink, onProgress, timeoutMs
-                    )
-                } catch (e: TransactException) {
-                    Timber.tag(TAG).w("transact fail op=0x${operationCode.toString(16)}: ${e.message}")
-                    // FR-28：失败原因此前只进 Timber，导出日志里看不到。留最后一次的原始原因，
-                    // 让 usb_ptp 能区分"写没送出去"与"送出去了没人答"。
-                    lastTransactError = e.message
+                    TransactOutcome.FAILURE
+                } finally {
+                    val held = now() - acquired
+                    if (frame) {
+                        failedFrameSession = if (code < 0 && attempts > 0) enqueuedSession else -1
+                        failedFrameAt = now()
+                    } else if (operationCode == PtpConstants.OP_NIKON_DEVICE_READY && code >= 0) {
+                        failedFrameSession = -1
+                    }
+                    if (albumRead && code >= 0 && !currentCoroutineContext().isActive)
+                        trace(UsbAction.DRAINED, UsbSource.PTP)
+                    diagnostic.end(span, held, code, attempts, traceEvenIfFast(operationCode), measure?.stage)
+                    onSpan?.invoke(acquired, held)
+                    if (previewActive) frameBudget.record(frame, chunk, acquired - queued, held,
+                        catalog, if (background) queued - arrived else 0L,
+                        measure?.bytes ?: 0L, measure?.firstMs ?: -1L, measure?.reads ?: 0,
+                        (measure?.sinkNanos ?: 0L) / 1000L)
                 }
             }
-            TransactOutcome.FAILURE
+        } finally {
+            if (frame) frameBudget.done()
         }
     }
 
@@ -909,7 +1238,8 @@ class UsbPtpManager @Inject constructor(
         dataOut: ByteArray?,
         sink: java.io.OutputStream?,
         onProgress: ((Long, Long) -> Unit)?,
-        timeoutMs: Int
+        timeoutMs: Int,
+        measure: TxMeasurements? = null,
     ): TransactOutcome {
         val transactionContext = currentCoroutineContext()
         transactionContext.ensureActive()
@@ -928,6 +1258,7 @@ class UsbPtpManager @Inject constructor(
         // ---- 命令阶段（+ 可选数据出阶段）----
         val strictWrite = connFlags.isEnabled(com.nikonlink.app.device.connect.ConnFlags.USB_WRITE_STRICT)
         val command = UsbPtpProtocol.buildCommandContainer(txId, operationCode, params)
+        measure?.stage = UsbStage.COMMAND_OUT
         val wroteCmd = writeBulkFully(conn, out, command, timeoutMs)
         if (usbWriteFailed(wroteCmd, command.size, strictWrite)) {
             throw TransactException("bulk out op=0x${operationCode.toString(16)} wrote=$wroteCmd/${command.size}")
@@ -935,6 +1266,7 @@ class UsbPtpManager @Inject constructor(
         if (dataOut != null) {
             transactionContext.ensureActive()
             val dataContainer = UsbPtpProtocol.buildDataContainer(txId, operationCode, dataOut)
+            measure?.stage = UsbStage.DATA_OUT
             val wroteData = writeBulkFully(conn, out, dataContainer, timeoutMs)
             if (usbWriteFailed(wroteData, dataContainer.size, strictWrite)) {
                 throw TransactException(
@@ -943,18 +1275,26 @@ class UsbPtpManager @Inject constructor(
             }
         }
 
+        measure?.stage = UsbStage.RESPONSE
         // ---- 数据入/响应阶段：流式容器重组 ----
         var pending = ByteArray(0)          // 尚未组成完整容器的字节流尾巴
         val accumulator = if (sink == null) java.io.ByteArrayOutputStream() else null
         var receivedBytes = 0L
         var response: UsbPtpResponse? = null
-        val chunk = ByteArray(READ_CHUNK_SIZE)
+        var chunk = readScratch
         var idleReads = 0
         var lastReadAt = System.nanoTime()
 
-        fun readChunk(): Int {
+        fun readChunk(remaining: Long = 0L): Int {
+            chunk = if (remaining >= STREAM_READ_SIZE && sink != null &&
+                operationCode == PtpConstants.OP_GET_PARTIAL_OBJECT) streamScratch else readScratch
             transactionContext.ensureActive()
             val read = conn.bulkTransfer(inp, chunk, chunk.size, timeoutMs)
+            if (measure != null) {
+                measure.reads++
+                if (read > 0 && measure.firstMs < 0)
+                    measure.firstMs = System.nanoTime() / 1_000_000L - measure.acquired
+            }
             transactionContext.ensureActive()
             if (read < 0) throw TransactException("USB 读取失败或超时")
             if (read == 0) {
@@ -977,8 +1317,12 @@ class UsbPtpManager @Inject constructor(
         fun emitPayload(buffer: ByteArray, offset: Int, length: Int) {
             transactionContext.ensureActive()
             if (length <= 0) return
-            if (sink != null) sink.write(buffer, offset, length)
-            else accumulator!!.write(buffer, offset, length)
+            if (sink != null) {
+                val start = if (measure != null) System.nanoTime() else 0L
+                sink.write(buffer, offset, length)
+                if (measure != null) measure.sinkNanos += System.nanoTime() - start
+            } else accumulator!!.write(buffer, offset, length)
+            if (measure != null) measure.bytes += length
             receivedBytes += length
             onProgress?.invoke(receivedBytes, 0L)
         }
@@ -1028,7 +1372,7 @@ class UsbPtpManager @Inject constructor(
                     var consumed = pending.size.toLong()
                     pending = ByteArray(0)
                     while (consumed < header.length) {
-                        val read = readChunk()
+                        val read = readChunk(header.length - consumed)
                         if (read == 0) continue
                         val take = minOf(read.toLong(), header.length - consumed).toInt()
                         emitPayload(chunk, 0, take)
@@ -1146,7 +1490,8 @@ class UsbPtpManager @Inject constructor(
         formatCode: Int = 0,       // 0 = 全部格式
         propCode: Int = -1,        // 0xFFFFFFFF = 全部属性
         groupCode: Int = 0,
-        depth: Int = -1            // 0xFFFFFFFF = 全部层级
+        depth: Int = -1,           // 0xFFFFFFFF = 全部层级
+        allowCounted: Boolean = false
     ): List<MtpObjectProps>? {
         val data = sendCommandWithData(
             PtpConstants.OP_MTP_GET_OBJECT_PROP_LIST,
@@ -1160,7 +1505,8 @@ class UsbPtpManager @Inject constructor(
             Timber.tag(TAG).i("MTP 0x9805 empty payload -> fallback to per-object GetObjectInfo")
             return null
         }
-        val parsed = MtpObjectPropListParser.parse(data)
+        val parsed = if (allowCounted) MtpObjectPropListParser.parseUsb(data)
+            else MtpObjectPropListParser.parse(data)
         if (parsed == null) {
             Timber.tag(TAG).w("MTP 0x9805 payload unparsable (${data.size}B) -> fallback")
             return null
@@ -1322,6 +1668,35 @@ class UsbPtpManager @Inject constructor(
         return response.isOk || response.responseCode == PtpConstants.RESPONSE_DEVICE_BUSY
     }
 
+    /** Only a failed frame transaction AND failed DeviceReady can invalidate this generation.
+     * A late failure from a previous device must not tear down the new session. */
+    @Synchronized
+    internal fun onMonitorLinkLost(session: Int) {
+        if (session != sessionGeneration || !isConnected() || handedOff || !started) return
+        trace(UsbAction.LOST, UsbSource.MONITOR)
+        // One read-only check after the failed DeviceReady, before releasing local ownership.
+        // Presence in UsbManager is not proof that the physical link is still usable.
+        val currentName = activeDeviceName
+        val granted = runCatching {
+            val current = currentName?.let { usbManager.deviceList[it] }
+            if (current == null) {
+                trace(UsbAction.NO_DEVICE, UsbSource.LINK_PROBE)
+                null
+            } else checkGrant(current, UsbSource.LINK_PROBE)
+        }.onFailure { trace(UsbAction.CHECK_FAILED, UsbSource.LINK_PROBE) }.getOrNull()
+        // The PTP stream really failed, but that does not mean the USB device
+        // disappeared. Keep the two cases distinct for recovery and diagnostics.
+        disconnect(silent = true)
+        if (granted == true) {
+            recoveringDeviceName = currentName
+            trace(UsbAction.SAME_DEVICE_RECOVERY, UsbSource.MONITOR, granted = true)
+        }
+        _usbFailCode.value = if (granted == true) "monitor_link_stalled" else "monitor_link_dead"
+        _usbState.value = UsbConnectionState.ERROR
+        eventLogger.event("usb_monitor_lost", "session" to session)
+        scheduleReconnect()
+    }
+
     /**
      * RC-12 链路判活：连接着且最近一次命令尝试已得到成功响应。
      * 仅用于诊断，不能根据在途请求改换通道。
@@ -1417,25 +1792,70 @@ class UsbPtpManager @Inject constructor(
     /**
      * 断点续传：获取对象部分数据。sink 非空时流式写盘。
      */
+    private var lastPhotoReadAt = 0L
+    private var lastPhotoReadHandle = 0
+    private var lastPhotoSession = -1
+
     suspend fun getPartialObject(
         handle: Int,
         offset: Int,
         maxBytes: Int,
-        sink: java.io.OutputStream? = null
+        sink: java.io.OutputStream? = null,
+        onHold: ((Long) -> Unit)? = null,
     ): ByteArray? {
-        return sendCommandWithData(
-            PtpConstants.OP_GET_PARTIAL_OBJECT,
-            listOf(handle, offset, maxBytes),
-            sink = sink
-        )
+        val session = sessionGeneration
+        var startedAt = 0L
+        val result = transact(
+            PtpConstants.OP_GET_PARTIAL_OBJECT, listOf(handle, offset, maxBytes),
+            sink = sink, allowRetry = sink == null, expectedSession = session,
+            onSpan = { at, hold -> startedAt = at; onHold?.invoke(hold) },
+        ).data
+        if (session != sessionGeneration) return null
+        if (sink != null && result != null) {
+            val endedAt = System.nanoTime() / 1_000_000L
+            val gap = startedAt - lastPhotoReadAt
+            if (lastPhotoSession == sessionGeneration && lastPhotoReadHandle != handle && gap in 0..30000) {
+                eventLogger.event("usb_photo_gap", "ms" to gap, "preview" to previewActive)
+            }
+            lastPhotoReadAt = endedAt
+            lastPhotoReadHandle = handle
+            lastPhotoSession = sessionGeneration
+        }
+        return result
     }
 
     /**
      * 删除相机存储卡中的对象。
      */
-    suspend fun deleteObject(handle: Int): Boolean {
-        val response = sendCommand(PtpConstants.OP_DELETE_OBJECT, listOf(handle))
-        return response?.isOk == true
+    suspend fun deleteObject(handle: Int): Boolean =
+        deleteResult(handle, sessionGeneration) == PtpConstants.RESPONSE_OK
+
+    internal suspend fun deleteResult(handle: Int, session: Int): Int? =
+        transact(PtpConstants.OP_DELETE_OBJECT, PtpConstants.deleteParams(handle),
+            expectedSession = session, allowRetry = false).response?.responseCode
+
+    // Explicit handoff, separate from cable faults. Drain the current command first and
+    // hold the same lock until the interface is released so a frame cannot reopen PTP.
+    internal suspend fun releaseToBody(session: Int): Boolean = withContext(Dispatchers.IO) {
+        commandMutex.withLock {
+            if (session != sessionGeneration || !isConnected()) return@withLock false
+            withContext(NonCancellable) {
+                val confirmed = try {
+                    executeTransactOnce(PtpConstants.OP_CLOSE_SESSION, emptyList(), null, null, null,
+                        CLOSE_SESSION_TEARDOWN_MS).response?.isOk == true
+                } catch (e: Exception) {
+                    Timber.tag(TAG).w(e, "USB handoff failed")
+                    false
+                }
+                synchronized(this@UsbPtpManager) {
+                    if (session == sessionGeneration) {
+                        handedOff = true
+                        disconnect()
+                    }
+                }
+                confirmed
+            }
+        }
     }
 
     /**
@@ -1474,6 +1894,12 @@ class UsbPtpManager @Inject constructor(
                             )
                             pending = pending.copyOfRange(header.length, pending.size)
                             if (event != null) {
+                                when (event.eventCode) {
+                                    PtpConstants.EVENT_OBJECT_ADDED, PtpConstants.EVENT_NIKON_OBJECT_ADDED_IN_SDRAM ->
+                                        trace(UsbAction.OBJECT_ADDED, UsbSource.PTP)
+                                    PtpConstants.EVENT_CAPTURE_COMPLETE, PtpConstants.EVENT_NIKON_CAPTURE_COMPLETE_REC_IN_SDRAM ->
+                                        trace(UsbAction.CAPTURE_COMPLETE, UsbSource.PTP)
+                                }
                                 _events.tryEmit(event)
                                 Timber.tag(TAG).d("Event: code=0x${event.eventCode.toString(16)}")
                             }
@@ -1496,7 +1922,15 @@ class UsbPtpManager @Inject constructor(
      */
     @Volatile private var keepAlivePaused = false
 
+    // LiveViewManager exclusively owns the USB keep-alive pause while streaming.
+    internal val previewActive: Boolean get() = keepAlivePaused
+    internal val sessionGeneration: Int get() = connectionGeneration
+
     fun setKeepAlivePaused(paused: Boolean) {
+        if (paused != keepAlivePaused) {
+            frameBudget.reset()
+            frameBudget.drain()
+        }
         keepAlivePaused = paused
     }
 
@@ -1603,7 +2037,12 @@ class UsbPtpManager @Inject constructor(
      */
     @Synchronized
     fun disconnect(silent: Boolean = false) {
+        timing.reset()
+        grantProbe?.cancel()
+        grantProbe = null
+        probeDeviceName = null
         connectionGeneration++
+        trace(UsbAction.CLOSE, UsbSource.PTP)
         connectJob?.cancel()
         connectJob = null
         reconnectJob?.cancel()
@@ -1611,6 +2050,7 @@ class UsbPtpManager @Inject constructor(
         detachGraceJob?.cancel()
         detachGraceJob = null
         activeDeviceName = null
+        recoveringDeviceName = null
         permissionDeviceName = null
         releaseConnection()
         if (!silent) {
@@ -1621,6 +2061,9 @@ class UsbPtpManager @Inject constructor(
     }
 
     private fun releaseConnection() {
+        identityJob?.cancel()
+        identityJob = null
+        focusClock.hold(false)
         sessionOpen = false
         keepAliveJob?.cancel()
         keepAliveJob = null

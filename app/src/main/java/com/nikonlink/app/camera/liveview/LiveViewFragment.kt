@@ -1,5 +1,6 @@
 package com.nikonlink.app.camera.liveview
 
+import com.nikonlink.app.shared.ui.glass.optionButtons
 import android.os.Bundle
 import android.content.ClipData
 import android.content.Intent
@@ -7,6 +8,9 @@ import android.os.Build
 import androidx.core.content.FileProvider
 import androidx.compose.ui.graphics.asAndroidBitmap
 import com.nikonlink.app.shared.common.AppEventLogger
+import com.nikonlink.app.shared.common.UsbDiagnosticFiles
+import com.nikonlink.app.shared.common.HistogramCorner
+import com.nikonlink.app.shared.common.UsbDiagnostics.Source as UsbSource
 import kotlinx.coroutines.withContext
 import java.io.File
 import android.view.LayoutInflater
@@ -59,6 +63,7 @@ import com.nikonlink.app.ui.liveview.LiveViewUiState
 import com.nikonlink.app.ui.theme.NLinkTheme
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
@@ -91,8 +96,12 @@ class LiveViewFragment : Fragment() {
     private val uiState = MutableStateFlow(LiveViewUiState())
     private val latestFrameState = mutableStateOf<ImageBitmap?>(null)
     private val cameraOverlay = mutableStateOf<ImageBitmap?>(null)
+    private var missingOsdSession: Int? = null
     private val requestOsd = MutableStateFlow(false)
-    private val histogramBinsState = mutableStateOf(FloatArray(HistogramSampler.BIN_COUNT))
+    private val histogramBinsState = mutableStateOf(FloatArray(0))
+    private var manualOsdSession: Int? = null
+    private var histogramJob: Job? = null
+    private var nextHistogramMs = 0L
 
     private var frameDecoder: LvFrameDecoder? = null
     private var focusClearJob: Job? = null
@@ -104,8 +113,13 @@ class LiveViewFragment : Fragment() {
     private var viewportH = 0
     private val zoomSteps = listOf(1f, 2f, 5f)
     private var zoomIndex = 0
+    @Inject lateinit var transfers: com.nikonlink.app.camera.gallery.TransferManager
+    private var focalJob: Job? = null
     private var videoMode = false
-    private var pausedByUser = false
+    private var resumeAfterHandoff = false
+    private var pausedByUser: Boolean
+        get() = viewModel.pausedByUser
+        set(value) { viewModel.pausedByUser = value }
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -132,12 +146,23 @@ class LiveViewFragment : Fragment() {
         LiveViewScreen(
             state = state,
             isLandscape = isLandscape,
+            locked = (activity as? MainActivity)?.shootingLocked?.value ?: false,
+            onLock = { (activity as? MainActivity)?.toggleShootingLock() },
+            onVideo = ::toggleVideoMode,
             frameProvider = { latestFrameState.value },
+            onFrameDrawn = {
+                if (isResumed && isVisible && usbPtpManager.previewActive) {
+                    usbPtpManager.frameBudget.drawn(android.os.SystemClock.elapsedRealtime())
+                    eventLogger.usbDiagnostics.drawn(usbPtpManager.sessionGeneration)
+                }
+            },
             osdProvider = { cameraOverlay.value },
             onToggleCameraOsd = {
-                val enabled = !requestOsd.value
+                val enabled = !requestOsd.value && usbPtpManager.isConnected()
+                if (!enabled && !requestOsd.value) NlFeedback.show(requireContext(), "请先连接 USB 相机")
+                if (enabled) missingOsdSession = null
+                manualOsdSession = usbPtpManager.sessionGeneration.takeIf { enabled }
                 requestOsd.value = enabled
-                settings.cameraOsdEnabled = enabled
                 if (!enabled) cameraOverlay.value = null
                 uiState.update { it.copy(cameraOsd = enabled) }
             },
@@ -173,11 +198,14 @@ class LiveViewFragment : Fragment() {
                     }
                 }
             },
-            onClose = { (activity as? MainActivity)?.closeShooting() ?: requireActivity().finish() },
+            onClose = {
+                if (!closeParameterSheet()) (activity as? MainActivity)?.closeShooting() ?: requireActivity().finish()
+            },
             onClickMode = ::showModePicker,
             onClickAfMode = paramsViewModel::cycleFocusMode,
             onToggleLiveView = ::toggleLiveView,
             onReport = ::shareMonitorReport,
+            onSaveUsbDiagnostics = { UsbDiagnosticFiles.save(requireContext(), eventLogger, usbPtpManager) },
             onClickRotate = ::toggleOrientation,
             onClickParam = ::openParamSheet,
             onSelectSheetOption = ::applySheetSelection,
@@ -203,8 +231,19 @@ class LiveViewFragment : Fragment() {
                 val on = !settings.histogramEnabled
                 settings.histogramEnabled = on
                 if (on) settings.appOsdEnabled = true
-                if (!on) histogramBinsState.value = FloatArray(HistogramSampler.BIN_COUNT)
+                if (!on) histogramBinsState.value = FloatArray(0)
                 uiState.update { it.copy(histogramVisible = on, appOsd = settings.appOsdEnabled) }
+            },
+            onCycleHistogram = {
+                val rgb = !settings.histogramRgb
+                settings.histogramRgb = rgb
+                nextHistogramMs = 0
+                histogramBinsState.value = FloatArray(0)
+                uiState.update { it.copy(histogramRgb = rgb) }
+            },
+            onMoveHistogram = { wide, position ->
+                settings.moveChart(wide, position)
+                uiState.update { if (wide) it.copy(chartLandscape = position) else it.copy(chartPortrait = position) }
             },
             onCycleZoom = ::cycleZoom,
             onToggleControls = {
@@ -219,22 +258,28 @@ class LiveViewFragment : Fragment() {
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
         requireActivity().window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (!pausedByUser && !usbPtpManager.handedOff) usbPtpManager.monitorEntered()
         viewModel.attachAsHost(LiveViewHostRegistry.HOST_FULLSCREEN)
 
         uiState.update {
             it.copy(
                 perfText = "0/${settings.liveViewFps} 帧",
                 histogramVisible = settings.histogramEnabled,
+                histogramCorner = settings.histogramCorner,
+                chartPortrait = settings.chartPosition(false),
+                chartLandscape = settings.chartPosition(true),
+                histogramRgb = settings.histogramRgb,
                 safeAreaVisible = settings.safeAreaEnabled,
                 grid = settings.guideGrid,
                 gridOpacity = settings.guideOpacity,
                 gridWidth = settings.guideWidth,
-                cameraOsd = settings.cameraOsdEnabled,
+                cameraOsd = false,
                 appOsd = settings.appOsdEnabled,
             )
         }
 
-        requestOsd.value = settings.cameraOsdEnabled
+        manualOsdSession = null
+        requestOsd.value = false
         observeDiagnostics()
         observeCameraOsd()
         observeState()
@@ -243,26 +288,89 @@ class LiveViewFragment : Fragment() {
         // USB coming online and a standby recovery can coincide. The VM coalesces them.
         viewLifecycleOwner.lifecycleScope.launch {
             var first = true
-            usbPtpManager.usbState.collect { usb ->
-                if ((first && usb !in listOf(UsbConnectionState.CONNECTING, UsbConnectionState.REQUESTING_PERMISSION)) ||
-                    usb == UsbConnectionState.CONNECTED) {
-                    if (!pausedByUser) viewModel.startLiveView()
-                }
+            usbPtpManager.usbState.collectLatest { usb ->
+                val initial = first
                 first = false
+                val online = usb == UsbConnectionState.CONNECTED
+                if (!online || manualOsdSession != usbPtpManager.sessionGeneration) {
+                    requestOsd.value = false
+                    manualOsdSession = null
+                    uiState.update { it.copy(cameraOsd = false) }
+                }
+                if (online) {
+                    viewModel.monitoringUsb = true
+                    if (resumeAfterHandoff && !usbPtpManager.handedOff) {
+                        resumeAfterHandoff = false
+                        pausedByUser = false
+                    }
+                }
+                val recovery = if (pausedByUser || usbPtpManager.handedOff) null
+                    else when (usb) {
+                        UsbConnectionState.PERMISSION_DENIED -> "授权并恢复监看"
+                        UsbConnectionState.REQUESTING_PERMISSION -> "等待系统授权"
+                        UsbConnectionState.CONNECTING -> if (usbPtpManager.recoveringMonitor) "正在重建取景会话" else "正在连接相机"
+                        UsbConnectionState.ERROR -> when {
+                            usbPtpManager.recoveringMonitor -> "重试取景会话"
+                            viewModel.monitoringUsb -> "重新检测 USB"
+                            else -> null
+                        }
+                        UsbConnectionState.DISCONNECTED ->
+                            if (viewModel.monitoringUsb) "重新检测 USB" else null
+                        else -> null
+                    }
+                uiState.update { it.copy(usbRecovery = recovery,
+                    usbPending = usb == UsbConnectionState.CONNECTING || usb == UsbConnectionState.REQUESTING_PERMISSION) }
+                if (pausedByUser || usbPtpManager.handedOff) return@collectLatest
+                if (online) viewModel.startLiveView(usbPtpManager.sessionGeneration)
+                else if (initial && recovery == null) viewModel.startLiveView()
+                // Android can grant the selected handler after the short grant probe, without
+                // another attach broadcast. Poll enumeration only, never request permission here.
+                if (usb == UsbConnectionState.PERMISSION_DENIED ||
+                    (viewModel.monitoringUsb && usb in listOf(UsbConnectionState.DISCONNECTED, UsbConnectionState.ERROR))) {
+                    while (isActive && !pausedByUser && !usbPtpManager.handedOff) {
+                        delay(2500)
+                        if (isResumed && cameraStandby.state.value.phase == CameraStandbyController.Phase.IDLE)
+                            usbPtpManager.checkExistingDevice(source = UsbSource.MONITOR)
+                    }
+                }
             }
         }
     }
 
     override fun onResume() {
         super.onResume()
-        cameraStandby.setMonitorVisible(true)
+        cameraStandby.setMonitorVisible(!pausedByUser && !usbPtpManager.handedOff)
+        if (resumeAfterHandoff && usbPtpManager.isConnected() && !usbPtpManager.handedOff) {
+            resumeAfterHandoff = false
+            pausedByUser = false
+            cameraStandby.setMonitorVisible(true)
+            viewModel.startLiveView(usbPtpManager.sessionGeneration)
+        }
         updatePerf()
         if (viewModel.liveViewState.value == LiveViewState.RUNNING) paramsViewModel.startModeWatch()
         // 回到本页（含从待机/其它页面返回）：会话死在 ERROR 时自动恢复取景。
-        viewModel.resumeIfNeeded()
+        if (!pausedByUser && !usbPtpManager.handedOff) viewModel.resumeIfNeeded()
+        focalJob?.cancel()
+        focalJob = viewLifecycleOwner.lifecycleScope.launch {
+            delay(800)
+            while (isActive) {
+                var waitMs = 1200L
+                if (viewModel.liveViewState.value == LiveViewState.RUNNING &&
+                    shootingViewModel.shootingState.value == ShootingState.IDLE &&
+                    !transfers.hasPendingTransfers() && !usbPtpManager.warmingUp && !usbPtpManager.isFocusing) {
+                    val mm = paramsViewModel.currentFocalMm()
+                    val info = paramsViewModel.cameraInfo.value
+                    val label = focalLabel(mm, info.lensFocalMinMm, info.lensFocalMaxMm)
+                    uiState.update { it.copy(focalLabel = label) }
+                    if (mm == null) waitMs = 5000L
+                }
+                delay(waitMs)
+            }
+        }
     }
 
     override fun onPause() {
+        focalJob?.cancel()
         cameraStandby.setMonitorVisible(false)
         paramsViewModel.stopModeWatch()
         super.onPause()
@@ -272,14 +380,17 @@ class LiveViewFragment : Fragment() {
         if (!pausedByUser) viewModel.keepWarmForTabSwitch()
     }
 
-    fun endTabGracePeriod() {
-        if (isAdded && isHidden) viewModel.endTabGracePeriod()
+    fun setAppBackground(background: Boolean) {
+        if (isAdded && isHidden) viewModel.setAppBackground(background)
     }
 
     override fun onDestroyView() {
         viewModel.onHostViewDestroyed()
         uiState.update { it.copy(lookName = null) }
         cameraOverlay.value = null
+        histogramJob?.cancel()
+        histogramJob = null
+        histogramBinsState.value = FloatArray(0)
         frameDecoder?.stop()
         frameDecoder = null
         latestFrameState.value = null
@@ -329,15 +440,24 @@ class LiveViewFragment : Fragment() {
                     cameraOverlay.value = null
                     uiState.update { it.copy(cameraOsdStatus = status) }
                     if (status != "检测中") return@collectLatest
+                    val session = usbPtpManager.sessionGeneration
+                    if (manualOsdSession != session) return@collectLatest
+                    while (usbPtpManager.warmingUp && session == usbPtpManager.sessionGeneration) delay(60)
+                    if (manualOsdSession != session || session != usbPtpManager.sessionGeneration) return@collectLatest
+                    if (missingOsdSession == session) {
+                        uiState.update { it.copy(cameraOsdStatus = "不可用") }
+                        return@collectLatest
+                    }
                     try {
-                        CameraOsd(usbPtpManager).layers().flowOn(Dispatchers.IO).collect { layer ->
+                        CameraOsd(usbPtpManager) {
+                            usbPtpManager.isFocusing || usbPtpManager.warmingUp || transfers.hasPendingTransfers() ||
+                                shootingViewModel.shootingState.value != ShootingState.IDLE
+                        }.layers().flowOn(Dispatchers.IO).collect { layer ->
                             cameraOverlay.value = layer.image?.asImageBitmap()
                             lastOverlay = cameraOverlay.value
                             if (uiState.value.cameraOsdStatus != layer.status) recordMonitor("osd/${layer.status}")
                             uiState.update { it.copy(cameraOsdStatus = layer.status) }
-                            if (layer.status == "不可用") {
-                                NlFeedback.show(requireContext(), "未检测到兼容的原厂 OSD 模块，取景保持开启")
-                            }
+                            if (layer.status == "不可用") missingOsdSession = session
                         }
                     } finally { cameraOverlay.value = null }
                 }
@@ -379,7 +499,7 @@ class LiveViewFragment : Fragment() {
             choices.add(0, com.nikonlink.app.camera.gallery.studio.finish.StudioLook("当前滤镜", current))
         }
         NlGlass.dialog(requireContext()).setTitle("仅监看预览 · 不影响原片")
-            .setItems((listOf("原色") + choices.map { it.name }).toTypedArray()) { _, index ->
+            .optionButtons((listOf("原色") + choices.map { it.name }).toTypedArray()) { _, index ->
                 filterJob?.cancel()
                 filterJob = viewLifecycleOwner.lifecycleScope.launch {
                     val entry = choices.getOrNull(index - 1)
@@ -428,9 +548,25 @@ class LiveViewFragment : Fragment() {
             .show()
     }
 
+    fun closeParameterSheet(): Boolean {
+        if (uiState.value.activeSheet == null && activeParamKey == null) return false
+        dismissSheet()
+        return true
+    }
+
     private fun toggleLiveView() {
+        if (uiState.value.usbPending) return
+        if (!usbPtpManager.isConnected() &&
+            (uiState.value.usbRecovery != null || usbPtpManager.handedOff ||
+                usbPtpManager.usbState.value == UsbConnectionState.PERMISSION_DENIED)) {
+            pausedByUser = false
+            cameraStandby.setMonitorVisible(true)
+            usbPtpManager.checkExistingDevice(notifyWhenAbsent = true, source = UsbSource.SHOOTING_BUTTON)
+            return
+        }
         if (viewModel.liveViewState.value == LiveViewState.STARTING) return
         pausedByUser = viewModel.liveViewState.value == LiveViewState.RUNNING
+        cameraStandby.setMonitorVisible(!pausedByUser)
         if (pausedByUser) {
             viewModel.stopLiveView()
         } else {
@@ -452,6 +588,7 @@ class LiveViewFragment : Fragment() {
      */
     private fun toggleOrientation() {
         val activity = requireActivity()
+        if (activity is MainActivity) return activity.rotateShooting()
         activity.requestedOrientation = LvOrientationToggle.next(
             currentRequestedOrientation = activity.requestedOrientation,
             configurationOrientation = resources.configuration.orientation,
@@ -487,19 +624,65 @@ class LiveViewFragment : Fragment() {
         shootingViewModel.capture()
     }
 
+    private fun toggleVideoMode() {
+        if (shootingViewModel.shootingState.value == ShootingState.VIDEO_RECORDING)
+            return shootingViewModel.stopVideo()
+        if (shootingViewModel.shootingState.value != ShootingState.IDLE) return
+        videoMode = !videoMode
+        uiState.update { it.copy(videoMode = videoMode) }
+        if (videoMode) NlFeedback.show(requireContext(), "将机身拨至视频档，再点红色快门录像", long = true)
+    }
+
+    private fun handOffCamera() {
+        if (!usbPtpManager.isConnected()) return NlFeedback.show(requireContext(), "当前未连接 USB")
+        val session = usbPtpManager.sessionGeneration
+        NlGlass.dialog(requireContext())
+            .setTitle("交还机身控制")
+            .setMessage("停止监看并断开 USB 会话，方便在机身回放或录像。需要恢复时请主动连接 USB。")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("交还") { _, _ ->
+                viewLifecycleOwner.lifecycleScope.launch {
+                    fun busy() = transfers.hasPendingTransfers() ||
+                        shootingViewModel.shootingState.value != ShootingState.IDLE
+                    if (busy()) {
+                        NlFeedback.show(requireContext(), "请先结束拍摄、录像和下载")
+                        return@launch
+                    }
+                    pausedByUser = true
+                    val stopped = kotlinx.coroutines.withTimeoutOrNull(5000) {
+                        viewModel.stopForHandoff()
+                    }
+                    if (stopped != true || busy() || usbPtpManager.sessionGeneration != session) {
+                        NlFeedback.show(requireContext(), "相机忙或连接已变化，请稍后再试")
+                        return@launch
+                    }
+                    if (settings.remoteDisplayMode == AppSettings.DISPLAY_MODE_REMOTE) {
+                        if (shootingViewModel.restoreBodyControl())
+                            settings.remoteDisplayMode = AppSettings.DISPLAY_MODE_LINKED
+                    }
+                    if (busy()) return@launch
+                    val confirmed = usbPtpManager.releaseToBody(session)
+                    resumeAfterHandoff = true
+                    NlFeedback.show(requireContext(), if (confirmed) "USB 会话已结束，请试机身回放或录像"
+                        else "机身未确认断开，请检查连接", long = true)
+                    (activity as? MainActivity)?.switchToTab(MainActivity.TAB_HOME)
+                }
+            }.show()
+    }
+
     private fun showShootingOptions() {
         val options = arrayOf(
             if (videoMode) "切换到照片" else "切换到视频",
-            "定时拍摄", "间隔拍摄", "B 门长曝光", "画面模式", "重新读取机身参数",
+            "定时拍摄", "间隔拍摄", "B 门长曝光", "画面模式", "重新读取机身参数", "交还机身控制 · USB",
+            "直方图位置 · ${settings.chartPlacementLabel}（可拖动）",
         )
         NlGlass.dialog(requireContext())
             .setTitle("拍摄选项")
-            .setItems(options) { _, which ->
+            .optionButtons(options) { _, which ->
                 when (which) {
-                    0 -> {
-                        videoMode = !videoMode
-                        uiState.update { it.copy(videoMode = videoMode) }
-                    }
+                    0 -> toggleVideoMode()
+                    6 -> handOffCamera()
+                    7 -> showHistogramPosition()
                     1 -> showTimerOptions()
                     2 -> showIntervalOptions()
                     3 -> showBulbOptions()
@@ -513,12 +696,25 @@ class LiveViewFragment : Fragment() {
             .show()
     }
 
+    private fun showHistogramPosition() {
+        val choices = HistogramCorner.entries
+        NlGlass.dialog(requireContext())
+            .setTitle("直方图可直接拖动 · 横竖屏分别记忆")
+            .setSingleChoiceItems(choices.map { it.label }.toTypedArray() + "恢复默认位置",
+                choices.indexOfFirst { it.label == settings.chartPlacementLabel }) { dialog, i ->
+                val selected = choices.getOrNull(i) ?: HistogramCorner.TOP_START
+                settings.histogramCorner = selected
+                uiState.update { it.copy(histogramCorner = selected, chartPortrait = null, chartLandscape = null) }
+                dialog.dismiss()
+            }.show()
+    }
+
     private fun showTimerOptions() {
         val seconds = listOf(2, 5, 10)
         val labels = seconds.map { "$it 秒" } + "关闭定时"
         NlGlass.dialog(requireContext())
             .setTitle("定时拍摄")
-            .setItems(labels.toTypedArray()) { _, index ->
+            .optionButtons(labels.toTypedArray()) { _, index ->
                 val delaySeconds = seconds.getOrNull(index)
                 if (delaySeconds == null) shootingViewModel.cancelTimer()
                 else shootingViewModel.startTimerCapture(delaySeconds)
@@ -531,7 +727,7 @@ class LiveViewFragment : Fragment() {
         val labels = presets.map { (seconds, shots) -> "每 $seconds 秒 × $shots 张" } + "停止间隔拍摄"
         NlGlass.dialog(requireContext())
             .setTitle("间隔拍摄")
-            .setItems(labels.toTypedArray()) { _, index ->
+            .optionButtons(labels.toTypedArray()) { _, index ->
                 val preset = presets.getOrNull(index)
                 if (preset == null) shootingViewModel.cancelInterval()
                 else shootingViewModel.startInterval(IntervalConfig(preset.first * 1_000L, preset.second))
@@ -548,7 +744,7 @@ class LiveViewFragment : Fragment() {
         val labels = listOf("切换机身快门到 B 门", "手动开始曝光") + seconds.map { "$it 秒后自动结束" }
         NlGlass.dialog(requireContext())
             .setTitle("B 门长曝光（上次 ${settings.bulbDurationSeconds} 秒）")
-            .setItems(labels.toTypedArray()) { _, index ->
+            .optionButtons(labels.toTypedArray()) { _, index ->
                 when (index) {
                     0 -> viewLifecycleOwner.lifecycleScope.launch {
                         val applied = paramsViewModel.setShutterBulb()
@@ -615,7 +811,14 @@ class LiveViewFragment : Fragment() {
         }
     }
 
+    private fun canAdjust(key: String?): Boolean = when (key) {
+        "快门" -> uiState.value.shutterEnabled
+        "光圈" -> uiState.value.apertureEnabled
+        else -> true
+    }
+
     private fun openParamSheet(key: String) {
+        if (!canAdjust(key)) return
         if (activeParamKey == key) {
             dismissSheet()
             return
@@ -637,7 +840,7 @@ class LiveViewFragment : Fragment() {
             "光圈" -> {
                 viewLifecycleOwner.lifecycleScope.launch {
                     paramsViewModel.refreshApertureOptions()
-                    if (!isAdded) return@launch
+                    if (!isAdded || activeParamKey != key || !canAdjust(key)) return@launch
                     val raws = paramsViewModel.apertureOptions.value
                     activeRawValues = raws
                     val current = paramsViewModel.aperture.value
@@ -682,6 +885,7 @@ class LiveViewFragment : Fragment() {
     }
 
     private fun applySheetSelection(index: Int) {
+        if (!canAdjust(activeParamKey)) return dismissSheet()
         val raw = activeRawValues.getOrNull(index) ?: return
         when (activeParamKey) {
             "快门" -> paramsViewModel.setShutterByValue(raw)
@@ -760,12 +964,18 @@ class LiveViewFragment : Fragment() {
         val connected = usbPtpManager.isConnected() || connectionManager.getPtpSession().isConnected()
         val enabled = connected && viewModel.liveViewState.value == LiveViewState.RUNNING &&
             !modeSwitching && paramsViewModel.exposureProgramModes.isNotEmpty()
+        val access = paramsViewModel.exposureAccess.value
+        val editable = viewModel.liveViewState.value == LiveViewState.RUNNING &&
+            !modeSwitching && !paramsViewModel.paramsLocked.value
         uiState.update {
             it.copy(
                 modeLabel = "模式 $current ▾",
                 modeEnabled = enabled,
+                shutterEnabled = editable && access.shutter,
+                apertureEnabled = editable && access.aperture,
             )
         }
+        if (!canAdjust(activeParamKey)) dismissSheet()
     }
 
     private fun recordMonitor(
@@ -830,8 +1040,8 @@ class LiveViewFragment : Fragment() {
             viewModel.liveViewState.collect { state ->
                 recordMonitor("session/${state.name}")
                 if (state == LiveViewState.RUNNING) {
-                    paramsViewModel.readAll()
-                    shootingViewModel.refreshStatus()
+                    paramsViewModel.refreshMonitorControls()
+                    if (!usbPtpManager.isConnected()) shootingViewModel.refreshStatus()
                     if (isResumed) paramsViewModel.startModeWatch()
                 } else {
                     paramsViewModel.stopModeWatch()
@@ -843,6 +1053,7 @@ class LiveViewFragment : Fragment() {
                 }
                 uiState.update {
                     it.copy(
+                        focalLabel = if (state == LiveViewState.RUNNING) it.focalLabel else "— mm",
                         lvRunning = state == LiveViewState.RUNNING,
                         lvStarting = state == LiveViewState.STARTING,
                         lvError = state == LiveViewState.ERROR,
@@ -877,13 +1088,29 @@ class LiveViewFragment : Fragment() {
             }
         }
 
+        val sampler = FrameSampler(96)
         frameDecoder = LvFrameDecoder(viewLifecycleOwner.lifecycleScope) { bitmap ->
             if (viewModel.liveViewState.value != LiveViewState.RUNNING) return@LvFrameDecoder
             diagnostics.width = bitmap.width
             diagnostics.height = bitmap.height
             latestFrameState.value = bitmap.asImageBitmap()
-            if (uiState.value.appOsd && settings.histogramEnabled) {
-                histogramBinsState.value = HistogramSampler.computeBins(bitmap)
+            usbPtpManager.decodedFrame(isResumed && isVisible)
+            val now = android.os.SystemClock.elapsedRealtime()
+            val screen = uiState.value
+            if (screen.showHistogram && isResumed && isVisible &&
+                now >= nextHistogramMs && histogramJob?.isActive != true) {
+                nextHistogramMs = now + HistogramSampler.INTERVAL_MS
+                val generation = usbPtpManager.sessionGeneration
+                histogramJob = viewLifecycleOwner.lifecycleScope.launch {
+                    val bins = withContext(Dispatchers.Default) {
+                        val px = sampler.sample(bitmap) ?: return@withContext null
+                        HistogramSampler.sample(px, sampler.sampledWidth * sampler.sampledHeight, screen.histogramRgb)
+                    } ?: return@launch
+                    val current = uiState.value
+                    if (generation == usbPtpManager.sessionGeneration && isVisible && isResumed &&
+                        current.showHistogram && current.histogramRgb == screen.histogramRgb &&
+                        viewModel.liveViewState.value == LiveViewState.RUNNING) histogramBinsState.value = bins
+                }
             }
         }
         frameDecoder?.start()
@@ -923,7 +1150,8 @@ class LiveViewFragment : Fragment() {
             }
         }
         viewLifecycleOwner.lifecycleScope.launch {
-            paramsViewModel.exposureProgram.collect { updateModeEntryState() }
+            combine(paramsViewModel.exposureProgram, paramsViewModel.exposureAccess,
+                paramsViewModel.paramsLocked) { _, _, _ -> Unit }.collect { updateModeEntryState() }
         }
     }
 

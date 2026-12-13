@@ -27,6 +27,9 @@ class OsdMonitorIntegrationTest {
     private fun camera(reply: (List<Int>) -> ByteArray?): UsbPtpManager {
         val usb = mockk<UsbPtpManager>()
         every { usb.isConnected() } returns true
+        every { usb.sessionGeneration } returns 1
+        every { usb.lastFrameFailure } returns UsbPtpManager.LvFrameFailure.NONE
+        every { usb.lastFrameLatencyMs } returns 20L
         every { usb.deviceInfo } returns MutableStateFlow(UsbCameraInfo("", 1200, 0, "NIKON Z 6_2", ""))
         coEvery { usb.sendCommandWithData(any(), any(), any(), any(), any(), any()) } answers {
             assertEquals(0x94ff, firstArg<Int>())
@@ -55,9 +58,20 @@ class OsdMonitorIntegrationTest {
         var calls = 0
         val usb = camera { calls++; null }
         val states = runBlocking { withTimeout(6000L) { CameraOsd(usb).layers().toList() } }
-        assertEquals(4, calls)
+        assertEquals(1, calls)
         assertEquals("不可用", states.last().status)
         assertTrue(states.all { it.image == null })
+    }
+
+    @Test fun downloadSkipsEvenTheHeader() {
+        var calls = 0
+        val usb = camera { calls++; null }
+        runBlocking {
+            kotlinx.coroutines.withTimeoutOrNull(2200L) {
+                CameraOsd(usb) { true }.layers().toList()
+            }
+        }
+        assertEquals(0, calls)
     }
 
     @Test fun tornBankRetriesThenPublishesAndWritesScreenshot() {

@@ -51,25 +51,38 @@ class PreviewShareExporter @Inject constructor(
             source: Bitmap, recipe: FinishRecipe, photo: FinishPhoto, assets: File, pxScale: Float = 1f,
         ): Bitmap {
             val colored = ColorPipeline.apply(source, recipe.color)
-            try {
-                val spec = recipe.layout.frameSpec(recipe.marks.exifPlate)
-                val face = recipe.layout.plateTypeface(photo.exif.camera, assets)
-                val plan = FrameCompiler.compile(
-                    spec, colored.width, colored.height,
-                    photo.text(recipe.layout.infoLevel), pxScale,
-                )
-                val width = if (recipe.layout.formatId == "SIDE_NOTES" && recipe.layout.option("mode") != "free") {
-                    (plan.width - plan.photo.right - plan.photo.left).coerceAtLeast(1) * .8f
-                } else plan.width * .92f
-                val arranged = recipe.layout.arrange(plan, spec, photo, face)
-                val output = PhotoComposer.render(recipe.layout.withLoupe(arranged), colored, face, width)
-                return runCatching {
-                    MarkComposer(output, assets, plan.photo).draw(recipe, photo)
-                    output
-                }.onFailure { output.recycle() }.getOrThrow()
+            return try {
+                renderLayers(colored, recipe, photo, assets, pxScale)
             } finally {
                 if (colored !== source) colored.recycle()
             }
+        }
+
+        /** Borrow an already colored photo. Always return a separate composited bitmap. */
+        internal fun renderLayers(
+            colored: Bitmap, recipe: FinishRecipe, photo: FinishPhoto, assets: File, pxScale: Float,
+        ): Bitmap {
+            val spec = recipe.layout.frameSpec(recipe.marks.exifPlate)
+            val face = recipe.layout.plateTypeface(photo.exif.camera, assets)
+            val plan = FrameCompiler.compile(
+                spec, colored.width, colored.height,
+                photo.text(recipe.layout.infoLevel), pxScale,
+            )
+            val width = if (recipe.layout.formatId == "SIDE_NOTES" && recipe.layout.option("mode") != "free") {
+                (plan.width - plan.photo.right - plan.photo.left).coerceAtLeast(1) * .8f
+            } else plan.width * .92f
+            val signature = recipe.layout.isSignaturePlate && recipe.layout.option("mode") != "free"
+            val arranged = if (signature) plan.copy(layers = plan.layers.filterNot {
+                it is com.nikonlink.app.camera.gallery.studio.FrameLayer.Text
+            }) else recipe.layout.arrange(plan, spec, photo, face)
+            val output = PhotoComposer.render(recipe.layout.withLoupe(arranged), colored, face, width)
+            return runCatching {
+                if (signature) plan.infoBand?.let {
+                    recipe.layout.drawSignaturePlate(android.graphics.Canvas(output), it, photo, face, spec.palette)
+                }
+                MarkComposer(output, assets, plan.photo).draw(recipe, photo)
+                output
+            }.onFailure { output.recycle() }.getOrThrow()
         }
 
         /**
@@ -88,10 +101,7 @@ class PreviewShareExporter @Inject constructor(
             ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY,
             ExifInterface.TAG_FOCAL_LENGTH,
             ExifInterface.TAG_WHITE_BALANCE,
-            ExifInterface.TAG_FLASH,
-            ExifInterface.TAG_IMAGE_WIDTH,
-            ExifInterface.TAG_IMAGE_LENGTH,
-            ExifInterface.TAG_ORIENTATION
+            ExifInterface.TAG_FLASH
         )
     }
 
@@ -292,11 +302,13 @@ class PreviewShareExporter @Inject constructor(
         while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= PREVIEW_LONG_EDGE) {
             sample *= 2
         }
-        val bitmap = BitmapFactory.decodeFile(
+        val raw = BitmapFactory.decodeFile(
             source.absolutePath,
             BitmapFactory.Options().apply { inSampleSize = sample }
         ) ?: return null
 
+        val bitmap = PhotoOrientation.apply(raw, source.inputStream().use { PhotoOrientation.read(it) })
+        if (raw !== bitmap) raw.recycle()
         val scaled = downscale(bitmap)
         if (scaled !== bitmap) bitmap.recycle()
 
@@ -381,6 +393,7 @@ class PreviewShareExporter @Inject constructor(
             EXIF_COPY_TAGS.forEach { tag ->
                 src.getAttribute(tag)?.let { dst.setAttribute(tag, it) }
             }
+            dst.setAttribute(ExifInterface.TAG_ORIENTATION, "1")
             val hasLat = src.getAttribute(ExifInterface.TAG_GPS_LATITUDE) != null
             val hasLon = src.getAttribute(ExifInterface.TAG_GPS_LONGITUDE) != null
             val latLong = src.latLong

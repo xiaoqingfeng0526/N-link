@@ -100,9 +100,10 @@ internal class TransferQueueSheet(
 
         val job = owner.lifecycleScope.launch {
             var previousQueue: List<TransferTask>? = null
-            combine(viewModel.queue, viewModel.transferState, viewModel.transferSpeedBps) { q, s, speed ->
-                Triple(q, s, speed)
-            }.collect { (q, state, speed) ->
+            combine(viewModel.queue, viewModel.transferState, viewModel.transferSpeedBps, viewModel.batchAverageBps) {
+                q, s, speed, average -> Triple(q, s, speed to average)
+            }.collect { (q, state, rates) ->
+                val (speed, average) = rates
                 val s = TransferQueueSummary.of(q)
                 val paused = state is TransferState.Paused
                 summary.text = when {
@@ -114,7 +115,14 @@ internal class TransferQueueSheet(
                         if (paused) append(" · 已暂停")
                         if (state is TransferState.Downloading) {
                             val rate = android.text.format.Formatter.formatFileSize(context, speed)
-                            append("\n${state.file.fileName}  ·  $rate/s")
+                            val phase = if (state.processing) "处理中" else "传输中"
+                            append("\n$phase · ${state.file.fileName}  ·  $rate/s")
+                            if (average > 0) {
+                                append("\n批次平均 ${android.text.format.Formatter.formatFileSize(context, average)}/s")
+                                val left = q.filter { it.status == TransferTaskStatus.PENDING }.sumOf { it.file.size } +
+                                    (state.total - state.received).coerceAtLeast(0) - state.stagedBytes
+                                if (left > 0) append(" · 传输约 ${(left + average - 1) / average} 秒")
+                            }
                             if (state.total > 0L) {
                                 val percent = (100.0 * state.received / state.total).toInt().coerceIn(0, 100)
                                 append("  ·  $percent%")
@@ -162,7 +170,7 @@ internal class TransferQueueSheet(
         TextView(context).apply {
             text = label
             gravity = Gravity.CENTER
-            minHeight = dp(36)
+            minHeight = dp(48)
             setBackgroundResource(R.drawable.bg_chip)
             setPadding(dp(14), dp(8), dp(14), dp(8))
             setTextColor(context.getColor(R.color.text_primary))
@@ -214,6 +222,7 @@ internal class TransferQueueSheet(
                 gravity = Gravity.CENTER
                 minWidth = dp(48)
                 minHeight = dp(48)
+                setBackgroundResource(R.drawable.bg_chip)
                 setTextSize(TypedValue.COMPLEX_UNIT_PX, captionPx())
                 setTextColor(context.getColor(R.color.text_secondary))
                 contentDescription = "从队列移除"

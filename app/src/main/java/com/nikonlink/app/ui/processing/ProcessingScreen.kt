@@ -134,7 +134,7 @@ internal fun StudioSheet(
                             if (status.queued > 0) {
                                 LinearProgressIndicator(Modifier.fillMaxWidth())
                                 Hint("正在处理 ${status.processing} · 剩余 ${status.queued} 张")
-                                TextButton(onClick = { store.pipeline.cancel() }) { Text("取消本批出片") }
+                                NLinkActionButton(onClick = { store.pipeline.cancel() }) { Text("取消本批出片") }
                             }
                             Hint(status.summary.ifBlank { "暂无处理记录" })
                             if (status.warning.isNotEmpty()) Hint(status.warning)
@@ -176,14 +176,14 @@ private fun LutRow(
             )
         }
         if (lutName != null) {
-            TextButton(onClick = onClear) {
+            NLinkActionButton(onClick = onClear) {
                 Text(
                     text = stringResource(R.string.txt_lut清除),
                     style = MaterialTheme.typography.labelLarge,
                 )
             }
         }
-        TextButton(onClick = onImport) {
+        NLinkActionButton(onClick = onImport) {
             Text(
                 text = stringResource(
                     if (lutName != null) R.string.txt_lut更换 else R.string.txt_lut导入,

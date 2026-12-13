@@ -13,6 +13,10 @@ import android.os.Looper
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import com.nikonlink.app.shared.common.AppEventLogger
+import com.nikonlink.app.shared.common.UsbDiagnostics.Source as UsbSource
+import com.nikonlink.app.shared.ui.NlFeedback
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import com.nikonlink.app.shared.common.AppSettings
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
@@ -40,6 +44,9 @@ sealed interface CameraLocationStatus {
     data object LocationServiceDisabled : CameraLocationStatus
     data object PausedInBackground : CameraLocationStatus
     data object WaitingForCamera : CameraLocationStatus
+    data object WaitingForIdle : CameraLocationStatus
+    data object ClearPending : CameraLocationStatus
+    data object ClearUnconfirmed : CameraLocationStatus
     data object Locating : CameraLocationStatus
     data class Synced(val atMillis: Long, val accuracyMeters: Float) : CameraLocationStatus
     data class Failed(val code: Int) : CameraLocationStatus
@@ -56,8 +63,8 @@ sealed interface CameraLocationStatus {
  * 2. App 在前台（避免申请后台定位权限，也避免用户不知情时持续定位）；
  * 3. 相机已通过 USB / AP / STA 任一通道连上。
  *
- * 发送节奏：连接后首个定位立即发；之后位移 ≥20m 或距上次 ≥5 分钟再发。
- * 关闭开关时若相机在线，补发一次全零包清除相机内的旧位置。
+ * USB 监看、拍摄、对焦或下载时不启动位置事务，恢复空闲后再获取位置，不排队存旧坐标。
+ * 关闭开关时只为原会话排一次全零清除；不能确认时明确告知，不向新机身补发。
  */
 @Singleton
 class CameraLocationSyncManager @Inject constructor(
@@ -89,11 +96,12 @@ class CameraLocationSyncManager @Inject constructor(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private var started = false
-    private var foreground = false
+    @Volatile private var foreground = false
+    @Volatile private var revision = 0L
+    private val writes = Mutex()
     private var startedActivities = 0
     private var watchdogJob: Job? = null
     private var updatesRegistered = false
-    private val sending = AtomicBoolean(false)
     private var lastSendElapsed = 0L
     private var lastAttemptElapsed = 0L
     private var lastSentLocation: Location? = null
@@ -145,6 +153,8 @@ class CameraLocationSyncManager @Inject constructor(
 
     /** 设置开关变化后调用：开启则重新评估，关闭则停更并清掉相机里的旧位置。 */
     fun onSettingChanged() {
+        revision++
+        lastAttemptElapsed = 0L
         if (settings.cameraLocationEnabled) {
             unsupportedThisProcess = false
             refresh()
@@ -153,8 +163,7 @@ class CameraLocationSyncManager @Inject constructor(
             stopWatchdog()
             lastSendElapsed = 0L
             lastSentLocation = null
-            _status.value = CameraLocationStatus.Off
-            sendDisableIfPossible()
+            requestClear()
         }
     }
 
@@ -166,7 +175,10 @@ class CameraLocationSyncManager @Inject constructor(
         if (!settings.cameraLocationEnabled) return CameraLocationStatus.Off
         if (!hasPermission()) return CameraLocationStatus.PermissionMissing
         if (!isLocationServiceEnabled()) return CameraLocationStatus.LocationServiceDisabled
-        if (!channel.isAvailable()) return CameraLocationStatus.WaitingForCamera
+        if (!foreground) return CameraLocationStatus.PausedInBackground
+        val token = revision
+        val target = channel.target() ?: return CameraLocationStatus.WaitingForCamera
+        if (channel.busy(target)) return waiting(UsbSource.MANUAL_LOCATION)
         if (unsupportedThisProcess || channel.knownUnsupported()) {
             unsupportedThisProcess = true
             _status.value = CameraLocationStatus.Unsupported
@@ -174,14 +186,16 @@ class CameraLocationSyncManager @Inject constructor(
         }
         _status.value = CameraLocationStatus.Locating
         val location = requestFreshLocation() ?: return CameraLocationStatus.Failed(-1)
-        return sendLocation(location)
+        return sendLocation(location, target, token, UsbSource.MANUAL_LOCATION)
     }
 
     private fun refresh() {
         if (!settings.cameraLocationEnabled) {
             stopUpdates()
             stopWatchdog()
-            _status.value = CameraLocationStatus.Off
+            // Do not hide an outstanding/failed clear on Activity transitions.
+            if (_status.value != CameraLocationStatus.ClearPending &&
+                _status.value != CameraLocationStatus.ClearUnconfirmed) _status.value = CameraLocationStatus.Off
             return
         }
         if (!hasPermission()) {
@@ -234,7 +248,8 @@ class CameraLocationSyncManager @Inject constructor(
             refresh()
             return
         }
-        if (!channel.isAvailable()) {
+        val target = channel.target()
+        if (target == null) {
             stopUpdates()
             // 换相机/重连后要重新试一次；同一台不支持 0x9523 的机身则保持"不支持"不再打扰
             unsupportedThisProcess = false
@@ -244,6 +259,10 @@ class CameraLocationSyncManager @Inject constructor(
             _status.value = CameraLocationStatus.WaitingForCamera
             return
         }
+        if (channel.busy(target)) {
+            waiting(UsbSource.AUTO_LOCATION)
+            return
+        }
         if (unsupportedThisProcess || channel.knownUnsupported()) {
             unsupportedThisProcess = true
             stopUpdates()
@@ -251,10 +270,8 @@ class CameraLocationSyncManager @Inject constructor(
             _status.value = CameraLocationStatus.Unsupported
             return
         }
+        if (_status.value !is CameraLocationStatus.Synced) _status.value = CameraLocationStatus.Locating
         startUpdates()
-        if (_status.value !is CameraLocationStatus.Synced) {
-            _status.value = CameraLocationStatus.Locating
-        }
     }
 
     private fun startUpdates() {
@@ -278,7 +295,9 @@ class CameraLocationSyncManager @Inject constructor(
             updatesRegistered = true
             // 注册后先拿一次上次已知位置：室内 GPS 首次定位可能要几十秒，
             // 等待期间相机仍会拍到"无地点"的照片。
-            bestLastKnownLocation()?.let { maybeSend(it, force = lastSendElapsed == 0L) }
+            bestLastKnownLocation()?.takeIf {
+                System.currentTimeMillis() - it.time in 0L..RECENT_LAST_KNOWN_MS
+            }?.let { maybeSend(it, force = lastSendElapsed == 0L) }
         } catch (e: SecurityException) {
             Timber.tag(TAG).w(e, "Location update rejected")
             _status.value = CameraLocationStatus.PermissionMissing
@@ -294,32 +313,51 @@ class CameraLocationSyncManager @Inject constructor(
         updatesRegistered = false
     }
 
+    private fun waiting(source: UsbSource): CameraLocationStatus {
+        stopUpdates()
+        if (_status.value != CameraLocationStatus.WaitingForIdle || source == UsbSource.MANUAL_LOCATION)
+            channel.deferred(source)
+        _status.value = CameraLocationStatus.WaitingForIdle
+        return _status.value
+    }
+
     private fun maybeSend(location: Location, force: Boolean = false) {
-        if (!settings.cameraLocationEnabled || !foreground) return
-        if (unsupportedThisProcess) return
-        if (!channel.isAvailable()) return
-        if (sending.get()) return
+        if (!settings.cameraLocationEnabled || !foreground || unsupportedThisProcess || writes.isLocked) return
+        val token = revision
+        val target = channel.target() ?: return
+        if (channel.busy(target)) {
+            waiting(UsbSource.AUTO_LOCATION)
+            return
+        }
         val now = SystemClock.elapsedRealtime()
         val moved = lastSentLocation?.distanceTo(location) ?: Float.MAX_VALUE
         val due = force || lastSendElapsed == 0L ||
             now - lastSendElapsed >= RESEND_INTERVAL_MS || moved >= RESEND_DISTANCE_M
         if (!due) return
         // 失败后 30s 内不重复撞同一个错误；成功时间只在 sendLocation 成功后推进
-        if (now - lastAttemptElapsed < UPDATE_INTERVAL_MS) return
-        lastAttemptElapsed = now
-        scope.launch { sendLocation(location) }
+        if (lastAttemptElapsed != 0L && now - lastAttemptElapsed < UPDATE_INTERVAL_MS) return
+        scope.launch { sendLocation(location, target, token, UsbSource.AUTO_LOCATION) }
     }
 
-    private suspend fun sendLocation(location: Location): CameraLocationStatus {
-        if (!sending.compareAndSet(false, true)) {
-            return _status.value
-        }
-        return try {
+    private suspend fun sendLocation(
+        location: Location, target: CameraLocationChannel.Target, token: Long, source: UsbSource,
+    ): CameraLocationStatus = writes.withLock {
+        fun permitted() = token == revision && foreground && settings.cameraLocationEnabled
+        if (!permitted()) return@withLock _status.value
+        if (target != channel.target()) return@withLock CameraLocationStatus.WaitingForCamera
+        if (channel.busy(target)) return@withLock waiting(source)
+        if (!hasPermission()) return@withLock CameraLocationStatus.PermissionMissing
+        if (!isLocationServiceEnabled()) return@withLock CameraLocationStatus.LocationServiceDisabled
+        try {
             val payload = CameraLocationPayload.build(location)
-                ?: return CameraLocationStatus.Failed(-1).also {
+                ?: return@withLock CameraLocationStatus.Failed(-1).also {
                     _status.value = it
                 }
-            val result = channel.send(payload)
+            val result = channel.send(payload, target, source, ::permitted)
+            if (!permitted()) return@withLock _status.value
+            if (channel.target() != target) return@withLock CameraLocationStatus.WaitingForCamera
+            if (result.deferred) return@withLock waiting(source)
+            lastAttemptElapsed = SystemClock.elapsedRealtime()
             val next = when {
                 result.ok -> {
                     lastSendElapsed = SystemClock.elapsedRealtime()
@@ -340,25 +378,61 @@ class CameraLocationSyncManager @Inject constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            if (!permitted()) return@withLock _status.value
+            lastAttemptElapsed = SystemClock.elapsedRealtime()
             Timber.tag(TAG).w(e, "Send location failed")
             _status.value = CameraLocationStatus.Failed(-1)
             CameraLocationStatus.Failed(-1)
-        } finally {
-            sending.set(false)
         }
     }
 
-    private fun sendDisableIfPossible() {
-        if (!channel.isAvailable()) return
+    private fun requestClear() {
+        val token = revision
+        val target = channel.target()
+        if (target == null) {
+            _status.value = CameraLocationStatus.ClearUnconfirmed
+            return
+        }
+        _status.value = CameraLocationStatus.ClearPending
+        if (channel.busy(target)) {
+            channel.deferred(UsbSource.CLEAR_LOCATION)
+            NlFeedback.show(context, "已停止定位。请暂停监看并等待下载结束，才能清除机身旧位置。", long = true)
+        }
         scope.launch {
-            runCatching { channel.send(CameraLocationPayload.disabled()) }
-            eventLogger.event("gps_camera_disable")
+            fun current() = token == revision && !settings.cameraLocationEnabled
+            // Wait outside the PTP lock. A write already sent must complete before clearing.
+            // Never retain coordinates or retry an ambiguous on-wire failure.
+            val cleared = writes.withLock {
+                while (current() && target == channel.target()) {
+                    if (!foreground || channel.busy(target)) {
+                        delay(1_000)
+                        continue
+                    }
+                    val result = try {
+                        channel.send(CameraLocationPayload.disabled(), target, UsbSource.CLEAR_LOCATION) {
+                            current() && foreground
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        return@withLock false
+                    }
+                    if (!result.deferred) return@withLock result.ok
+                    delay(1_000)
+                }
+                false
+            }
+            if (!current()) return@launch
+            _status.value = if (cleared) CameraLocationStatus.Off else CameraLocationStatus.ClearUnconfirmed
+            if (foreground) NlFeedback.show(context, if (cleared) "机身位置已清除"
+                else "未确认清除旧位置，请检查原机身的位置设置", long = true)
+            eventLogger.event("gps_camera_disable", "ok" to cleared)
         }
     }
 
     private suspend fun requestFreshLocation(): Location? {
         bestLastKnownLocation()?.takeIf {
-            System.currentTimeMillis() - it.time <= RECENT_LAST_KNOWN_MS
+            System.currentTimeMillis() - it.time in 0L..RECENT_LAST_KNOWN_MS
         }?.let { return it }
 
         return withTimeoutOrNull(FRESH_FIX_TIMEOUT_MS) {

@@ -17,6 +17,25 @@ object NlGlass {
     fun dialog(context: Context): MaterialAlertDialogBuilder =
         MaterialAlertDialogBuilder(context, R.style.NlDialog)
 
+    /** Keep destructive and cancel actions separated, also when the button bar stacks. */
+    fun spaceDeleteActions(dialog: androidx.appcompat.app.AlertDialog) {
+        val positive = dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE) ?: return
+        val negative = dialog.getButton(android.content.DialogInterface.BUTTON_NEGATIVE) ?: return
+        val gap = (12 * positive.resources.displayMetrics.density + .5f).toInt()
+        val params = positive.layoutParams as? android.view.ViewGroup.MarginLayoutParams ?: return
+        params.marginStart = maxOf(gap, params.marginStart)
+        positive.layoutParams = params
+        val bar = negative.parent as? android.widget.LinearLayout ?: return
+        bar.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            val vertical = bar.orientation == android.widget.LinearLayout.VERTICAL
+            val desired = if (vertical) gap else 0
+            if (params.bottomMargin != desired) {
+                params.bottomMargin = desired
+                positive.layoutParams = params
+            }
+        }
+    }
+
     fun sheet(context: Context): BottomSheetDialog {
         val sheet = BottomSheetDialog(context)
         sheet.setOnShowListener {
