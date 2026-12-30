@@ -10,6 +10,8 @@ public final class Faces {
  boolean lostWrinkleSupport53;
  public boolean lostWrinkleSupport53(){return lostWrinkleSupport53;}
  private final Guides208.Box box208;
+ // Same neutral bitmap coordinates as rect. Optional for older sparse snapshots.
+ public float[] points257(){return box208==null?null:box208.points257();}
  private final boolean soleCandidate211;
  public final boolean soleCandidate211(){return soleCandidate211;}
  // Absence of detector metadata is not proof of an intentional size exclusion.

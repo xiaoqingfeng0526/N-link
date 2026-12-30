@@ -27,7 +27,7 @@ internal class PortraitLive109 private constructor(
         internal const val MAX_PIXELS=524288 // RGBA32UI, <= 8 MiB including texture padding.
         private fun key(r:FinishRecipe):FinishRecipe? {
             val p=r.color.portrait?.takeIf { it.active } ?:return null
-            if(p.steps.any { it.nativeTexture || it.algorithm=="body_skin_unify" })return null
+            if(p.steps.any { it.nativeTexture || org.nlink.portrait.Body46.isBody(it.algorithm) })return null
             return r.copy(color=r.color.copy(portrait=p.analysisKey()))
         }
         internal fun equalExceptStrength(a:FinishRecipe,b:FinishRecipe):Boolean =

@@ -11,6 +11,8 @@ public final class PortraitCore {
  public static final int UNCOUNTED_25=-1; // main-only export, never eligible for a single-person shortcut
  public static Field preparePacked(OrtOps o,int[] px,int W,int H,List<Faces.Region> regions,int allCount,String alg,Faces.Stop stop)throws Exception{
  if(W<=0||H<=0||(long)W*H!=px.length||(allCount!=UNCOUNTED_25&&allCount<regions.size()))throw new IllegalArgumentException("invalid neutral raster or target count");
+ if(Textured257.ID.equals(alg))return Textured257.prepare(o,px,W,H,regions,stop);
+ if(Wrinkles257.ID.equals(alg))return Wrinkles257.prepare(o,px,W,H,regions,stop);
  if(Unify187.MODEL.equals(alg))return Unify187.prepare(o,px,W,H,regions,stop);
  if(Wrinkle44.MODEL.equals(alg)) return WrinkleField44.prepare(o,px,W,H,regions,false,stop);
  Field field=new Field(W,H);

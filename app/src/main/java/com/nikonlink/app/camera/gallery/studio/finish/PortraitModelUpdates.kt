@@ -21,7 +21,7 @@ internal class PortraitModelUpdates internal constructor(
     private val pins: List<Pin>,
     private val receive: (String, (InputStream) -> Unit) -> Unit = ::getHttps
 ) {
-    constructor(context: Context) : this(PortraitHost.root(context.applicationContext), approved())
+    constructor(context: Context) : this(PortraitHost.root(context.applicationContext), current257())
 
     internal data class Pin(
         val id: String, val upstream: String, val bytes: Long, val hash: String,
@@ -31,7 +31,9 @@ internal class PortraitModelUpdates internal constructor(
             require(id.matches(Regex("[a-z0-9_]+")) && upstream.matches(Regex("[a-z0-9_]+")))
             require(hash.matches(SHA) && revision.matches(COMMIT) && bytes > 0)
         }
-        val source get() = "https://huggingface.co/$REPO/resolve/$revision/ml/exports/retouch/$id.onnx"
+        val source get() = if(revision == CURRENT257)
+            "https://huggingface.co/$REPO/resolve/$revision/models/retouch/$upstream.onnx"
+        else "https://huggingface.co/$REPO/resolve/$revision/ml/exports/retouch/$id.onnx"
     }
 
     enum class Local { CURRENT, MISSING, UPDATE, UNRECOGNIZED }
@@ -148,6 +150,21 @@ internal class PortraitModelUpdates internal constructor(
         private val COMMIT = Regex("[a-f0-9]{40}")
         private val SHA = Regex("[a-f0-9]{64}")
         private val installs = Mutex()
+
+        private const val CURRENT257 = "6dd21f4312b677545e42dab4e2d396c8f03971c7"
+        // Changed input/output contracts always get a separate local ID.
+        internal fun current257(): List<Pin> {
+            fun pin(id: String, name: String, size: Long) =
+                Pin(id, name, size, OrtOps.HASH[OrtOps.id(id)], CURRENT257)
+            return listOf(
+                pin("face_textured_smooth", "face_textured_smooth", 11433147),
+                pin("neutral_gray", "face_neutral_gray", 4944347),
+                pin("face_skin_affine187", "face_skin_unify", 10563620),
+                pin("face_wrinkles", "face_wrinkles", 18981583),
+                pin("face_blemish", "face_blemish", 17491899),
+                pin("body_skin_affine257", "body_skin_unify", 22827807)
+            )
+        }
 
         // Only add an upgrade edge after validating the adapter and old recipe replay.
         internal fun approved(): List<Pin> {

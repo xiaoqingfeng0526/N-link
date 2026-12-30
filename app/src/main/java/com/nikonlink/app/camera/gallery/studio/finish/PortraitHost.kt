@@ -15,7 +15,7 @@ import kotlinx.coroutines.CancellationException
 import java.io.File
 import java.security.MessageDigest
 
-/** B is a borrowed SDR RGB graph, before the creative look. No photos/weights in the APK. */
+/** B is a borrowed SDR RGB graph, before the creative look. The APK includes pinned weights, never user photos. */
 internal object PortraitHost {
     internal const val ANALYSIS="oriented-srgb-neutral-1280-v1"
     private fun installed117(context:Context)=File(context.noBackupFilesDir,"portrait-models-v01")
@@ -393,7 +393,7 @@ internal object PortraitHost {
             check(!closed)
             requireModelEpoch12()
             if(detachedOwner!=null)return detachedOwner.noPortraitWorkInRawRows18(top,bottom,layer)
-            if(modelEpoch12==null||prepared==null||outcome!=Outcome.READY||layer.steps.any{it.target!=Target.MAIN_FACE||it.algorithm=="body_skin_unify"}||
+            if(modelEpoch12==null||prepared==null||outcome!=Outcome.READY||layer.steps.any{it.target!=Target.MAIN_FACE||org.nlink.portrait.Body46.isBody(it.algorithm)}||
                 top<0||top>=bottom)return false
             val f=faces.maxByOrNull{it.bounds.width.toLong()*it.bounds.height}?:return false
             val b=f.bounds
@@ -785,7 +785,7 @@ internal object PortraitHost {
     // BodyStep46 needs every accepted face to veto arms/neck over another person.
     internal fun rankMain59(layer:PortraitLayer, phase:String?, previewReuse:Boolean, sharedSkin:Boolean) =
         !sharedSkin && phase!=null && !previewReuse &&
-            layer.steps.all { it.target==Target.MAIN_FACE && it.algorithm!=org.nlink.portrait.Body46.EFFECT }
+            layer.steps.all { it.target==Target.MAIN_FACE && !org.nlink.portrait.Body46.isBody(it.algorithm) }
 
     internal fun prepare(context:Context,uri:Uri,w:Int,h:Int,orientation:Int,layer:PortraitLayer,
                         neutral:()->Bitmap,warning:(String)->Unit,checkpoint:()->Unit,

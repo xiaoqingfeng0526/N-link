@@ -167,10 +167,11 @@ internal object MaskModels {
             }
         }
     }
-    private suspend fun replace(c:Context,m:MaskModel,progress:(Long)->Unit,local:Boolean=false,input:((InputStream)->Unit)->Unit)=
+    private suspend fun replace(c:Context,m:MaskModel,progress:(Long)->Unit,local:Boolean=false,onlyMissing:Boolean=false,input:((InputStream)->Unit)->Unit)=
         withContext(Dispatchers.IO){
             mutate.withLock{
                 val scope=currentCoroutineContext();val p=path(c,m);val wasDisabled=disabled(c,m)
+                if(onlyMissing && p.exists())return@withLock
                 val commit:((()->Unit)->Unit)={activate->
                     epochs12.changing(m.ordinal,Runnable {
                         try {
@@ -194,6 +195,10 @@ internal object MaskModels {
         replace(c,m,progress,local=true){use->checkNotNull(c.contentResolver.openInputStream(uri)){ "无法读取已选模型文件" }.use(use)}
     suspend fun download(c:Context,m:MaskModel,progress:(Long)->Unit)=
         replace(c,m,progress){use->fromRelease(checkNotNull(m.url),m.bytes,use)}
+    suspend fun restoreBundled258(c:Context,m:MaskModel,onlyMissing:Boolean=false){
+        require(m!=MaskModel.SUBJECT)
+        replace(c,m,{},onlyMissing=onlyMissing){use-> c.assets.open("ai-default/${m.id}.onnx").use(use) }
+    }
     suspend fun restoreBuiltIn(c:Context)=withContext(Dispatchers.IO){
         mutate.withLock{
             check(builtin(c,true)){ "内置模型校验失败" }

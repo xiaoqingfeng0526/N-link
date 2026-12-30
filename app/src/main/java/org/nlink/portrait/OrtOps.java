@@ -1,8 +1,8 @@
 package org.nlink.portrait;
 import ai.onnxruntime.*;import java.io.*;import java.util.*;import java.nio.*;import java.security.*;
 public final class OrtOps implements AutoCloseable {
- public static final String[] IDS={"textured","neutral_gray","face_skin_unify","body_skin_unify","blemish_multihead","wrinkles_v2","segformer_b0",YuNet185.OLD,YuNet185.NEW,Unify187.MODEL,Blemish231.ID};
- public static final String[] HASH={"7c733510531cabed1a449d02618cb62b8de10a15426a17c23bdb226703a05ff8","eb3a6170e17da6e64700a752e80cc25e597c1c4324d7c7e9642d343e07e82a5e","d79a3686c607d62144c213b8a066e0f97bcc1a4780a70bd1b6f61641a3af770f","01bb095fef4bdb82c7892bcee9d11b23f23794d7ac0c7de12c3b77321e40d661","7e9de14fe2a3009acf8706b58ddc90a6bf36c5b05d2d13a0ffdff4322867118e","4c04ca134d07574fea2ce291acf58c2424329a5b0bac776bc8aea479fa43e801","4054872cbc2e7a3c3c7249ecc5339ea3ee0781df20bf6a9210ba2cd26d42c04a",YuNet185.SHA_OLD,YuNet185.SHA_NEW,Unify187.SHA,Blemish231.SHA};
+ public static final String[] IDS={"textured","neutral_gray","face_skin_unify","body_skin_unify","blemish_multihead","wrinkles_v2","segformer_b0",YuNet185.OLD,YuNet185.NEW,Unify187.MODEL,Blemish231.ID,Textured257.ID,Wrinkles257.ID,Body257.ID};
+ public static final String[] HASH={"7c733510531cabed1a449d02618cb62b8de10a15426a17c23bdb226703a05ff8","eb3a6170e17da6e64700a752e80cc25e597c1c4324d7c7e9642d343e07e82a5e","d79a3686c607d62144c213b8a066e0f97bcc1a4780a70bd1b6f61641a3af770f","01bb095fef4bdb82c7892bcee9d11b23f23794d7ac0c7de12c3b77321e40d661","7e9de14fe2a3009acf8706b58ddc90a6bf36c5b05d2d13a0ffdff4322867118e","4c04ca134d07574fea2ce291acf58c2424329a5b0bac776bc8aea479fa43e801","4054872cbc2e7a3c3c7249ecc5339ea3ee0781df20bf6a9210ba2cd26d42c04a",YuNet185.SHA_OLD,YuNet185.SHA_NEW,Unify187.SHA,Blemish231.SHA,Textured257.SHA,Wrinkles257.SHA,Body257.SHA};
  public static String hash(File f)throws Exception{
    ModelCheck123 scope=ModelCheck123.active();
    Portrait195 meter195=Portrait195.current();long start=scope==null&&meter195==null?0:System.nanoTime(),bytes=0;
@@ -49,6 +49,12 @@ public final class OrtOps implements AutoCloseable {
  void counter(String name,long value){if(metrics!=null)metrics.add(name,value);}
  void measure(String name,long since){if(metrics!=null)metrics.time(name,System.nanoTime()-since);}
  long start(){return metrics==null?0:System.nanoTime();}
+ OrtSession.Result runModel257(String id,OrtSession ses,Map<String,OnnxTensor> inputs,Map<String,OnnxTensor> outputs)throws OrtException{
+   long now=start();counter(id+"InferenceAttempt",1);
+   try{OrtSession.Result result=ses.run(inputs,outputs);
+       counter(id+"InferenceSuccess",1);return result;}
+   finally{measure(id+"InferenceWall",now);}
+ }
  OrtSession.Result runModel(String id,OrtSession ses,Map<String,OnnxTensor> inputs)throws OrtException{
   long now=start();counter(id+"InferenceAttempt",1);
   if(detectorId185.equals(id))detectorReady=false;
@@ -72,7 +78,19 @@ public final class OrtOps implements AutoCloseable {
   return seg.alpha(nchw,()->halt!=null&&halt.stop());
  }
  public static int id(String name){int i=Arrays.asList(IDS).indexOf(name);if(i<0)throw new IllegalArgumentException(name);return i;}
- public static void verify(File d,String name)throws Exception{if(Blemish231.ID.equals(name)){Blemish231.checked(d,false);return;}if(YuNet185.supports(name)){YuNet185.snapshot(d,name);return;}int i=id(name);File f=new File(d,name+".onnx");if(!f.isFile())throw new FileNotFoundException(name);if(!HASH[i].equals(hash(f)))throw new IOException("MODEL_CORRUPT "+name);}
+ OrtEnvironment environment257(){return env;}
+ void barrier257() throws Exception {if(cpu31!=null)cpu31.await();}
+ private static boolean bound257(String id){
+   return Blemish231.ID.equals(id)||Textured257.ID.equals(id)||Wrinkles257.ID.equals(id)||Body257.ID.equals(id);
+ }
+ private static byte[] checked257(File dir,String id,boolean load)throws Exception{
+   if(Textured257.ID.equals(id))return Textured257.checked(dir,load);
+   if(Wrinkles257.ID.equals(id))return Wrinkles257.checked(dir,load);
+   if(Body257.ID.equals(id))return Body257.checked(dir,load);
+   if(Blemish231.ID.equals(id))return Blemish231.checked(dir,load);
+   throw new IllegalArgumentException(id);
+ }
+ public static void verify(File d,String name)throws Exception{if(bound257(name)){checked257(d,name,false);return;}if(YuNet185.supports(name)){YuNet185.snapshot(d,name);return;}int i=id(name);File f=new File(d,name+".onnx");if(!f.isFile())throw new FileNotFoundException(name);if(!HASH[i].equals(hash(f)))throw new IOException("MODEL_CORRUPT "+name);}
  OrtSession session(String model)throws Exception{
    boolean detector=YuNet185.supports(model);
    byte[] graph=null;
@@ -82,14 +100,14 @@ public final class OrtOps implements AutoCloseable {
      graph=YuNet185.snapshot(dir,model);
    }
    OrtSession s=sessions.get(model);
-   if(s!=null){if(Blemish231.ID.equals(model))verify(dir,model);return s;}
+   if(s!=null){if(bound257(model))verify(dir,model);return s;}
    if(detector){
      detectorReady=false;
      detectorEpoch=DetectorIdleP1.epoch();
      detectorRoot=dir.getCanonicalPath()+"\u0000"+YuNet185.expected(model);
    }
    // A warm session must never bypass the on-disk model integrity check.
-   if(Blemish231.ID.equals(model))graph=Blemish231.checked(dir,true);
+   if(bound257(model))graph=checked257(dir,model,true);
    else if(!detector)verify(dir,model);
    if(detector){
      s=DetectorIdleP1.take(detectorRoot,detectorEpoch);
@@ -110,7 +128,7 @@ public final class OrtOps implements AutoCloseable {
  public float[] forward(String id,float[] chw,int side,int ch)throws Exception {
    return forward(id,chw,side,ch,null);
  }
- private OrtSession.Result run108(String id,OrtSession s,Map<String,OnnxTensor> input,Faces.Stop stop)throws Exception {
+ OrtSession.Result run108(String id,OrtSession s,Map<String,OnnxTensor> input,Faces.Stop stop)throws Exception {
    if(body108==null||!body108.interruptible||!Body46.EFFECT.equals(id))return runModel(id,s,input);
    long now=start();counter(id+"InferenceAttempt",1);
    try{OrtSession.Result result=BodyRun108.run(s,input,stop);counter(id+"InferenceSuccess",1);return result;}

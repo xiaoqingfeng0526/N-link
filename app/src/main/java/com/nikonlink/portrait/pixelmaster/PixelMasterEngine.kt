@@ -265,11 +265,14 @@ class PixelMasterEngine @JvmOverloads constructor(
     private val algorithms=ids.map { Algorithm(it,"pm-hf-d5d755b-yunet2023-b0-r3",OrtOps.HASH[OrtOps.id(it)],0) } +
         Algorithm(Body46.EFFECT,"pm-d5d755b-selfie6-627b6003-yunet-v1",OrtOps.HASH[OrtOps.id(Body46.EFFECT)],0) +
         Algorithm("face_skin_affine187","pm-affine-a1788388-balance186-r1",OrtOps.HASH[OrtOps.id("face_skin_affine187")],0) +
-        Algorithm(org.nlink.portrait.Blemish231.ID,org.nlink.portrait.Blemish231.REV,org.nlink.portrait.Blemish231.SHA,0)
+        Algorithm(org.nlink.portrait.Blemish231.ID,org.nlink.portrait.Blemish231.REV,org.nlink.portrait.Blemish231.SHA,0) +
+        Algorithm(org.nlink.portrait.Textured257.ID,org.nlink.portrait.Textured257.REV,org.nlink.portrait.Textured257.SHA,0) +
+        Algorithm(org.nlink.portrait.Wrinkles257.ID,org.nlink.portrait.Wrinkles257.REV,org.nlink.portrait.Wrinkles257.SHA,0) +
+        Algorithm(org.nlink.portrait.Body257.ID,org.nlink.portrait.Body257.REV,org.nlink.portrait.Body257.SHA,0)
     override fun capabilities()=if(closed) emptyList() else algorithms
     override fun probe(modelRoot:File,algorithm:Algorithm):ModelState=probeAll(modelRoot,listOf(algorithm))
     private fun required103(effects:List<Algorithm>,detector:String):List<String> {
-        val body=effects.any{it.id==Body46.EFFECT}
+        val body=effects.any{Body46.isBody(it.id)}
         return buildList{
             addAll(effects.map{it.id})
             if(effects.any{it.id!=Body46.EFFECT})add("segformer_b0")
@@ -284,16 +287,21 @@ class PixelMasterEngine @JvmOverloads constructor(
     internal fun probeAll(modelRoot:File,effects:List<Algorithm>):ModelState = probe108(modelRoot,effects,null)
     private fun probe108(modelRoot:File,effects:List<Algorithm>,call:Body46.Call108?):ModelState {
         if(closed||effects.isEmpty()||effects.any{it !in algorithms})return ModelState(Outcome.UNSUPPORTED)
-        val body=effects.any{it.id==Body46.EFFECT}
+        val body=effects.any{Body46.isBody(it.id)}
         val detector=org.nlink.portrait.YuNet185.preferred(modelRoot)
         val required=required103(effects,detector)
         val missing=required.filter{!File(modelRoot,it+".onnx").isFile}
         if(missing.isNotEmpty())return ModelState(Outcome.MODEL_MISSING,missing)
         return try{
-            val bodyIds=setOf("selfie6_v1",detector,Body46.EFFECT)
+            val bodyId=effects.firstOrNull { Body46.isBody(it.id) }?.id
+            val bodyIds=setOf("selfie6_v1",detector,bodyId ?: Body46.EFFECT)
             val others=required.filterNot{body && it in bodyIds}
             val scope=ModelCheck123.active()
-            fun verifyBody(){if(call!=null)call.verifyOnce(modelRoot) else if(body)Body46.verify(modelRoot)}
+            fun verifyBody() {
+                if (bodyId != null) {
+                    if(call!=null)call.verifyOnce(modelRoot,bodyId) else Body46.verify(modelRoot,bodyId)
+                }
+            }
             if(scope==null){
                 verifyBody()
                 others.forEach{OrtOps.verify(modelRoot,it)}
@@ -326,9 +334,9 @@ class PixelMasterEngine @JvmOverloads constructor(
         if(request.cancel.isCanceled())return Preparation(Outcome.CANCELED)
         val effects=listOf(request.algorithm)+others
         require(targets.size==effects.size)
-        val withBody=effects.last().id==Body46.EFFECT
-        require(effects.dropLast(1).none{it.id==Body46.EFFECT})
-        if(withBody)require(targets.last().strategy==Target.MAIN_FACE)
+        val withBody=Body46.isBody(effects.last().id)
+        require(effects.dropLast(1).none{Body46.isBody(it.id)})
+        if(effects.last().id==Body46.EFFECT)require(targets.last().strategy==Target.MAIN_FACE)
         val arm=if(withBody&&com.nikonlink.app.BuildConfig.DEBUG)arm108.get() else null
         val call=arm?.let{Body46.Call108(metrics12,it!="base",if(it=="four"||it=="fourArena")4 else 2,
             it=="arena"||it=="fourArena",it=="poll")}
@@ -358,7 +366,7 @@ class PixelMasterEngine @JvmOverloads constructor(
             try{
                 val stop=Faces.Stop{request.cancel.isCanceled()}
                 if(arm!=null)call?.bind(bm,ar)
-                if(withBody && effects.size==1){
+                if(request.algorithm.id==Body46.EFFECT && effects.size==1){
                     ops?.close();ops=null
                     val body=BodyStep46.prepare(modelRoot,request.frame,request.algorithm,bm,emptyList(),stop,call108=call,minFacePercent208=min208)
                     return Preparation(Outcome.READY,body)
@@ -383,7 +391,7 @@ class PixelMasterEngine @JvmOverloads constructor(
                 if(detachGeometry49 || mainOnly || previewPolicy25>=0 || others.isNotEmpty())ops?.releaseGeometry49()
                 Faces.check(stop)
                 if(faces.isEmpty()){
-                    if(!withBody)return Preparation(Outcome.NO_FACE,diagnostic="no accepted bitmap face")
+                    if(!withBody || effects.last().id==org.nlink.portrait.Body257.ID)return Preparation(Outcome.NO_FACE,diagnostic="no accepted bitmap face")
                     // Face segmentation and the body model have independent confidence gates.
                     // An empty face field has no support. Never invent a face ID to unlock the body.
                     require(targets.none{it.strategy==Target.SELECTED_THIS_IMAGE}){"当前照片无法确认点选人脸"}
@@ -438,7 +446,7 @@ class PixelMasterEngine @JvmOverloads constructor(
                     try {
                         // The original face catalogue and neutral pixels stay owned by this call.
                         // Only CPU support analysis overlaps. HTP runs in normal order on the owner.
-                        if(arm=="overlap125" && branch31==null && sharedRegions44==null &&
+                        if(arm=="overlap125" && effects.last().id==Body46.EFFECT && branch31==null && sharedRegions44==null &&
                             targets.all{it.strategy==Target.MAIN_FACE} && order.last()==effects.lastIndex &&
                             effects.size>1 && !request.cancel.isCanceled()){
                             val main=catalog.maxByOrNull{it.bounds.width.toLong()*it.bounds.height}
@@ -451,7 +459,7 @@ class PixelMasterEngine @JvmOverloads constructor(
                         }
                         for(i in if(branch31==null || five108)order else order.drop(1)+order.first()){
                             val effect=effects[i]
-                            if((min208==0 || blocked.isEmpty()) && pair201 && effect.id=="wrinkles_v2" && arm==null && withBody &&
+                            if((min208==0 || blocked.isEmpty()) && pair201 && effect.id=="wrinkles_v2" && arm==null && effects.last().id==Body46.EFFECT &&
                                 branch31==null && sharedRegions44==null && previewPolicy25<0 &&
                                 catalog.size==1 && targets.all{it.strategy==Target.MAIN_FACE} &&
                                 order.last()==effects.lastIndex && !org.nlink.portrait.Htp14.rgbEnabled() &&
@@ -470,17 +478,18 @@ class PixelMasterEngine @JvmOverloads constructor(
                                 if(cpu201!=null)report201=child201
                                 metrics12?.add(if(cpu201!=null)"Body201Started" else "Body201Denied",1)
                             }
-                            if(effect.id==Body46.EFFECT){
+                            if(Body46.isBody(effect.id)){
                                 check(i==order.last() && (branch31==null || five108 && fields.size==i))
                                 ops?.close();ops=null
                                 val ahead=cpu201
                                 if(ahead==null) {
-                                    fields.add(BodyStep46.prepare(modelRoot,request.frame,effect,bm,catalog,stop,targets,call108=call,minFacePercent208=min208))
+                                    fields.add(BodyStep46.prepare(modelRoot,request.frame,effect,bm,catalog,stop,targets,call108=call,minFacePercent208=min208,
+                                        allowed257=needed[i].map{it.id}.toSet()))
                                 }else{
                                     // No cross-thread transfer of an open ORT session or mutable selection.
                                     val prepared=ahead.take{Faces.check(stop)}
                                     try{
-                                        Body46.verify(modelRoot)
+                                        Body46.verify(modelRoot,effect.id)
                                         Faces.check(stop)
                                         fields.add(prepared)
                                     }catch(e:Throwable){prepared.close();throw e}
@@ -595,7 +604,7 @@ class PixelMasterEngine @JvmOverloads constructor(
      * entry and publishes only after the generation and selection checks pass. */
     internal fun update25(root:File,frame:FrameKey,policy:Int,old:List<PreparedPortrait>,
                           steps:List<Pair<Algorithm,Selection>>,free:Long,checkpoint:()->Unit):Update25?{
-        if(steps.any{it.first.id==Body46.EFFECT}||!canUpdate25(root,frame,policy))return null
+        if(steps.any{Body46.isBody(it.first.id)}||!canUpdate25(root,frame,policy))return null
         val seed=seed25?:return null
         val prior=old.associate{p->
             require(p is Prepared&&p.frame==frame&&p.faces==seed.catalog)

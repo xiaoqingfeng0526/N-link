@@ -9,7 +9,12 @@ final class Guides208 extends ArrayList<float[]> {
     static final class Box {
         final float w,h;
         final int activeW,activeH;
-        Box(float w,float h,int activeW,int activeH) {
+        private final float[] points257;
+        float[] points257(){return points257==null?null:points257.clone();}
+        Box(float w,float h,int activeW,int activeH) {this(w,h,activeW,activeH,null);}
+        Box(float w,float h,int activeW,int activeH,float[] points) {
+            if(points!=null && points.length!=10)throw new IllegalArgumentException("YuNet five points");
+            points257=points==null?null:points.clone();
             this.w=w;this.h=h;this.activeW=activeW;this.activeH=activeH;
         }
         boolean permits(int width,int height,int percent) {

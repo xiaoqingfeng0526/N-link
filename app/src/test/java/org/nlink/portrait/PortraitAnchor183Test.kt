@@ -34,9 +34,9 @@ class PortraitAnchor183Test {
         OriginalPortrait.plan24(layer,frame,frame.width,frame.height,found).steps.map{step->step.map{it.id}}
 
     @Test fun rejectLostOrReindexedAcrossAllFiveSteps() {
-        val legacy=all.filterNot{it.id=="face_skin_affine187" || it.id=="face_blemish"}
+        val legacy=all.filter{it.id in setOf("textured","neutral_gray","face_skin_unify","wrinkles_v2","blemish_multihead")}
         assertEquals(5,legacy.size)
-        for(alg in legacy){
+        for(alg in all){
             val step=chosen(alg.id,0)
             val persisted=restore(step)
             assertEquals(step,persisted)
@@ -67,9 +67,9 @@ class PortraitAnchor183Test {
         }
     }
     @Test fun affineSkin187RejectsLostOrReindexedAndSharesOnlyTheSlot(){
-        assertEquals(7,all.size)
+        assertEquals(10,all.size)
         assertEquals(setOf("textured","neutral_gray","face_skin_unify","face_skin_affine187",
-            "wrinkles_v2","blemish_multihead","face_blemish"),all.map{it.id}.toSet())
+            "wrinkles_v2","blemish_multihead","face_blemish","face_textured_smooth","face_wrinkles","body_skin_affine257"),all.map{it.id}.toSet())
         val modern=chosen("face_skin_affine187",0)
         val previous=chosen("face_skin_unify",0)
         assertEquals(restore(modern),modern)

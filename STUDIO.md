@@ -12,7 +12,7 @@
 - 画笔、修复、单图选脸、仅限 JPEG 的塑形或底色等需在目标底片重选。对依赖画幅的调整检查方向和比例。自动语义蒙版传递参数，恢复时在目标原片上生成。缺失的素材或模型不能靠恢复记录重新下载。
 - 人像分析与强度混合分离。当前预览可按已完成分析复用匹配的面部步骤，包括单项归零与恢复。修改目标人物、改变模型版本或缺少所需数据时仍需重新计算。编辑会话中的预览场不会充当原尺寸交付结果。
 
-模型版本、独立安装入口与兼容性见 [模型核对表](MODEL_VERSIONS.md)。
+默认构建包含全部 21 份 ONNX 文件，覆盖当前功能和历史配方。缺文件或校验不符会阻止打包。首次启动另需约 299 MB 空间用于准备文件型模型，无需联网下载。模型版本与兼容性见 [模型核对表](MODEL_VERSIONS.md)。
 
 ## 源码构建
 
@@ -25,10 +25,12 @@
 
 ```sh
 ./gradlew --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx6144m -Dfile.encoding=UTF-8' \
-  -Pkotlin.compiler.execution.strategy=in-process -PnlinkArm64Only=true \
+  -Pkotlin.compiler.execution.strategy=in-process \
   :app:assemblePreview :app:checkPreviewDuplicateClasses :app:testPreviewUnitTest
 ```
 
 图库手动编辑、拍摄时快照及补 RAW 的相关验证位于 `app/src/test/java/com/nikonlink/app/camera/gallery/studio/finish`。重点查看 CaptureRecipe256Test、CaptureContinuation256Test、CaptureMapping256Test、PortraitGate202Test 和 PortraitStrength256Test。离线测试覆盖的是来源核验、保存、撤销和预览复用规则。相机实拍、同图真机显示和导出的端到端复核仍需配套硬件。
+
+构建后执行 `python tools/studio/check_models.py app/build/outputs/apk/preview/app-preview.apk` 核对全部模型。仅生成 ARM64 包可传入 `-PnlinkArm64Only=true`，模型集合保持不变。
 
 构建后可执行 `python tools/studio/check_runtime.py app/build/outputs/apk/preview/app-preview.apk app/libs/qnn-runtime-2.42.0.aar`。若依赖来自 Maven 缓存，第二个路径改为实际归档路径。脚本逐项验证 19 个 ARM64 QNN 库及两份声明，不对模型是否实际执行于 NPU 作判断。

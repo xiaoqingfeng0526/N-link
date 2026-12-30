@@ -48,7 +48,8 @@ class MaskModelsActivity : ComponentActivity() {
         suspend fun refresh(force:Boolean=false){
             states=withContext(Dispatchers.IO){MaskModel.entries.associateWith{MaskModels.state(app,it,force)}}
         }
-        LaunchedEffect(Unit){refresh()}
+        val settingUp by BundledModels258.preparing.collectAsState()
+        LaunchedEffect(settingUp){if(!settingUp)refresh()}
         fun operation(part:MaskModel,success:String,block:suspend ((Long)->Unit)->Unit) {
             if(running!=null)return
             running=part;status="";received=0
@@ -77,7 +78,7 @@ class MaskModelsActivity : ComponentActivity() {
                 verticalArrangement=Arrangement.spacedBy(12.dp)){
                 item("explain"){
                     Column(verticalArrangement=Arrangement.spacedBy(6.dp)){
-                        Text("仅在此处主动下载模型。照片和推理均留在设备上。")
+                        Text("模型已内置，初次使用会在本机准备。照片和推理均留在设备上。")
                         if(requested!=null)Text("请为编辑器安装或启用「${requested.label}」，然后返回重试。")
                         if(status.isNotBlank())Text(status,Modifier.testTag("mask_model_feedback"),color=MaterialTheme.colorScheme.primary)
                         running?.let{part->
@@ -122,7 +123,10 @@ class MaskModelsActivity : ComponentActivity() {
                                     },enabled=!busy,modifier=Modifier.testTag("import_${part.name}")){
                                         Text(if(installed)"离线更新" else "离线导入")
                                     }
-                                    if(part.url!=null)TextButton({
+                                    if(part!=MaskModel.SUBJECT && !installed)TextButton({
+                                        operation(part,"已恢复内置模型"){MaskModels.restoreBundled258(app,part)}
+                                    },enabled=!busy){Text("恢复内置")}
+                                    if(part.url!=null && installed)TextButton({
                                         operation(part,"已下载并校验 ${part.label}"){progress->MaskModels.download(app,part,progress)}
                                     },enabled=!busy,modifier=Modifier.testTag("download_${part.name}")){
                                         Text(if(installed)"下载重装" else "下载")

@@ -81,6 +81,45 @@ if(htpLab) {
         providers.gradleProperty("nlink12Fresh42051Scope").orNull=="true")
 }
 
+// Source builds need the pinned local model inputs. Never silently ship a partial APK.
+val offlineAi258 = file("src/main/assets/ai-default")
+val checkOfflineAi258 = tasks.register("checkOfflineAi258") {
+    inputs.dir(offlineAi258)
+    val fixed = mapOf(
+        file("src/main/assets/aesdistill/aesdistill_predict.onnx") to "5b056c996358fc05f9be08cda1b5308552a64292d1444aa70dcd9aef105d6c47",
+        file("src/main/assets/lumen/subject/u2netp.onnx") to "309c8469258dda742793dce0ebea8e6dd393174f89934733ecc8b14c76f4ddd8"
+    )
+    inputs.files(fixed.keys)
+    doLast {
+        for ((model, hash) in fixed) {
+            check(MessageDigest.getInstance("SHA-256").digest(model.readBytes()).joinToString(""){"%02x".format(it)} == hash) {
+                "Missing or unexpected fixed model: ${model.name}"
+            }
+        }
+        val files = offlineAi258.resolve("index.tsv").readLines().map { line ->
+            val (id, size, hash) = line.split('\t')
+            check(id.matches(Regex("[a-z0-9_-]+")))
+            val model = offlineAi258.resolve("$id.onnx")
+            check(model.isFile && model.length() == size.toLong()) { "Missing model data for $id. See MODEL_VERSIONS.md." }
+            val digest = MessageDigest.getInstance("SHA-256")
+            model.inputStream().use { input ->
+                val buf = ByteArray(131072)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    digest.update(buf,0,n)
+                }
+            }
+            check(digest.digest().joinToString("") { "%02x".format(it) } == hash) { "Unexpected model $id" }
+            model.name
+        }
+        check(files.size == 19 && files.toSet() == offlineAi258.listFiles()!!.filter { it.extension=="onnx" }.map { it.name }.toSet())
+    }
+}
+tasks.matching { it.name.startsWith("merge") && it.name.endsWith("Assets") }.configureEach {
+    dependsOn(checkOfflineAi258)
+}
+
 android {
     namespace = "com.nikonlink.app"
     compileSdk = 35

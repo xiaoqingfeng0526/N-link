@@ -54,6 +54,7 @@ class NLinkApp : Application(), Configuration.Provider {
         super.onCreate()
         eventLogger.installCrashHandler()
         initLogging()
+        com.nikonlink.app.camera.gallery.studio.finish.BundledModels258.start(this)
         createNotificationChannels()
         scheduleHealthCheck()
         // 只观察前台/连接/权限，不改连接链路；关闭时立即停更。

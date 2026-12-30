@@ -562,7 +562,7 @@ internal fun portraitRecipe249(r:FinishRecipe):Boolean {
     return !r.export.ultraHdr && r.automaticMasks.isEmpty() &&
         r.color==ColorLayer(portrait=p) && r.photoLocal.neutral &&
         r.photoCrop.isIdentity && r.layout==LayoutLayer() && r.marks==MarksLayer() &&
-        p.steps.size<=4 && p.steps.none { it.nativeTexture || it.algorithm=="body_skin_unify" }
+        p.steps.size<=4 && p.steps.none { it.nativeTexture || org.nlink.portrait.Body46.isBody(it.algorithm) }
 }
 
 /** A TextureView change republishes the pair (request, target). An ordinary exact

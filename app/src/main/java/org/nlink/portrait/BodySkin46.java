@@ -110,6 +110,59 @@ final class BodySkin46 {
         return true;
     }
 
+
+    /** Strict per-person ownership for the reference-conditioned model. Validate the
+     * selected component independently. Two other people touching away from it must
+     * neither veto this person nor become evidence that either is separately safe. */
+    static boolean isolate257(float[] p,List<float[]> eyes,int chosen,int w,int h,int[] range)throws IOException{
+        if(p.length!=6*N || chosen<0 || chosen>=eyes.size() || eyes.size()>=16)return false;
+        for(float[] eye:eyes)if(!validEye(eye,w,h))return false;
+        float[] eye=eyes.get(chosen);
+        byte[] fg=new byte[N];
+        int seed=-1;
+        for(int i=0;i<N;i++){
+            int k=i*6;
+            validate(p,k);
+            if(p[k]<.80f)fg[i]=1;
+            if(p[k+3]>.55f && Math.abs((i%SIDE+.5)*w/SIDE-eye[0])<1.1*eye[2]
+                    && Math.abs((i/SIDE+.5)*h/SIDE-eye[1])<eye[2])seed=i;
+        }
+        if(seed<0||fg[seed]!=1)return false;
+        int[] stack=new int[N];
+        int size=flood(fg,seed,stack),left=SIDE,right=-1,hits=0;
+        for(int j=0;j<size;j++){
+            int i=stack[j];
+            left=Math.min(left,i%SIDE);right=Math.max(right,i%SIDE);
+            if(p[i*6+3]<=.55f)continue;
+            double sx=(i%SIDE+.5)*w/SIDE,sy=(i/SIDE+.5)*h/SIDE;
+            double x=(sx-eye[0])/eye[2],y=(sy-eye[1])/eye[2];
+            // An ambiguous or unaccounted-for face on this component vetoes all its skin.
+            if(Math.abs(x)>1.95 || y< -2.25 || y>2.6)return false;
+            for(int k=0;k<eyes.size();k++)if(k!=chosen){
+                float[] g=eyes.get(k);
+                double dx=(sx-g[0])/g[2],dy=(sy-g[1])/g[2];
+                if(Math.abs(dx)<=1.95 && dy>=-2.25 && dy<=2.6)return false;
+            }
+            if(Math.abs(x)<1.1 && Math.abs(y)<1)hits++;
+        }
+        if(hits<24)return false;
+        // All raw eyes veto, even if their own face has no reliable skin or was
+        // excluded by the user. Demand a real background gutter, never split by distance.
+        for(int k=0;k<eyes.size();k++)if(k!=chosen){
+            float[] g=eyes.get(k);
+            if((g[0]+1.1*g[2])*SIDE/w>=left-3 && (g[0]-1.1*g[2])*SIDE/w<right+4)return false;
+        }
+        for(int i=0;i<N;i++)if(fg[i]==1){
+            int x=i%SIDE;
+            if(x>=left-3&&x<=right+3)return false;
+        }
+        for(int i=0;i<N;i++)if(fg[i]!=2){
+            Arrays.fill(p,6*i,6*i+6,0f);p[6*i]=1f;
+        }
+        range[0]=left;range[1]=right+1;
+        return true;
+    }
+
     private static boolean validEye(float[] eye,int w,int h) {
         return eye.length==4 && Float.isFinite(eye[0]+eye[1]+eye[2]+eye[3])
                 && eye[0]>=0 && eye[1]>=0 && eye[0]<w && eye[1]<h

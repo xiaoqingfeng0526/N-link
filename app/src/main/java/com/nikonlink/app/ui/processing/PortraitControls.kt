@@ -32,7 +32,8 @@ import java.io.File
 import java.security.MessageDigest
 
 internal object PortraitLocalInstall {
-    private val ids=listOf("face_skin_affine187","segformer_b0","textured","neutral_gray","face_skin_unify","wrinkles_v2","blemish_multihead",Blemish231.ID,org.nlink.portrait.YuNet185.NEW,org.nlink.portrait.YuNet185.OLD,"selfie6_v1","body_skin_unify")
+    private val ids=listOf("face_skin_affine187","segformer_b0","textured","neutral_gray","face_skin_unify","wrinkles_v2","blemish_multihead",Blemish231.ID,org.nlink.portrait.YuNet185.NEW,org.nlink.portrait.YuNet185.OLD,"selfie6_v1","body_skin_unify",
+        "face_textured_smooth","face_wrinkles","body_skin_affine257","face_neutral_gray")
     @Synchronized fun inventory(context:Context):List<Pair<String,Long>> = ids.mapNotNull { id ->
         File(PortraitHost.root(context),"$id.onnx").takeIf{it.isFile}?.let{id to it.length()}
     }
@@ -77,8 +78,12 @@ internal object PortraitLocalInstall {
                 }
                 val result=digest.digest().joinToString(""){"%02x".format(it.toInt() and 255)}
                 // Both releases use face_skin_unify.onnx upstream. Resolve only by the verified digest.
-                val id=if(offered=="face_skin_unify" && result==OrtOps.HASH[OrtOps.id("face_skin_affine187")])
-                    "face_skin_affine187" else offered
+                val id=when {
+                    offered=="face_skin_unify" && result==OrtOps.HASH[OrtOps.id("face_skin_affine187")] -> "face_skin_affine187"
+                    offered=="body_skin_unify" && result==org.nlink.portrait.Body257.SHA -> "body_skin_affine257"
+                    offered=="face_neutral_gray" -> "neutral_gray"
+                    else -> offered
+                }
                 require(id !in pending){"选择了重复模型文件"}
                 pending[id]=dst
                 pending.remove("#staging")
@@ -118,9 +123,12 @@ internal fun PortraitControls(source:String?,store:FinishStore,recipe:FinishReci
     val context=store.context
     val scope=rememberCoroutineScope()
     val algorithms=remember { PortraitHost.algorithms }
-    val labels=mapOf("textured" to "保留纹理磨皮","neutral_gray" to "中性灰磨皮","face_skin_unify" to "面部匀肤","face_skin_affine187" to "均衡匀肤（实验）","wrinkles_v2" to "面部祛皱","blemish_multihead" to "面部祛瑕",Blemish231.ID to "新版面部祛瑕","body_skin_unify" to "身体匀肤（实验）")
+    val labels=mapOf("textured" to "保留纹理磨皮","neutral_gray" to "中性灰磨皮","face_skin_unify" to "面部匀肤","face_skin_affine187" to "均衡匀肤（实验）","wrinkles_v2" to "面部祛皱","blemish_multihead" to "面部祛瑕",Blemish231.ID to "新版面部祛瑕","body_skin_unify" to "身体匀肤（实验）",
+        "face_textured_smooth" to "新版质感磨皮","face_wrinkles" to "新版祛皱","body_skin_affine257" to "新版身体匀肤")
     var notice by remember(source){mutableStateOf("")}
     var installing by remember {mutableStateOf(false)}
+    var report257 by remember {mutableStateOf<PortraitModelUpdates.Report?>(null)}
+    val updates257=remember(context){PortraitModelUpdates(context)}
     var moving by remember(source){mutableStateOf(false)}
     var managing by remember(source){mutableStateOf(false)}
     var deleteId by remember(source){mutableStateOf<String?>(null)}
@@ -158,7 +166,8 @@ internal fun PortraitControls(source:String?,store:FinishStore,recipe:FinishReci
     val selected=steps.firstOrNull{it.algorithm==focused}
     val muted=muted256?.takeIf{it.first==layer && it.second.algorithm==focused}?.second
     val current=selected?:dragStart?.copy(strength=0f)?:muted?:layer?.takeUnless{it.active}?:steps.firstOrNull()
-    val ready=!installing&&!checking&&!moving
+    val settingUp by BundledModels258.preparing.collectAsState()
+    val ready=!installing&&!checking&&!moving&&!settingUp
     fun applyStep(step:PortraitLayer){
         if(latest?.incompatible199(algorithms)!=null)return
         latestEdit(PortraitLayer.combine(latest?.steps.orEmpty()+step))
@@ -167,11 +176,18 @@ internal fun PortraitControls(source:String?,store:FinishStore,recipe:FinishReci
         notice=""
         muted256=null
         if(steps.any{it.algorithm==a.id}){focused=a.id;return}
-        val skin=setOf("face_skin_unify","face_skin_affine187")
-        val old=steps.firstOrNull{(it.algorithm in smoothing && a.id in smoothing)||(it.algorithm in skin && a.id in skin)}
+        val old=steps.firstOrNull{PortraitLayer.slot(it.algorithm)==PortraitLayer.slot(a.id)}
+        if(a.id==org.nlink.portrait.Body46.EFFECT && old!=null && old.target!=Target.MAIN_FACE){
+            notice="旧版身体匀肤只支持主脸。请先选择仅主脸。"
+            return
+        }
         val single=if(Blemish231.supports(a.id))
             PortraitBlemish231.choose(layer,a.id).steps.single{it.algorithm==a.id}
-        else old?.copy(algorithm=a.id,revision=a.revision,models=a.modelPackSha256)
+        else if(a.id==org.nlink.portrait.Body46.EFFECT || a.id==org.nlink.portrait.Body257.ID)
+            PortraitLayer(a.id,a.revision,a.modelPackSha256,old?.strength?:1f,
+                target=old?.target ?: if(a.id==org.nlink.portrait.Body46.EFFECT)Target.MAIN_FACE else Target.ALL_RELIABLE)
+        else old?.copy(algorithm=a.id,revision=a.revision,models=a.modelPackSha256,nativeTexture=old.nativeTexture && a.id in smoothing,
+            projectedMain243=old.projectedMain243 && a.id in smoothing)
             ?:PortraitLayer(a.id,a.revision,a.modelPackSha256,1f,target=Target.MAIN_FACE)
         val start=layer
         val epoch231=PortraitHost.modelGeneration.value
@@ -191,7 +207,8 @@ internal fun PortraitControls(source:String?,store:FinishStore,recipe:FinishReci
             catch(e:PortraitHost.Unavailable){
                 if(owner231!==latestOwner231 || start!=latest)return@launch
                 notice=if(e.outcome==com.nikonlink.portrait.api.Outcome.MODEL_MISSING)
-                    if(a.id=="body_skin_unify")"请先导入 body_skin_unify.onnx、selfie6_v1.onnx 和检测模型（face_detection_yunet_2026may.onnx 或 yunet_2023mar.onnx）。"
+                    if(a.id=="body_skin_affine257")"请导入新版 body_skin_unify.onnx（SHA-256 开头 05fa0b44）、selfie6_v1.onnx、segformer_b0.onnx 和检测模型。"
+                    else if(org.nlink.portrait.Body46.isBody(a.id))"请先导入 body_skin_unify.onnx、selfie6_v1.onnx 和检测模型（face_detection_yunet_2026may.onnx 或 yunet_2023mar.onnx）。"
                     else if(a.id=="face_skin_affine187")"请导入新版 face_skin_unify.onnx（SHA-256 开头 a1788388）、segformer_b0.onnx 和检测模型。"
                     else "请先导入 "+a.id+".onnx、segformer_b0.onnx 和检测模型（face_detection_yunet_2026may.onnx 或 yunet_2023mar.onnx）。" else "模型校验失败，请重新导入。"
             }finally{checking=false}
@@ -209,18 +226,22 @@ internal fun PortraitControls(source:String?,store:FinishStore,recipe:FinishReci
         TextButton({focused=null;muted256=null;notice="";edit(null)},enabled=ready&&layer!=null){Text("全部关闭")}
     }
     Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)){
+        effectChip("face_textured_smooth","新版质感磨皮")
         effectChip("textured","质感磨皮")
         effectChip("neutral_gray","中性灰磨皮")
     }
     Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)){
         effectChip("face_skin_unify","匀肤")
         effectChip("face_skin_affine187","均衡匀肤 · 实验")
+        effectChip("face_wrinkles","新版祛皱")
         effectChip("wrinkles_v2","祛皱")
         effectChip("blemish_multihead","祛瑕")
         effectChip(Blemish231.ID,"新版祛瑕")
+        effectChip("body_skin_affine257","新版身体匀肤")
         effectChip("body_skin_unify","身体匀肤 · 实验")
     }
-    if(checking)EditorStage47("正在校验人像模型")
+    if(settingUp)EditorStage47("正在准备内置模型")
+    else if(checking)EditorStage47("正在校验人像模型")
     else if(installing&&deleteId==null)EditorStage47("正在导入人像模型")
     if(layer!=null && incompatible!=null){
         val (old,reason)=incompatible
@@ -252,7 +273,9 @@ internal fun PortraitControls(source:String?,store:FinishStore,recipe:FinishReci
             preview?.touch40?.invoke(recipe.copy(color=recipe.color.copy(portrait=next)))
         },onValueChangeFinished={moving=false;dragStart=null;gesture(false)},enabled=!installing&&!checking,
             modifier=Modifier.fillMaxWidth().semantics{contentDescription="人像强度"})
-        if(current.algorithm=="body_skin_unify"){
+        if(current.algorithm==org.nlink.portrait.Body257.ID)
+            Text("按每个人自己的面部肤色分别匀肤，归属不清的区域保持原样。")
+        if(current.algorithm==org.nlink.portrait.Body46.EFFECT){
             Text("单独使用时仅处理单人。与面部调整叠加时，可处理与他人分开的主脸身体肤区。若点选不含主脸或归属不清，将跳过身体匀肤。")
         } else Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)){
             FilterChip(current.target==Target.MAIN_FACE,{applyStep(current.copy(target=Target.MAIN_FACE,selectedSource="",selected=emptyList(),anchor183=null))},{Text("仅主脸")},enabled=ready)
@@ -303,8 +326,65 @@ internal fun PortraitControls(source:String?,store:FinishStore,recipe:FinishReci
             store.autoStudio.value.syncNotice83("已从当前效果移除人像调整，保留本图调整")
     },enabled=ready){Text("关闭自动人像")}
     Row(Modifier.horizontalScroll(rememberScrollState())){
+        TextButton(onClick={
+            scope.launch{
+                installing=true
+                try{
+                    val n=BundledModels258.install(context,restorePortrait=true)
+                    store.portraitModelsInstalled48()
+                    notice="已恢复 $n 个缺失的人像模型"
+                }catch(e:CancellationException){throw e}
+                catch(e:Exception){notice="恢复失败，请检查存储空间"}
+                finally{installing=false}
+            }
+        },enabled=ready){Text("恢复内置人像模型")}
         TextButton({localPicker.launch(arrayOf("*/*"))},enabled=ready){Text("导入人像模型")}
         TextButton(onClick={managing=true},enabled=ready){Text("管理本地人像模型")}
+        TextButton(onClick={
+            scope.launch {
+                installing=true
+                try { report257=updates257.checkUpdates() }
+                catch(e:CancellationException){throw e}
+                catch(e:Exception){notice=e.message?:"检查失败"}
+                finally { installing=false }
+            }
+        },enabled=ready){Text("检查人像模型更新")}
+    }
+    report257?.let { report ->
+        val missing=report.items.filter{it.local==PortraitModelUpdates.Local.MISSING &&
+            it.upstream==PortraitModelUpdates.Upstream.SAME}
+        val available=missing.map{it.id}.toSet()
+        AlertDialog(onDismissRequest={report257=null},title={Text("PixelMaster 人像精修")},
+            text={Text(buildString{
+                if(report.checkError!=null)appendLine("暂时无法核对上游清单，可使用本地导入。")
+                report.items.forEach { item ->
+                    val state=when {
+                        item.local==PortraitModelUpdates.Local.UNRECOGNIZED -> "文件不符，已保留"
+                        item.upstream==PortraitModelUpdates.Upstream.CHANGED -> "上游已变，待适配"
+                        item.local==PortraitModelUpdates.Local.CURRENT -> "已安装"
+                        item.id in available -> "可安装"
+                        else -> "暂不可用"
+                    }
+                    appendLine((labels[item.id]?:item.id)+" · "+state)
+                }
+                append("保留原配方与旧模型。检测与分割模型已内置。")
+            })},
+            dismissButton={TextButton(onClick={report257=null}){Text("关闭")}},
+            confirmButton={if(available.isNotEmpty())TextButton(onClick={
+                report257=null
+                scope.launch {
+                    installing=true
+                    try {
+                        val result=updates257.installMissing(report,available)
+                        if(result.applied.isNotEmpty())store.portraitModelsInstalled48()
+                        notice="已安装 "+result.applied.size+" 项"+if(result.failures.isEmpty())""
+                            else "，失败 "+result.failures.size+" 项，可重新检查后重试"
+                    }catch(e:CancellationException){throw e}
+                    catch(e:Exception){notice=e.message?:"安装失败，请重试"}
+                    finally{installing=false}
+                }
+            }, enabled=ready){Text("安装 "+available.size+" 项（"+(missing.sumOf{it.targetBytes}/1048576)+" MB）")}}
+        )
     }
     if(managing&&deleteId==null) AlertDialog(
         onDismissRequest={managing=false},title={Text("本地人像模型")},
@@ -327,7 +407,7 @@ internal fun PortraitControls(source:String?,store:FinishStore,recipe:FinishReci
                 installing=true
                 try {
                     withContext(Dispatchers.IO){PortraitLocalInstall.delete(context,id)}
-                    notice="已删除 "+id+"，需重新导入才可使用。"
+                    notice="已删除 "+id+"，可用「恢复内置人像模型」重新启用。"
                     deleteId=null
                 }catch(e:CancellationException){throw e}
                 catch(e:Exception){notice=e.message?:"删除失败";deleteId=null}

@@ -201,11 +201,12 @@ internal object OriginalPortrait {
                     if(chosen.isEmpty() && rawPlan.steps.first().isEmpty()){
                         require(shapeSha54==null){"没有可确认的肤区，未生成缺少原尺度磨皮的塑形副本"}
                         warning("未确认面部肤区，已跳过原尺度磨皮和其他脸部调整。")
-                        val step=layer.steps.drop(1).lastOrNull()?.takeIf{it.algorithm=="body_skin_unify"}
+                        val step=layer.steps.drop(1).lastOrNull()?.takeIf{org.nlink.portrait.Body46.isBody(it.algorithm)}
                         if(step!=null) {
                             val key=requireNotNull(joinedFrame)
                             val effect=PortraitHost.algorithms.single(step::selects)
-                            val body=BodyStep46.prepare(PortraitHost.root(context),key,effect,image,emptyList(),stop,minFacePercent208=layer.minFacePercent)
+                            val body=BodyStep46.prepare(PortraitHost.root(context),key,effect,image,emptyList(),stop,
+                                listOf(Selection(step.target,step.selected)),minFacePercent208=layer.minFacePercent)
                             try {
                                 body.warning?.let(warning)
                                 checkpoint()
@@ -227,7 +228,8 @@ internal object OriginalPortrait {
                     // same detector/skin alpha, with their own 512 model and independent targets.
                     val extraBytes=layer.additional.indices.sumOf { i->
                         val step=layer.additional[i]
-                        if(step.algorithm=="body_skin_unify")org.nlink.portrait.Body46.FIELD_BYTES.toLong() else plan.steps[i+1].sumOf{r->r.rect.width().toLong()*r.rect.height()*
+                        if(step.algorithm==org.nlink.portrait.Body257.ID)org.nlink.portrait.Body46.FIELD_BYTES.toLong()*plan.steps[i+1].size
+                        else if(step.algorithm==org.nlink.portrait.Body46.EFFECT)org.nlink.portrait.Body46.FIELD_BYTES.toLong() else plan.steps[i+1].sumOf{r->r.rect.width().toLong()*r.rect.height()*
                             (if(org.nlink.portrait.Blemish231.supports(step.algorithm))10L else 7L)+256L}
                     }
                     val packBytes=if(layer.combined)4L*image.width*image.height else 0L
@@ -260,9 +262,10 @@ internal object OriginalPortrait {
                         for((i,step) in layer.steps.drop(1).withIndex()){
                             checkpoint()
                             val algorithm=supported.single(step::selects)
-                            if(step.algorithm=="body_skin_unify"){
+                            if(org.nlink.portrait.Body46.isBody(step.algorithm)){
                                 val body=BodyStep46.prepare(PortraitHost.root(context),frame,algorithm,image,plan.catalog,stop,
-                                    layer.steps.map{Selection(it.target,it.selected)},nativeHead=true,minFacePercent208=layer.minFacePercent)
+                                    layer.steps.map{Selection(it.target,it.selected)},nativeHead=true,minFacePercent208=layer.minFacePercent,
+                                    allowed257=plan.steps[i+1].map{it.id}.toSet())
                                 fields.add(body)
                                 body.warning?.let(warning)
                                 continue

@@ -54,15 +54,18 @@ class RetiredModels199Test {
     check(FinishJson.fromJson(FinishJson.toJson(recipe))==recipe)
  }
  @Test fun aliasReopenSliderAndIntake()=runBlocking{
-   val input=fixture().apply{getJSONObject("color").getJSONObject("portrait").put("algorithm","face_textured_smooth")}
+   // The V4 name is now registered, but an old RGB revision under that name must still fail closed.
+   for((id,reason) in listOf("face_textured_smooth" to "算法版本","unregistered_smoothing" to "无法识别")){
+   val input=fixture().apply{getJSONObject("color").getJSONObject("portrait").put("algorithm",id)}
    val reader=open(input)
    val layer=reader.recipe.value.color.portrait
      check(layer!=null&&reader.automaticRecipe()?.color?.portrait==layer)
      val issue=checkNotNull(layer.incompatible199(PortraitHost.algorithms))
-     check(issue.first==layer && "无法识别" in issue.second && layer.removeStep199(issue.first)==null)
+     check(issue.first==layer && reason in issue.second && layer.removeStep199(issue.first)==null)
      check(reader.updateAutoPortrait(ColorLayer(portrait=layer))!=null)
      check(early(layer).outcome==Outcome.UNSUPPORTED)
    check(pref.getString("recipe",null)==input.toString())
+   }
  }
  @Test fun removeOnlyRejectedAndKeepKnownWithoutInstalledWeights(){
     val valid=PortraitHost.algorithms.single{it.id=="face_skin_unify"}.let{

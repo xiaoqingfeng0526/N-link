@@ -24,12 +24,13 @@ data class PortraitLayer(
         require(algorithm.matches(Regex("[a-z0-9._-]{1,96}"))&&revision.length in 1..64)
         require(models.matches(Regex("[0-9a-f]{64}")))
         require(strength.isFinite()&&strength in 0f..1f)
-        if(algorithm=="body_skin_unify")require(target==Target.MAIN_FACE){"身体匀肤仅支持主脸目标"}
+        if(algorithm==org.nlink.portrait.Body46.EFFECT)require(target==Target.MAIN_FACE){"身体匀肤仅支持主脸目标"}
         require(!projectedMain243 || nativeTexture)
         require(!nativeTexture||algorithm in setOf("textured","neutral_gray"))
         require(selected.size<=16&&selected.all{it>=0}&&selected.distinct().size==selected.size)
         if(target==Target.SELECTED_THIS_IMAGE){
             require(selectedSource.matches(Regex("[0-9a-f]{64}"))&&selected.isNotEmpty())
+            if(algorithm==org.nlink.portrait.Body257.ID)require(anchor183!=null){"请重新选择身体匀肤对象"}
             anchor183?.let { SkinFaceAnchor180.verify(it,selectedSource,selected) }
         }else require(selected.isEmpty()&&selectedSource.isEmpty()&&anchor183==null)
         if(additional.isNotEmpty()){
@@ -84,7 +85,7 @@ data class PortraitLayer(
         if(this==requested)return true
         if(additional.size<=requested.additional.size)return false
         val all=steps
-        return requested.steps.all { it.algorithm!="body_skin_unify" && it in all }
+        return requested.steps.all { !org.nlink.portrait.Body46.isBody(it.algorithm) && it in all }
     }
     private fun mapSteps(transform:(PortraitLayer)->PortraitLayer):PortraitLayer=
         if(!combined)transform(this)else requireNotNull(combine(steps.map(transform)))
@@ -120,12 +121,12 @@ data class PortraitLayer(
     internal fun selects(a:Algorithm)=algorithm==a.id&&revision==a.revision&&models==a.modelPackSha256
     companion object {
         internal const val SLOT_COUNT=5
-        private fun slot(id:String)=when(id){
-            "textured","neutral_gray"->0
+        internal fun slot(id:String)=when(id){
+            "textured","neutral_gray","face_textured_smooth"->0
             "face_skin_unify","face_skin_affine187"->1
-            "wrinkles_v2"->2
+            "wrinkles_v2","face_wrinkles"->2
             "blemish_multihead",org.nlink.portrait.Blemish231.ID->3
-            "body_skin_unify"->4
+            "body_skin_unify","body_skin_affine257"->4
             else->throw IllegalArgumentException("不支持的人像效果 $id")
         }
         /** Editor operation. Persisted records are validated without this last-write-wins merge. */

@@ -158,3 +158,4 @@ docs/
 /app/src/main/res/raw/studio_sample.png
 /app/src/test/resources/fixtures/lx87/photo.bin
 /app/src/test/resources/fixtures/lx87/video.bin
+/app/src/main/assets/ai-default/*.onnx
