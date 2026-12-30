@@ -12,7 +12,7 @@
 - 画笔、修复、单图选脸、仅限 JPEG 的塑形或底色等需在目标底片重选。对依赖画幅的调整检查方向和比例。自动语义蒙版传递参数，恢复时在目标原片上生成。缺失的素材或模型不能靠恢复记录重新下载。
 - 人像分析与强度混合分离。当前预览可按已完成分析复用匹配的面部步骤，包括单项归零与恢复。修改目标人物、改变模型版本或缺少所需数据时仍需重新计算。编辑会话中的预览场不会充当原尺寸交付结果。
 
-默认构建包含全部 21 份 ONNX 文件，覆盖当前功能和历史配方。缺文件或校验不符会阻止打包。首次启动另需约 299 MB 空间用于准备文件型模型，无需联网下载。模型版本与兼容性见 [模型核对表](MODEL_VERSIONS.md)。
+默认构建为 ARM64，包含全部 21 份 ONNX 文件，覆盖当前功能和历史配方。缺文件或校验不符会阻止打包。首次启动另需约 299 MB 空间用于准备文件型模型，无需联网下载。模型版本与兼容性见 [模型核对表](MODEL_VERSIONS.md)。
 
 ## 源码构建
 
@@ -31,6 +31,18 @@
 
 图库手动编辑、拍摄时快照及补 RAW 的相关验证位于 `app/src/test/java/com/nikonlink/app/camera/gallery/studio/finish`。重点查看 CaptureRecipe256Test、CaptureContinuation256Test、CaptureMapping256Test、PortraitGate202Test 和 PortraitStrength256Test。离线测试覆盖的是来源核验、保存、撤销和预览复用规则。相机实拍、同图真机显示和导出的端到端复核仍需配套硬件。
 
-构建后执行 `python tools/studio/check_models.py app/build/outputs/apk/preview/app-preview.apk` 核对全部模型。仅生成 ARM64 包可传入 `-PnlinkArm64Only=true`，模型集合保持不变。
+### 安装包选择
+
+默认 Preview 和 Release 仅打包 `arm64-v8a`。Release 固定使用 ARM64。多架构 Preview 只供内部模拟器和兼容性检查，显式传入 `-PnlinkArm64Only=false`。两次 Preview 构建使用同一路径，请分开存放产物。所有版本都包含相同的模型。不同 ABI 的原生功能支持范围仍需分别验证。
+
+```sh
+# 默认包验收
+python tools/studio/check_models.py app/build/outputs/apk/preview/app-preview.apk --expect-abi arm64-v8a
+# 内部测试包
+./gradlew -PnlinkArm64Only=false :app:assemblePreview
+python tools/studio/check_models.py app/build/outputs/apk/preview/app-preview.apk --expect-abi arm64-v8a --expect-abi armeabi-v7a --expect-abi x86 --expect-abi x86_64
+```
+
+公开发布前请配置正式签名并验证原位升级。未配置发布密钥时，项目会回退到本地调试签名。
 
 构建后可执行 `python tools/studio/check_runtime.py app/build/outputs/apk/preview/app-preview.apk app/libs/qnn-runtime-2.42.0.aar`。若依赖来自 Maven 缓存，第二个路径改为实际归档路径。脚本逐项验证 19 个 ARM64 QNN 库及两份声明，不对模型是否实际执行于 NPU 作判断。

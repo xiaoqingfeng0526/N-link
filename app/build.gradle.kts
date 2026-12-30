@@ -19,6 +19,10 @@ val signingProps = Properties().apply {
 // determined by capabilities, not a product name. Lab flags remain diagnostic.
 val htpDir=providers.gradleProperty("nlinkHtp14Dir").orNull?.let { file(it) }
 val htpLab=htpDir!=null
+// Non-ARM libraries are opt-in for emulator and internal test builds only.
+val dualAbiLab = providers.gradleProperty("nlink11DualAbi").orNull == "true"
+val includeTestAbis = dualAbiLab || providers.gradleProperty("nlinkArm64Only")
+    .map { !it.toBooleanStrict() }.getOrElse(false)
 val acceleratorDir=providers.gradleProperty("nlinkPreviewHtp190Dir").orNull?.let { file(it) } ?: file("libs")
 val daily249=!htpLab && (providers.gradleProperty("nlinkDailyHtp249").orNull?.toBooleanStrict() ?: true)
 // Prefer a verified offline mirror when provided. A fresh checkout resolves the same
@@ -148,11 +152,10 @@ android {
         buildConfigField("boolean", "NLINK_11_GPU_OWNER", "false")
         buildConfigField("boolean", "NLINK_GPU_DEFER_ADMISSION", "false")
 
-        // Local field-test artifact only; the default APK continues to ship all supported ABI entries.
-        if (providers.gradleProperty("nlink11DualAbi").orNull == "true") {
+        if (dualAbiLab) {
             check(providers.gradleProperty("nlink11Combined").orNull == "true")
             ndk { abiFilters += listOf("arm64-v8a","x86_64") }
-        } else if (providers.gradleProperty("nlinkArm64Only").orNull == "true") {
+        } else if (!includeTestAbis) {
             ndk { abiFilters += "arm64-v8a" }
         }
 
@@ -169,7 +172,7 @@ android {
     }
     if(!htpLab) {
         packaging.jniLibs.useLegacyPackaging=true
-        if(providers.gradleProperty("nlinkArm64Only").orNull!="true") {
+        if (includeTestAbis) {
             sourceSets.getByName("main").jniLibs.srcDir(cpuJni255)
             tasks.matching { it.name=="preBuild" || it.name.endsWith("JniLibFolders") }.configureEach {
                 dependsOn(prepareCpu255)
@@ -189,6 +192,7 @@ android {
 
     buildTypes {
         release {
+            ndk { abiFilters += "arm64-v8a" }
             isMinifyEnabled = true
             isShrinkResources = true
             signingConfig = if (signingProps.containsKey("RELEASE_STORE_FILE")) {

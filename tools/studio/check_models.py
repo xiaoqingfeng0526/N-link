@@ -1,12 +1,12 @@
 """Check the full offline inventory in a built APK against pinned build inputs."""
 import hashlib
 import json
-import sys
+import argparse
 import zipfile
 from pathlib import Path
 
 
-def verify(path):
+def verify(path, expected_abis=None):
     pins = json.loads(Path(__file__).with_name("local-inputs.json").read_bytes())
     prefix = "app/src/main/assets/"
     models = {
@@ -15,6 +15,11 @@ def verify(path):
         if key.startswith(prefix) and key.endswith(".onnx")
     }
     with zipfile.ZipFile(path) as apk:
+        abis = {name.split("/")[1] for name in apk.namelist()
+                if name.startswith("lib/") and name.endswith(".so")}
+        if expected_abis is not None and abis != set(expected_abis):
+            raise SystemExit(f"ABI mismatch: expected {sorted(expected_abis)}, got {sorted(abis)}")
+        print("Native ABIs:", ", ".join(sorted(abis)))
         entries = [entry for entry in apk.infolist() if entry.filename.endswith(".onnx")]
         if len(models) != 21 or sorted(e.filename for e in entries) != sorted(models):
             raise SystemExit("Unexpected model inventory, missing file or duplicate entry")
@@ -30,6 +35,8 @@ def verify(path):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        raise SystemExit("usage: python check_models.py path/to/app.apk")
-    verify(Path(sys.argv[1]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("apk", type=Path)
+    parser.add_argument("--expect-abi", action="append", help="Repeat once per allowed ABI for an exact check")
+    args = parser.parse_args()
+    verify(args.apk, args.expect_abi)
