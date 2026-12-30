@@ -36,6 +36,7 @@ object UsbPtpProtocol {
 
     // Known Nikon Product IDs (Z series)
     val NIKON_PRODUCT_IDS = mapOf(
+        0x044C to "Z 6II", // NIKON DSC Z 6_2: available before GetDeviceInfo completes
         0x0455 to "Z 50II",
         0x043A to "Z 50II",
         0x0439 to "Z 6III",
@@ -310,4 +311,12 @@ data class UsbPtpEvent(
     val eventCode: Int,
     val transactionId: Int,
     val parameters: List<Int>
-)
+) {
+    // Transport-only stamp. Leave the wire fields, data equality and constructor intact.
+    internal var source225: Int? = null
+        private set
+    internal fun from225(session:Int) = apply {
+        check(source225 == null)
+        source225 = session
+    }
+}

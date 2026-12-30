@@ -80,6 +80,16 @@ interface TransferHistoryDao {
     // S5: 唯一索引生效后，同一 handle 的重复写入直接忽略，不再产生第二条记录
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insert(record: TransferRecord)
+
+    @Query("""SELECT * FROM transfer_history WHERE file_handle IN (:handles)
+        AND status = 'completed' AND lower(substr(file_name, -4)) = '.jpg'""")
+    suspend fun jpegCopies(handles: List<Int>): List<TransferRecord>
+
+    // A JPEG copy can precede the original for the same camera handle.
+    @Query("""UPDATE transfer_history SET file_name = :name, file_size = :size, local_path = :path
+        WHERE file_handle = :handle AND (lower(substr(file_name, -10)) = '_share.jpg'
+        OR (lower(substr(:name, -4)) = '.nef' AND lower(substr(file_name, -4)) = '.jpg'))""")
+    suspend fun promoteOriginal(handle: Int, name: String, size: Long, path: String)
 }
 
 /**
@@ -185,17 +195,31 @@ suspend fun TransferHistoryDao.deleteByHandlesBatch(handles: List<Int>) {
  * PRD 4.2: Room + MediaStore（传输记录 + 照片归档）
  */
 @Database(
-    entities = [TransferRecord::class, PairedDevice::class, PhotoMarkEntity::class],
-    version = 3,
+    entities = [TransferRecord::class, PairedDevice::class, PhotoMarkEntity::class, PhotoEdit::class, StudioJob::class],
+    version = 4,
     exportSchema = false
 )
 abstract class NLinkDatabase : RoomDatabase() {
     abstract fun transferHistoryDao(): TransferHistoryDao
     abstract fun pairedDeviceDao(): PairedDeviceDao
+    abstract fun studioDao(): StudioDao
     abstract fun photoMarkDao(): PhotoMarkDao
 
     companion object {
         private const val TAG = "NLinkDb"
+
+        @JvmField
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("""CREATE TABLE IF NOT EXISTS studio_edits (
+                    source TEXT NOT NULL PRIMARY KEY, recipe TEXT NOT NULL, revision INTEGER NOT NULL,
+                    exported INTEGER NOT NULL, stars INTEGER NOT NULL, favorite INTEGER NOT NULL)""")
+                db.execSQL("""CREATE TABLE IF NOT EXISTS studio_jobs (
+                    ticket TEXT NOT NULL PRIMARY KEY, source TEXT NOT NULL, name TEXT NOT NULL,
+                    revision INTEGER NOT NULL, recipe TEXT NOT NULL, automatic INTEGER NOT NULL,
+                    created INTEGER NOT NULL, state TEXT NOT NULL, destination TEXT NOT NULL, failure TEXT NOT NULL)""")
+            }
+        }
 
         /**
          * v1 → v2：transfer_history 增加 file_handle 唯一索引。

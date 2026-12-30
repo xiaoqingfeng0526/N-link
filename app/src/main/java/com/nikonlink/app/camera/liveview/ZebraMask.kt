@@ -47,6 +47,16 @@ object ZebraMask {
      * @param period 斜纹周期
      * @return 被标记的像素数（渲染侧可据此判断"这一帧有没有过曝"）
      */
+    /** Transparent where there is no warning; luminance is from one decoded-frame sample. */
+    fun overlay(pixels:IntArray,width:Int,height:Int,ire:Int):IntArray {
+        require(width>0&&height>0&&width.toLong()*height<=pixels.size)
+        val out=IntArray(width*height)
+        val threshold=lumaOfIre(ire)
+        for(i in out.indices)if(PseudoColorLut.lumaOf(pixels[i])>=threshold)
+            out[i]=if(((i%width+i/width)/STRIPE_PERIOD) and 1==0)0xA8FFFFFF.toInt() else 0x96100000.toInt()
+        return out
+    }
+
     fun mark(
         pixels: IntArray,
         width: Int,

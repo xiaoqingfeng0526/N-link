@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <instrumentation
+        android:name="com.nikonlink.app.RapidPreviewScenario"
+        android:targetPackage="${nlinkTestTarget}" />
+    <instrumentation
+        android:name="com.nikonlink.app.EditorRawStage40"
+        android:targetPackage="${nlinkTestTarget}" />
+    <instrumentation
+        android:name="com.nikonlink.app.DebirInput40"
+        android:targetPackage="${nlinkTestTarget}" />
+    <instrumentation
+        android:name="com.nikonlink.app.DebirInput42"
+        android:targetPackage="${nlinkTestTarget}" />
+    <instrumentation
+        android:name="com.nikonlink.app.DebirInput43"
+        android:targetPackage="${nlinkTestTarget}" />
+    <instrumentation
+        android:name="com.nikonlink.app.LxSurface44"
+        android:targetPackage="${nlinkTestTarget}" />
+    <instrumentation
+        android:name="com.nikonlink.app.ColorOriginal56"
+        android:targetPackage="${nlinkTestTarget}" />
+    <instrumentation
+        android:name="com.nikonlink.app.OriginalRegionP1Device"
+        android:targetPackage="${nlinkTestTarget}" />
+</manifest>

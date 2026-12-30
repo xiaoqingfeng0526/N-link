@@ -1,60 +1,54 @@
 package com.nikonlink.app
 
-import com.nikonlink.app.shared.ui.NlFeedback
-import android.Manifest
 import android.content.Intent
-import android.content.pm.PackageManager
-import android.graphics.Typeface
+import android.hardware.usb.UsbManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
-import android.view.View
-import android.widget.ImageView
-import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.annotation.DrawableRes
 import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.updatePadding
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.withResumed
+import com.nikonlink.app.camera.gallery.TransferFragment
+import com.nikonlink.app.camera.liveview.LiveViewFragment
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
+import android.view.View
+import androidx.lifecycle.Lifecycle
 import com.nikonlink.app.databinding.ActivityMainBinding
 import com.nikonlink.app.device.DashboardFragment
-import com.nikonlink.app.capture.RemoteFragment
-import com.nikonlink.app.settings.SettingsFragment
-import com.nikonlink.app.camera.gallery.TransferFragment
 import com.nikonlink.app.device.service.ConnectionService
+import com.nikonlink.app.device.usb.UsbAutoEntryPolicy
+import com.nikonlink.app.device.usb.UsbConnectionState
+import com.nikonlink.app.device.usb.UsbPtpManager
+import com.nikonlink.app.settings.ProcessingFragment
+import com.nikonlink.app.settings.SettingsFragment
 import com.nikonlink.app.shared.common.AppEventLogger
+import com.nikonlink.app.shared.common.UsbDiagnostics.Action as UsbAction
+import com.nikonlink.app.shared.common.UsbDiagnostics.Source as UsbSource
 import com.nikonlink.app.shared.common.AppSettings
-import com.nikonlink.app.shared.ui.glass.GlassCoordinator
-import com.nikonlink.app.shared.ui.glass.GlassInsetAware
-import com.nikonlink.app.shared.ui.glass.GlassRegistry
-import com.nikonlink.app.shared.ui.glass.GlassTokens
+import com.nikonlink.app.shared.ui.NlFeedback
 import com.nikonlink.app.shared.ui.glass.NlGlass
-import com.nikonlink.app.shared.ui.glass.UiFlags
-import com.nikonlink.app.shared.ui.glass.applyGlass
-import com.nikonlink.app.shared.ui.pressEffect
-import com.nikonlink.app.shared.update.UpdateChecker
-import com.nikonlink.app.shared.update.UpdatePrompt
-import com.nikonlink.app.shared.update.UpdateResult
+import com.nikonlink.app.ui.component.NLinkNavigationBar
+import com.nikonlink.app.ui.theme.NLinkTheme
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import timber.log.Timber
 import javax.inject.Inject
 
-/**
- * 主 Activity — 黑白极简四 Tab 框架
- * Tab1 设备 / Tab2 相册 / Tab3 拍摄 / Tab4 设置
- * 转场规范：Tab 切换**同步换页、不做淡出**（`commitNow`）—— 旧页留在屏幕上的一小段
- * 会被读成"点了没反应"，见 §15.5h
- */
 @AndroidEntryPoint
 class MainActivity : AppCompatActivity() {
 
@@ -63,31 +57,38 @@ class MainActivity : AppCompatActivity() {
         const val TAB_HOME = 0
         const val TAB_ALBUM = 1
         const val TAB_REMOTE = 2
-        const val TAB_SETTINGS = 3
+        const val TAB_PROCESSING = 3
+        const val TAB_SETTINGS = 4
         const val EXTRA_OPEN_TAB = "open_tab"
+        const val EXTRA_PHOTO_URI = "photo_uri"
+        private const val STATE_SELECTED_TAB = "selected_tab"
+        private const val STATE_BEFORE_SHOOTING = "before_shooting"
 
         /** 双击退出的时间窗：2 秒内再次按返回键才退出，超时重新计时 */
         private const val BACK_EXIT_INTERVAL_MS = 2_000L
 
-        /** v2.2 基线：dock 不悬浮时的高度，「经典外观」要逐值还原（AC-12） */
-        private const val DOCK_BASELINE_HEIGHT_DP = 60
+        /**
+         * USB 上电后等「连接就绪」的上限：枚举 + OpenSession 真机约 2–6s，
+         * 给到 25s 是为了容忍相机刚从睡眠里被点亮的那一次慢启动。
+         */
+        private const val USB_AUTO_ENTRY_TIMEOUT_MS = 25_000L
 
-        /** 切页后补采 dock 纹理的时机。换页现在是同步的（`commitNow`），但目标页的
-         * RecyclerView/网格要等下一次布局才有内容，所以过一帧再补采一次对齐。 */
-        private const val DOCK_RECAPTURE_MS = 160L
-
-        /** PRD §7.1 的 medium 断点：≥600dp 时 dock 收宽居中，不再拉成通栏 */
-        private const val WIDTH_MEDIUM_DP = 600
-
-        /** 启动自动检查更新：每进程只跑一次（旋转/重建 Activity 不重跑） */
+        /**
+         * 进程内 MainActivity 实例数。
+         *
+         * 用来识别「系统为了传 USB 上电广播而新起了一个 MainActivity」：本 Activity 是
+         * `singleTop`，只有它在栈顶时才复用实例，否则（预览 / 分享 / 全屏监看压在栈上）
+         * 会新建一个盖在用户当前页面上 —— 那种打断不是用户要的。
+         */
         @Volatile
-        private var autoCheckStarted = false
+        private var liveInstances = 0
+
+        /** 本次启动 Intent 是否是 USB 相机上电（`USB_DEVICE_ATTACHED`）。 */
+        private fun isUsbAttachIntent(intent: Intent?): Boolean =
+            intent?.action == UsbManager.ACTION_USB_DEVICE_ATTACHED
     }
 
     private lateinit var binding: ActivityMainBinding
-
-    @Inject
-    lateinit var updateChecker: UpdateChecker
 
     @Inject
     lateinit var eventLogger: AppEventLogger
@@ -95,229 +96,202 @@ class MainActivity : AppCompatActivity() {
     @Inject
     lateinit var settings: AppSettings
 
-    /** 上一次按下返回键的时间戳；0 表示当前不在「待退出」窗口内 */
+    @Inject
+    lateinit var usbPtpManager: UsbPtpManager
+
+    internal val shootingLocked = androidx.compose.runtime.mutableStateOf(false)
+    private var wasWide = false
+    private val shootingBack = ShootingBack(BACK_EXIT_INTERVAL_MS)
+    private var uprightListener: android.view.OrientationEventListener? = null
+
+    private fun clearShootingBack() {
+        shootingBack.reset()
+        uprightListener?.disable()
+        uprightListener = null
+    }
+
+    private fun leaveLandscape() {
+        // The rotate button explicitly pins portrait. Back is different: leave
+        // unlocked, but do not bounce straight back into auto-locked landscape
+        // while the user's phone is still physically horizontal.
+        shootingLocked.value = false
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        val listener = object : android.view.OrientationEventListener(this) {
+            override fun onOrientationChanged(degrees: Int) {
+                if (uprightListener !== this || wasWide ||
+                    !ShootingBack.upright(degrees) || shootingLocked.value) return
+                clearShootingBack()
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR
+            }
+        }
+        if (listener.canDetectOrientation()) {
+            uprightListener = listener
+            listener.enable()
+        } else requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR
+    }
+
+    internal fun toggleShootingLock() {
+        shootingLocked.value = !shootingLocked.value
+        clearShootingBack()
+        requestedOrientation = if (shootingLocked.value) ActivityInfo.SCREEN_ORIENTATION_LOCKED
+            else ActivityInfo.SCREEN_ORIENTATION_SENSOR
+    }
+
+    internal fun rotateShooting() {
+        clearShootingBack()
+        shootingLocked.value = wasWide
+        requestedOrientation = if (wasWide) ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+    }
+
     private var lastBackPressedAt = 0L
 
-    // ---- dock 悬浮几何（PRD §4 dock 项、§7.2 insets）----
+    private var usbAutoEntryJob: Job? = null
 
-    /** 状态栏 / 底部导航条的 insets，edge-to-edge 后必须自己算 */
-    private var statusInset = 0
-    private var navInset = 0
+    private lateinit var tabFragments: Map<Int, Fragment>
+    private lateinit var activeFragment: Fragment
+    private val selectedTabState = mutableIntStateOf(TAB_REMOTE)
+    private var beforeShooting = TAB_ALBUM
+    // The sheet has its own visibility. The underlying camera/editor remains active.
+    private val settingsOpen = androidx.compose.runtime.mutableStateOf(false)
+    internal val settingsVisible: Boolean get() = settingsOpen.value
+    private var cold = ColdConnection(false)
+    internal val connectionSheet = androidx.compose.runtime.mutableStateOf(false)
+    internal val connectionLabel = androidx.compose.runtime.mutableStateOf("检查连接")
+    private var lastRoute: String? = null
+    private var editorUri: Uri? = null
+    private var editorPreviousStatusAppearance: Boolean? = null
+    private var editorPreviousBarsBehavior: Int? = null
+    private val galleryEditorBack = mutableListOf<() -> Boolean>()
 
-    /** dock 盖在内容的哪一条上头 = 页面滚动容器要垫的底部内衬；经典外观下为 0 */
-    private var dockFootprint = 0
-
-    /**
-     * 切页过渡结束后补采一次 dock 纹理。
-     *
-     * 只在 `switchToTab` 当时采一次不够：那一刻正处在 250ms 淡入淡出中间，画进纹理的是
-     * "上一页在淡出 + 下一页在淡入"的叠加态，而动画结束后没有任何人再请求重采 →
-     * dock 就一直挂着上一页的模糊（走查反馈第 2 条）。
-     */
-    private val recaptureDockBackdrop = Runnable { dockBackdrop?.invalidate() }
-
-    private val dashboardFragment = DashboardFragment()
-    private val transferFragment = TransferFragment()
-    private val remoteFragment = RemoteFragment()
-    private val settingsFragment = SettingsFragment()
-    private var activeFragment: Fragment = dashboardFragment
-    private var currentTab = TAB_HOME
-
-    private lateinit var tabViews: List<View>
-    private lateinit var tabIcons: List<ImageView>
-    private lateinit var tabLabels: List<TextView>
-    private val tabFragments: List<Fragment>
-        get() = listOf(dashboardFragment, transferFragment, remoteFragment, settingsFragment)
-
-    /** 线性图标（未选中） */
-    @DrawableRes
-    private val iconsLine = listOf(
-        R.drawable.ic_nav_home, R.drawable.ic_nav_album,
-        R.drawable.ic_nav_camera, R.drawable.ic_nav_settings
-    )
-
-    /** 实心图标（选中） */
-    @DrawableRes
-    private val iconsFilled = listOf(
-        R.drawable.ic_nav_home_filled, R.drawable.ic_nav_album_filled,
-        R.drawable.ic_nav_camera_filled, R.drawable.ic_nav_settings_filled
-    )
-
+    private val connectionLaunch214 = ConnectionLaunch214()
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { permissions ->
-        if (permissions.values.all { it }) {
-            onPermissionsGranted()
-        } else {
-            Timber.tag(TAG).w("Some permissions denied")
-            // 后台运行询问与蓝牙/通知权限彼此独立：用户拒了系统权限，
-            // 首次启动的后台授权仍要问一次，否则这一项永远没有入口。
-            maybePromptBackgroundRun()
-        }
-    }
+    ) { permissionsResolved214() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // 逐窗 edge-to-edge：让玻璃能铺到状态栏与手势条底下，也才有"内容从 dock 底下滚过"。
-        // 其他 Activity（预览/监看/打赏）保持 themes.xml 的 opt-out，不在这次范围内。
+        liveInstances++
+        // USB 相机上电：若栈上已有 MainActivity（预览 / 分享 / 全屏监看压在上面），
+        // 系统会再起一个实例盖住用户当前页面 —— 让这个新实例当场退场，后台连接照旧。
+        usbPtpManager.trace(UsbAction.CREATED, UsbSource.ACTIVITY_CREATE, matched = isUsbAttachIntent(intent))
+        val attached = isUsbAttachIntent(intent) &&
+            usbPtpManager.onActivityAttach(intent, UsbSource.ACTIVITY_CREATE)
+        if (isUsbAttachIntent(intent) && liveInstances > 1) {
+            Timber.tag(TAG).i("USB attach launched a duplicate MainActivity -> finish, keep current page")
+            finish()
+            overridePendingTransition(0, 0)
+            return
+        }
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.statusBarColor = android.graphics.Color.TRANSPARENT
         window.navigationBarColor = android.graphics.Color.TRANSPARENT
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
-        setupFragments()
+        beforeShooting = savedInstanceState?.getInt(STATE_BEFORE_SHOOTING, TAB_ALBUM) ?: TAB_ALBUM
+        lastRoute = savedInstanceState?.getString("lastRoute")
+        editorUri = savedInstanceState?.getString("editorUri")?.let(Uri::parse)
+        cold = ColdConnection(savedInstanceState?.getBoolean("cold") ?:
+            (!intent.hasExtra(EXTRA_OPEN_TAB) && !isUsbAttachIntent(intent)))
+        val initial = savedInstanceState?.getInt(STATE_SELECTED_TAB)
+            ?: StudioRoute.legacy(intent.getIntExtra(EXTRA_OPEN_TAB, -1), photoOf(intent) != null)?.id
+            ?: TAB_REMOTE
+        val start = settingsStart59(
+            initial, savedInstanceState?.getInt("settingsOrigin", TAB_REMOTE),
+            savedInstanceState?.getBoolean("settingsDrawer") == true,
+            savedInstanceState?.getBoolean("connect") == true,
+        )
+        settingsOpen.value = start.settings
+        setupFragments(start.underlying)
+        if (start.underlying == StudioRoute.EDITOR.id) editorUri?.let { (activeFragment as ProcessingFragment).openPhoto(it) }
+        if (start.settings) cold.pending = false
+        if (start.connection) showConnection()
         setupBottomNav()
-        // 系统「高对比度文字」开着时，玻璃自动等效于「降低透明度」（不透明底 + 无模糊）。
-        // 见 UiFlags.reduceTransparency —— 走公开的 Settings.Secure，不做反射
-        UiFlags.watchSystemHighContrast(this)
-        applyDock()
         applyWindowInsets()
-        UiFlags.observe(this) { applyDock() }
+        updateShootingWindow()
         setupBackExit()
-        handleOpenTab(intent)
+        if (savedInstanceState == null) {
+            handleOpenTab(intent)
+            if (attached) handleUsbAttachEntry(intent)
+        }
         checkPermissionsAndStart()
-        maybeAutoCheckUpdate()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        usbPtpManager.trace(UsbAction.RESUME, UsbSource.ACTIVITY)
+        usbPtpManager.onActivityResumed()
+        uprightListener?.enable()
+        if (::tabFragments.isInitialized) {
+            (tabFragments[TAB_REMOTE] as? LiveViewFragment)?.setAppBackground(false)
+        }
+    }
+
+    override fun onPause() {
+        usbPtpManager.trace(UsbAction.PAUSE, UsbSource.ACTIVITY)
+        uprightListener?.disable()
+        shootingBack.reset()
+        super.onPause()
+    }
+
+    override fun onStop() {
+        usbPtpManager.trace(UsbAction.STOP, UsbSource.ACTIVITY)
+        if (::tabFragments.isInitialized && !isChangingConfigurations) {
+            (tabFragments[TAB_REMOTE] as? LiveViewFragment)?.setAppBackground(true)
+        }
+        super.onStop()
     }
 
     override fun onDestroy() {
-        binding.root.removeCallbacks(recaptureDockBackdrop)
-        UiFlags.unobserve(this)
+        usbPtpManager.trace(UsbAction.DESTROY, UsbSource.ACTIVITY)
+        clearShootingBack()
+        liveInstances = (liveInstances - 1).coerceAtLeast(0)
         super.onDestroy()
     }
 
-    /**
-     * 手动分发 insets（edge-to-edge）。
-     *
-     * 只给根布局挂监听、自己算状态栏/导航条高度，不改 themes.xml 的全局 opt-out，
-     * 这样 SupportActivity 等页面不受影响（PRD 风险 R5：去 opt-out 会引发全局回归）。
-     */
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putInt(STATE_SELECTED_TAB, selectedTabState.intValue)
+        outState.putInt(STATE_BEFORE_SHOOTING, beforeShooting)
+        outState.putBoolean("settingsDrawer", settingsVisible)
+        outState.putBoolean("cold", cold.pending)
+        outState.putBoolean("connect", connectionSheet.value)
+        outState.putString("lastRoute", lastRoute)
+        outState.putString("editorUri", editorUri?.toString())
+        super.onSaveInstanceState(outState)
+    }
+
     private fun applyWindowInsets() {
         ViewCompat.setOnApplyWindowInsetsListener(binding.root) { _, insets ->
             val bars = insets.getInsets(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
             )
-            statusInset = bars.top
-            navInset = bars.bottom
-            applyDock()
+            val immersive = wasWide
+            binding.contentBody.setPadding(if (immersive) 0 else bars.left, 0, if (immersive) 0 else bars.right,
+                if (immersive) 0 else bars.bottom)
+            val lp = binding.statusBarSpacer.layoutParams
+            if (lp.height != bars.top) {
+                lp.height = bars.top
+                binding.statusBarSpacer.layoutParams = lp
+            }
             insets
         }
     }
 
-    /**
-     * dock 的材质 + 几何 + 悬浮偏移（PRD §4 dock 项、§7.2）。
-     *
-     * dock 是内容列**之外**的覆盖层，永远钉在屏幕底边，不随滚动位移。
-     * 悬浮感全部来自几何与材质：内容列铺满整屏 → 列表能从 dock 玻璃底下滚过去，
-     * dock 采内容列做真模糊。
-     *
-     * 关玻璃时**逐值还原** v2.2 基线：内容列自己垫出 dock 那一条（等效于原来的
-     * fitsSystemWindows + 占位 dock）、恢复不透明底与 1px 分割线 ——
-     * 回退闸门要求逐像素相等（AC-12），只换 background 是不够的。
-     */
-    private fun applyDock() {
-        val glass = UiFlags.glassEnabled(this)
-        dockGlassEnabled = glass
-        if (!glass) dockCoordinator = null
-        val bar = binding.bottomBar
-        val barLp = bar.layoutParams as android.widget.FrameLayout.LayoutParams
+    /** 兼容保留：底部导航已改为标准不透明占位 NavigationBar，无需额外底栏遮挡内衬 */
+    fun dockSpace(): Int = 0
 
-        val dockH = resources.getDimensionPixelSize(R.dimen.glass_dock_height)
-        val side = resources.getDimensionPixelSize(R.dimen.glass_dock_inset_h)
-        // dock 底部内缩要避开系统手势条，否则悬浮玻璃会被手势区切一半
-        val bottom = resources.getDimensionPixelSize(R.dimen.glass_dock_inset_bottom) + navInset
-
-        val statusLp = binding.statusGlass.layoutParams
-        statusLp.height = statusInset
-        binding.statusGlass.layoutParams = statusLp
-        // 状态栏区：干净统一底色，两种外观都一样。它背后没有内容（内容区从它下面开始），
-        // 做玻璃只会得到一块会随主题/切页抖动的半透明白 —— v2.3.1 走查后取消
-        GlassRegistry.unregister(binding.statusGlass)
-        binding.statusGlass.setBackgroundColor(ContextCompat.getColor(this, R.color.background))
-
-        if (glass) {
-            barLp.height = dockH
-            barLp.marginStart = side
-            barLp.marginEnd = side
-            barLp.bottomMargin = bottom
-            // PRD §7.1：≥600dp（平板 / 折叠屏展开 / 分屏大屏）必须把 dock 收成 480dp 居中，
-            // 大屏最典型的玻璃失败模式就是"把手机那条横栏拉成 12 英寸"。
-            // compact 下保持 match_parent，与手机上已验过的几何逐像素相同。
-            val wide = resources.configuration.screenWidthDp >= WIDTH_MEDIUM_DP
-            barLp.width = if (wide) {
-                minOf(
-                    resources.displayMetrics.widthPixels - 2 * side,
-                    resources.getDimensionPixelSize(R.dimen.glass_dock_max_width),
-                )
-            } else {
-                android.widget.FrameLayout.LayoutParams.MATCH_PARENT
-            }
-            barLp.gravity = android.view.Gravity.BOTTOM or android.view.Gravity.CENTER_HORIZONTAL
-            bar.layoutParams = barLp
-            // 内容通到底：dock 盖在内容之上而不是挤在内容之下 → 看得见内容从底下划过
-            binding.contentColumn.updatePadding(bottom = 0)
-            dockFootprint = dockH + bottom
-            // 分割线的分隔职责交给玻璃的四条边信息
-            binding.navDivider.visibility = View.GONE
-            // dock 压在内容之上，把内容列当背景纹理源 → 真透景 + 真折射
-            bar.applyGlass(dockBackdrop) { GlassTokens.dock(it.context) }
-        } else {
-            barLp.height = DOCK_BASELINE_HEIGHT_DP.dpToPx()
-            barLp.width = android.widget.FrameLayout.LayoutParams.MATCH_PARENT
-            barLp.gravity = android.view.Gravity.BOTTOM
-            barLp.marginStart = 0
-            barLp.marginEnd = 0
-            barLp.bottomMargin = navInset
-            bar.layoutParams = barLp
-            binding.contentColumn.updatePadding(bottom = barLp.height + navInset)
-            dockFootprint = 0
-            GlassRegistry.unregister(bar)
-            bar.background = null
-            bar.setBackgroundColor(ContextCompat.getColor(this, R.color.nav_background))
-            bar.elevation = 0f
-            binding.navDivider.visibility = View.VISIBLE
-        }
-        // 通知当前页重算底部内衬（内容要能滚出 dock 那一条）
-        contentInsetsChanged()
+    /** Gallery owns its momentary dialogs/layers even after a system picker pauses this activity. */
+    internal fun registerGalleryEditorBack(handler: () -> Boolean): () -> Unit {
+        // Old and new editor compositions can briefly coexist. Disposing one
+        // must not drop the remaining visible editor back handler.
+        galleryEditorBack.add(handler)
+        return { galleryEditorBack.removeAll { it === handler } }
     }
 
-    /** 页面滚动时要驱动它重采，否则玻璃底下是定格的 —— 见 [GlassCoordinator.onScroll]。
-     *
-     * 缓存句柄：滚动回调每帧都会取这个属性，不能每次 `UiFlags.glassEnabled` 读 prefs
-     * 再 `attach`。开关变化由 [applyDock] 同步失效。 */
-    private var dockCoordinator: GlassCoordinator? = null
-    private var dockGlassEnabled = false
-
-    val dockBackdrop: GlassCoordinator?
-        get() {
-            if (!dockGlassEnabled) return null
-            return dockCoordinator
-                ?: GlassCoordinator.attach(binding.fragmentContainer).also { dockCoordinator = it }
-        }
-
-    private fun contentInsetsChanged() {
-        tabFragments.forEach { (it as? GlassInsetAware)?.onDockSpaceChanged(dockSpace()) }
-    }
-
-    /** dock 实际遮住内容的高度，页面给滚动容器加 paddingBottom 用 */
-    fun dockSpace(): Int = dockFootprint
-
-    private fun Int.dpToPx(): Int =
-        (this * resources.displayMetrics.density).toInt()
-
-    /**
-     * 双击返回退出：首次按返回键提示「再按一次退出」，2 秒内再次按下才真正退出，
-     * 超过间隔重新计时（下一次按键又被当作首次）。
-     *
-     * 用 [OnBackPressedDispatcher] 而不是重写已废弃的 [onBackPressed]，
-     * 后续 Fragment 若注册自己的返回回调也不会互相覆盖。
-     */
     private fun setupBackExit() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                // 先问当前页是否要消费返回（相册多选态要先退出多选）。
-                // 不依赖各页 OnBackPressedCallback 的注册顺序——真机上返回键会被
-                // 本回调抢走，表现为「多选时按返回有时直接触发再按一次退出」。
                 if (handleTabBackPress()) return
                 val now = System.currentTimeMillis()
                 if (now - lastBackPressedAt > BACK_EXIT_INTERVAL_MS) {
@@ -333,134 +307,363 @@ class MainActivity : AppCompatActivity() {
 
     /** 当前可见 Tab 是否消费本次返回；目前只有相册多选态会消费。 */
     private fun handleTabBackPress(): Boolean {
-        val visible = tabFragments.firstOrNull { !it.isHidden } ?: return false
-        return (visible as? TransferFragment)?.handleBackPress() == true
+        if (connectionSheet.value) { dismissConnection(); return true }
+        if (settingsVisible) { returnFromSettings(); return true }
+        if (selectedTabState.intValue == StudioRoute.EDITOR.id) {
+            if (galleryEditorBack.lastOrNull()?.invoke() == true) return true
+            switchToTab(TAB_ALBUM)
+            return true
+        }
+        (activeFragment as? LiveViewFragment)?.let { shooting ->
+            when (shootingBack.consume(shooting.closeParameterSheet(), wasWide,
+                android.os.SystemClock.elapsedRealtime())) {
+                ShootingBack.Action.SHEET -> Unit
+                ShootingBack.Action.HINT -> NlFeedback.show(this, "再返回一次退出横屏")
+                ShootingBack.Action.PORTRAIT_UNLOCKED -> leaveLandscape()
+                ShootingBack.Action.LEAVE -> closeShooting()
+            }
+            return true
+        }
+        return (activeFragment as? TransferFragment)?.handleBackPress() == true
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        usbPtpManager.trace(UsbAction.NEW_INTENT, UsbSource.ACTIVITY_INTENT, matched = isUsbAttachIntent(intent))
+        val attached = isUsbAttachIntent(intent) &&
+            usbPtpManager.onActivityAttach(intent, UsbSource.ACTIVITY_INTENT)
         handleOpenTab(intent)
+        // App 就在前台时收到的是这里，而不是 onCreate：`singleTop` 已保证复用同一实例。
+        if (attached) handleUsbAttachEntry(intent)
+    }
+
+    private fun photoOf(source: Intent): Uri? {
+        @Suppress("DEPRECATION")
+        val stream = source.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+        return (source.data ?: source.getStringExtra(EXTRA_PHOTO_URI)?.let(Uri::parse) ?: stream)
+            ?.takeIf { it.scheme == "content" || it.scheme == "android.resource" }
     }
 
     private fun handleOpenTab(intent: Intent?) {
         val tab = intent?.getIntExtra(EXTRA_OPEN_TAB, -1) ?: return
-        if (tab in 0..3) switchToTab(tab, immediate = false)
+        val photo = photoOf(intent)
+        val destination = StudioRoute.legacy(tab, photo != null) ?: return
+        val token = listOf(tab, photo, intent.identifier, intent.action).joinToString("|")
+        intent.removeExtra(EXTRA_OPEN_TAB)
+        if (lastRoute == token && !settingsVisible && selectedTabState.intValue == TAB_REMOTE &&
+            ((tab == TAB_HOME && connectionSheet.value) || (tab == TAB_REMOTE && !connectionSheet.value))) return
+        lastRoute = token
+        cold.pending = false
+        if (destination == StudioRoute.EDITOR && photo != null) openEditor(photo)
+        else switchToTab(tab)
+        if (destination == StudioRoute.GALLERY) (activeFragment as? TransferFragment)?.consumeDeepLink()
     }
 
-    private fun setupFragments() {
-        supportFragmentManager.beginTransaction().apply {
-            add(R.id.fragmentContainer, settingsFragment, "settings").hide(settingsFragment)
-            add(R.id.fragmentContainer, remoteFragment, "remote").hide(remoteFragment)
-            add(R.id.fragmentContainer, transferFragment, "transfer").hide(transferFragment)
-            add(R.id.fragmentContainer, dashboardFragment, "dashboard")
-        }.commit()
+    fun returnFromSettings() = closeDrawer59(resumeCamera = true)
+
+    internal fun openVisibleGalleryPhoto59(photo: Uri) {
+        if (canOpenGallery59(selectedTabState.intValue, settingsVisible, connectionSheet.value) &&
+            !supportFragmentManager.isStateSaved) openEditor(photo)
+    }
+
+    private fun closeDrawer59(resumeCamera: Boolean) {
+        if (!settingsVisible) return
+        settingsOpen.value = false
+        if (!isFinishing && !isDestroyed) {
+            supportFragmentManager.beginTransaction().hide(tabFragments.getValue(TAB_SETTINGS))
+                .commitAllowingStateLoss()
+            if (resumeCamera) (activeFragment as? LiveViewFragment)?.onSettingsClosed59()
+        }
+    }
+    fun rememberEditorPhoto(photo: Uri) { editorUri = photo }
+
+    fun openEditor(photo: Uri) {
+        editorUri = photo
+        switchToTab(StudioRoute.EDITOR.id)
+        (activeFragment as? ProcessingFragment)?.openPhoto(photo)
+    }
+
+    fun showConnection() {
+        cold.pending = false
+        if (connectionSheet.value || supportFragmentManager.isStateSaved) return
+        returnFromSettings()
+        (activeFragment as? LiveViewFragment)?.coverMonitorPicker62()
+        connectionSheet.value = true
+        supportFragmentManager.beginTransaction().show(tabFragments.getValue(TAB_HOME)).commit()
+    }
+
+    fun dismissConnection() {
+        if (!connectionSheet.value) return
+        connectionSheet.value = false
+        if (!supportFragmentManager.isStateSaved)
+            supportFragmentManager.beginTransaction().hide(tabFragments.getValue(TAB_HOME)).commit()
+    }
+
+    internal fun onConnectionStatus(disconnected: Boolean?, label: String) {
+        connectionLabel.value = label
+        if (cold.decide(disconnected, selectedTabState.intValue == TAB_REMOTE)) showConnection()
+    }
+
+    /**
+     * USB 相机上电自动入场：切到「拍摄」页并等连接就绪后自动开始取景。
+     *
+     * Activity 和动态广播都可先到；只在实际匹配当前设备后跳转，由连接管理器复核权限。
+     */
+    private fun handleUsbAttachEntry(intent: Intent?) {
+        if (!isUsbAttachIntent(intent)) return
+        cancelEntry58()
+        if (settingsVisible || activeFragment is LiveViewFragment) return
+        val request = UsbEntry58(selectedTabState.intValue, settings.usbIntakeEpoch45.value)
+        pendingEntry58 = request
+        val decision = UsbAutoEntryPolicy.decide(
+            tabIndex = selectedTabState.intValue,
+            quietTabIndex = TAB_ALBUM,
+            duplicateLaunch = false, // 重复实例已在 onCreate 里退场，这里只处理留在场上的那一个
+        )
+        if (decision != UsbAutoEntryPolicy.Decision.OPEN_MONITOR) {
+            Timber.tag(TAG).i("USB attach: quiet connect only (decision=$decision)")
+            eventLogger.event("usb_auto_entry", "action" to decision.name.lowercase())
+            return
+        }
+        if (!currentEntry58(request)) return
+        eventLogger.event("usb_auto_entry", "action" to "open_monitor")
+        awaitUsbAutoEntry(request)
+    }
+
+    private var pendingEntry58: UsbEntry58? = null
+
+    private fun cancelEntry58() {
+        pendingEntry58 = null
+        usbAutoEntryJob?.cancel()
+    }
+
+    private fun currentEntry58(request: UsbEntry58) = !settingsVisible && pendingEntry58 === request && request.allowed(
+        selectedTabState.intValue, settings.usbIntakeEpoch45.value, settings.usbIntakeOnly,
+        settings.usbOpenShooting, usbPtpManager.handedOff,
+    )
+
+    /** 相机连接就绪后切入拍摄页。失败时留在当前页面并显示原因。 */
+    private fun awaitUsbAutoEntry(request: UsbEntry58) {
+        usbAutoEntryJob = lifecycleScope.launch {
+            val settled = withTimeoutOrNull(USB_AUTO_ENTRY_TIMEOUT_MS) {
+                usbPtpManager.usbState.first {
+                    it == UsbConnectionState.CONNECTED ||
+                        it == UsbConnectionState.ERROR ||
+                        it == UsbConnectionState.PERMISSION_DENIED
+                }
+            }
+            if (settled == UsbConnectionState.CONNECTED) {
+                eventLogger.event("usb_auto_entry", "action" to "connected")
+                val connectedSession = usbPtpManager.sessionGeneration
+                lifecycle.withResumed {
+                    if (currentEntry58(request) && usbPtpManager.isConnected() &&
+                        connectedSession == usbPtpManager.sessionGeneration) switchToTab(TAB_REMOTE)
+                }
+                return@launch
+            }
+            if (!currentEntry58(request)) return@launch
+            val reason = usbPtpManager.usbErrorMessage.value
+                ?: if (settled == null) {
+                    "USB 连接超时：请确认相机已开机、USB 模式为 PTP，然后重新插线"
+                } else {
+                    "USB 连接失败：请确认相机 USB 模式为 PTP 后重新插线"
+                }
+            NlFeedback.show(this@MainActivity, reason, long = true)
+            eventLogger.event(
+                "usb_auto_entry",
+                "action" to "failed",
+                "state" to (settled?.name ?: "timeout"),
+            )
+        }
+    }
+
+    private fun setupFragments(initialTab: Int) {
+        val manager = supportFragmentManager
+        val tabs = mapOf(
+            TAB_HOME to ("dashboard" to ::DashboardFragment),
+            TAB_ALBUM to ("transfer" to ::TransferFragment),
+            TAB_REMOTE to ("shooting" to ::LiveViewFragment),
+            TAB_PROCESSING to ("processing" to ::ProcessingFragment),
+            StudioRoute.EDITOR.id to ("photoEditor" to ::ProcessingFragment),
+            TAB_SETTINGS to ("settings" to ::SettingsFragment),
+        )
+        val transaction = manager.beginTransaction()
+        manager.findFragmentByTag("remote")?.let { transaction.remove(it) }
+        tabFragments = tabs.mapValues { (_, destination) ->
+            val (tag, create) = destination
+            manager.findFragmentByTag(tag) ?: create().also {
+                transaction.add(R.id.fragmentContainer, it, tag)
+            }
+        }
+        selectedTabState.intValue = initialTab.takeIf { it != TAB_HOME && it in tabFragments } ?: TAB_REMOTE
+        activeFragment = tabFragments.getValue(selectedTabState.intValue)
+        for (fragment in tabFragments.values) {
+            if (fragment == activeFragment || (settingsVisible && fragment is SettingsFragment)) transaction.show(fragment)
+            else transaction.hide(fragment)
+            if (fragment is LiveViewFragment) transaction.setMaxLifecycle(fragment,
+                if (fragment == activeFragment) Lifecycle.State.RESUMED else Lifecycle.State.CREATED)
+        }
+        transaction.commitNow()
     }
 
     private fun setupBottomNav() {
-        tabViews = listOf(binding.tabDashboard, binding.tabTransfer, binding.tabRemote, binding.tabSettings)
-        tabIcons = listOf(binding.iconDashboard, binding.iconTransfer, binding.iconRemote, binding.iconSettings)
-        tabLabels = listOf(binding.labelDashboard, binding.labelTransfer, binding.labelRemote, binding.labelSettings)
-
-        tabViews.forEachIndexed { index, view ->
-            view.pressEffect()
-            view.setOnClickListener { switchToTab(index) }
+        binding.bottomNavCompose.apply {
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+            setContent {
+                NLinkTheme {
+                    NLinkNavigationBar(
+                        selectedIndex = selectedTabState.intValue,
+                        onSelect = { index -> switchToTab(index) },
+                    )
+                }
+            }
         }
-        applyTabStyle(currentTab)
     }
 
     /** 供 Fragment 快捷入口跳转 Tab */
     fun switchToTab(index: Int, immediate: Boolean = true) {
-        if (index != currentTab) {
-            switchFragment(tabFragments[index], immediate)
-            currentTab = index
+        if (supportFragmentManager.isStateSaved) return
+        cold.pending = false
+        if (index == TAB_SETTINGS) {
+            cancelEntry58()
+            dismissConnection()
+            if (!settingsVisible) {
+                (activeFragment as? LiveViewFragment)?.coverMonitorPicker62()
+                settingsOpen.value = true
+                supportFragmentManager.beginTransaction().show(tabFragments.getValue(TAB_SETTINGS)).commit()
+            }
+            return
         }
-        applyTabStyle(index)
-        // 切页时 dock 底下的内容整体换掉，玻璃纹理要作废重采
-        dockBackdrop?.invalidate()
-        // 再补一次：上面那次采到的是淡入淡出的中间态，过渡结束后要对齐到新页面
-        binding.root.removeCallbacks(recaptureDockBackdrop)
-        binding.root.postDelayed(recaptureDockBackdrop, DOCK_RECAPTURE_MS)
-    }
-
-    /** 选中态：胶囊底 + 实心图标 + 加粗文字；未选中：线性图标 + 常规字重、无底 */
-    private fun applyTabStyle(active: Int) {
-        val activeColor = ContextCompat.getColor(this, R.color.nav_active_icon)
-        val inactiveColor = ContextCompat.getColor(this, R.color.nav_inactive_icon)
-        for (i in tabViews.indices) {
-            val selected = i == active
-            // 只靠"实心图标 + 加粗"区分选中，在悬浮玻璃上层级感不够（看起来像四个都能按
-            // 但不知道当前在哪个）；补一枚胶囊底，位置一眼可读，按压时它跟着一起缩放
-            tabViews[i].setBackgroundResource(
-                if (selected) R.drawable.bg_nav_selected else 0,
-            )
-            tabIcons[i].setImageResource(if (selected) iconsFilled[i] else iconsLine[i])
-            tabIcons[i].setColorFilter(if (selected) activeColor else inactiveColor)
-            tabLabels[i].setTextColor(if (selected) activeColor else inactiveColor)
-            tabLabels[i].typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        closeDrawer59(resumeCamera = index == TAB_REMOTE)
+        if (index == TAB_HOME) {
+            switchToTab(TAB_REMOTE)
+            showConnection()
+            return
         }
-    }
-
-    private fun switchFragment(target: Fragment, synchronous: Boolean) {
+        dismissConnection()
+        val target = tabFragments[index] ?: return
         if (target == activeFragment) return
-        // Tab 切换立即换页：不再给旧页 250ms 淡出。旧页在屏幕上多留那一小段就是走查里
-        // "点了没反应 / 切换有延迟"的直接来源；覆盖式内容区下淡入还会透出白底，更像闪。
-        //
-        // `synchronous` 只给用户点击的切换用（commitNow：这一帧就执行掉，不等下一帧）。
-        // 冷启动深链走异步 commit —— 那时四个 Fragment 都还没测量，同步执行等于把它们的
-        // 创建全塞进首帧，是白白多出来的启动开销。
-        val tx = supportFragmentManager.beginTransaction()
-            .hide(activeFragment)
-            .show(target)
-        if (synchronous) tx.commitNow() else tx.commit()
+        if (index == TAB_REMOTE && selectedTabState.intValue in listOf(TAB_ALBUM, TAB_PROCESSING))
+            beforeShooting = selectedTabState.intValue
+        cancelEntry58()
+        val returningFromEditor = selectedTabState.intValue == StudioRoute.EDITOR.id && index == TAB_ALBUM
+        val tx = supportFragmentManager.beginTransaction().setReorderingAllowed(true)
+            .hide(activeFragment).show(target)
+        (activeFragment as? LiveViewFragment)?.let { shooting ->
+            shooting.prepareForTabSwitch()
+            tx.setMaxLifecycle(shooting, Lifecycle.State.CREATED)
+        }
+        if (target is LiveViewFragment) tx.setMaxLifecycle(target, Lifecycle.State.RESUMED)
         activeFragment = target
+        selectedTabState.intValue = index
+        if (immediate) tx.commitNow() else tx.commit()
+        if (returningFromEditor) (target as? TransferFragment)?.refreshAfterEditor()
+        updateShootingWindow()
+    }
+
+    fun selectStudioPhoto() {
+        switchToTab(TAB_ALBUM)
+        (activeFragment as? TransferFragment)?.beginStudioPick()
+    }
+
+    fun openStudioPhoto(uri: Uri) {
+        switchToTab(TAB_PROCESSING)
+        (activeFragment as? ProcessingFragment)?.openPhoto(uri)
+    }
+
+    fun closeShooting() = switchToTab(beforeShooting)
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (::binding.isInitialized) updateShootingWindow(changeOrientation = false)
+    }
+
+    private fun updateShootingWindow(changeOrientation: Boolean = true) {
+        val shooting = selectedTabState.intValue == TAB_REMOTE
+        val wide = shooting && resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val rail = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val editing = selectedTabState.intValue == StudioRoute.EDITOR.id
+        val hideDock = wide || editing
+        binding.bottomNavCompose.visibility = if (hideDock) View.GONE else View.VISIBLE
+        val dockSize = ((if (rail) 76 else 64) * resources.displayMetrics.density).toInt()
+        binding.fragmentContainer.layoutParams = android.widget.FrameLayout.LayoutParams(-1, -1).apply {
+            if (!hideDock) {
+                if (rail) marginStart = dockSize else bottomMargin = dockSize
+            }
+        }
+        binding.bottomNavCompose.layoutParams = android.widget.FrameLayout.LayoutParams(
+            if (rail) dockSize else -1, if (rail) -1 else dockSize,
+            if (rail) android.view.Gravity.START else android.view.Gravity.BOTTOM)
+        ViewCompat.requestApplyInsets(binding.root)
+        binding.statusBarSpacer.visibility = if (wide) View.GONE else View.VISIBLE
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        if (editing) {
+            if (editorPreviousStatusAppearance == null) {
+                editorPreviousStatusAppearance = controller.isAppearanceLightStatusBars
+                editorPreviousBarsBehavior = controller.systemBarsBehavior
+            }
+            controller.isAppearanceLightStatusBars = false
+            binding.statusBarSpacer.setBackgroundColor(android.graphics.Color.rgb(16, 16, 16))
+        } else {
+            editorPreviousStatusAppearance?.let {
+                controller.isAppearanceLightStatusBars = it
+                editorPreviousBarsBehavior?.let { previous -> controller.systemBarsBehavior = previous }
+                editorPreviousBarsBehavior = null
+                binding.statusBarSpacer.setBackgroundResource(R.color.background)
+                editorPreviousStatusAppearance = null
+            }
+        }
+        when {
+            wide -> {
+                controller.systemBarsBehavior = androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(WindowInsetsCompat.Type.systemBars())
+            }
+            editing -> {
+                controller.systemBarsBehavior = androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.show(WindowInsetsCompat.Type.statusBars())
+                controller.hide(WindowInsetsCompat.Type.navigationBars())
+            }
+            else -> controller.show(WindowInsetsCompat.Type.systemBars())
+        }
+        val enteringWide = wide && !wasWide
+        if (wide != wasWide || !shooting) shootingBack.reset()
+        if (enteringWide || !shooting) clearShootingBack()
+        wasWide = wide
+        when {
+            !shooting -> {
+                shootingLocked.value = false
+                if (changeOrientation) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+            }
+            enteringWide -> {
+                shootingLocked.value = true
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED
+            }
+            changeOrientation && !shootingLocked.value -> requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR
+        }
     }
 
     private fun checkPermissionsAndStart() {
-        val requiredPermissions = mutableListOf<String>()
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN)
-                != PackageManager.PERMISSION_GRANTED) {
-                requiredPermissions.add(Manifest.permission.BLUETOOTH_SCAN)
-            }
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT)
-                != PackageManager.PERMISSION_GRANTED) {
-                requiredPermissions.add(Manifest.permission.BLUETOOTH_CONNECT)
-            }
-        } else {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
-                != PackageManager.PERMISSION_GRANTED) {
-                requiredPermissions.add(Manifest.permission.ACCESS_FINE_LOCATION)
-            }
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
-                != PackageManager.PERMISSION_GRANTED) {
-                requiredPermissions.add(Manifest.permission.POST_NOTIFICATIONS)
-            }
-        }
-
-        if (requiredPermissions.isNotEmpty()) {
-            permissionLauncher.launch(requiredPermissions.toTypedArray())
-        } else {
-            onPermissionsGranted()
-        }
+        connectionLaunch214.bind(this, ::connectionDenied214, ::startWithPrompt214)
+        val requests = connectionLaunch214.requests(this)
+        if (requests.isEmpty()) permissionsResolved214()
+        else permissionLauncher.launch(requests.toTypedArray())
     }
 
-    private fun onPermissionsGranted() {
-        maybePromptBackgroundRun()
+    private fun permissionsResolved214() {
+        connectionLaunch214.resolved(this, ::connectionDenied214, ::startWithPrompt214)
+    }
+
+    private fun connectionDenied214() {
+        val reason = if (Build.VERSION.SDK_INT >= 31) "附近设备" else "位置"
+        NlFeedback.show(this, "连接服务未启动，请在系统设置中允许" + reason + "权限", long = true)
+    }
+
+    private fun startWithPrompt214() {
         startConnectionService()
+        maybePromptBackgroundRun()
     }
 
-    /**
-     * 首次启动的后台运行授权询问。
-     *
-     * 旧版每次启动只要没豁免就拉起系统电池优化弹窗，用户拒绝后下次启动还会被拦；
-     * 现在只在**第一次**启动问一次，拒绝后不再自动弹，入口让给设置页的开关。
-     * 标记在弹窗前写入，Activity 重建/旋转不会重复弹。
-     */
     private fun maybePromptBackgroundRun() {
         if (settings.backgroundRunPromptShown) return
         val powerManager = getSystemService(PowerManager::class.java)
@@ -496,45 +699,27 @@ class MainActivity : AppCompatActivity() {
         Timber.tag(TAG).i("ConnectionService started")
     }
 
-    /**
-     * 启动自动检查更新（PRD 夸克网盘更新通道 §4.5）。
-     *
-     * - 每进程一次：onCreate 触发，与主界面加载并行，不阻塞首帧
-     * - 有新版本 → 等主界面 resumed 后弹更新弹窗（UpdatePrompt 内置防重入，
-     *   与设置页手动检查互不叠加）；已是最新 → 静默；失败 → 只记日志不打扰
-     */
-    private fun maybeAutoCheckUpdate() {
-        if (autoCheckStarted) return
-        autoCheckStarted = true
-        eventLogger.event("update_check", "action" to "auto_start")
-        lifecycleScope.launch {
-            val result = updateChecker.check(BuildConfig.VERSION_NAME)
-            if (isFinishing || isDestroyed) return@launch
-            when (result) {
-                is UpdateResult.Available -> {
-                    eventLogger.event(
-                        "update_check",
-                        "action" to "auto_available",
-                        "tag" to result.versionLabel
-                    )
-                    // 检查完成时通常早已 resumed；withResumed 仅防御离线短路等极快返回
-                    lifecycle.withResumed {
-                        UpdatePrompt.showIfNotShowing(this@MainActivity, eventLogger, result)
-                    }
-                }
+}
 
-                UpdateResult.UpToDate -> eventLogger.event(
-                    "update_check",
-                    "action" to "auto_up_to_date",
-                    "current" to BuildConfig.VERSION_NAME
-                )
+/** Keep gesture timing independent of lock toggles, panel dismissal and app back. */
+internal class ShootingBack(private val timeout: Long) {
+    enum class Action { SHEET, HINT, PORTRAIT_UNLOCKED, LEAVE }
+    private var first: Long? = null
 
-                is UpdateResult.Failed -> eventLogger.event(
-                    "update_check",
-                    "action" to "auto_failed",
-                    "reason" to result.reason.name
-                )
-            }
+    fun reset() { first = null }
+
+    fun consume(sheetDismissed: Boolean, wide: Boolean, now: Long): Action {
+        val previous = first
+        reset()
+        return when {
+            sheetDismissed -> Action.SHEET
+            !wide -> Action.LEAVE
+            previous != null && now - previous in 0..timeout -> Action.PORTRAIT_UNLOCKED
+            else -> Action.HINT.also { first = now }
         }
+    }
+
+    companion object {
+        fun upright(degrees: Int) = degrees in 0..32 || degrees in 328..359
     }
 }

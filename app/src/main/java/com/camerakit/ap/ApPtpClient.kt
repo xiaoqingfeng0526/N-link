@@ -673,10 +673,7 @@ class ApPtpClient(
         if (!property.isOk || property.data.size < 4) return null
         val condition = ApPtpWire.i32(property.data, 0)
         record("录像限制条件：0x${condition.toUInt().toString(16)}")
-        val reasons = mapOf(0 to "未插入存储卡", 1 to "存储卡错误", 2 to "存储卡未格式化",
-            3 to "存储卡已满", 9 to "相机正在写入缓存", 10 to "相机已在录制", 11 to "存储卡写保护",
-            12 to "请先退出放大取景", 13 to "请在相机上切换到视频模式", 14 to "相机未进入录像应用模式")
-        return reasons.filterKeys { condition and (1 shl it) != 0 }.values.takeIf { it.isNotEmpty() }?.joinToString("；")
+        return movieRestrictionHint(condition)
     }
 
     private fun requireSupported(opcode: Int) {
@@ -793,4 +790,12 @@ class ApPtpClient(
             i += 2
         }
     }
+}
+
+
+internal fun movieRestrictionHint(condition: Int): String? {
+    val reasons = mapOf(0 to "未插入存储卡", 1 to "存储卡错误", 2 to "存储卡未格式化",
+        3 to "存储卡已满", 9 to "相机正在写入缓存", 10 to "相机已在录制", 11 to "存储卡写保护",
+        12 to "请先退出放大取景", 13 to "请在相机上切换到视频模式", 14 to "相机未进入录像应用模式")
+    return reasons.filterKeys { condition and (1 shl it) != 0 }.values.takeIf { it.isNotEmpty() }?.joinToString("；")
 }

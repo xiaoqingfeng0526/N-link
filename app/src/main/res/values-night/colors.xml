@@ -33,75 +33,80 @@
 -->
 <resources>
     <!-- 背景层：page 用 ramp 950，卡片向上步进到 900，内嵌面到 800 -->
-    <color name="page">#171716</color>
-    <color name="background">#171716</color>
-    <color name="surface">#262625</color>
-    <color name="surface_variant">#373736</color>
-    <color name="panel_2">#373736</color>
-    <!-- 深色 hairline 需要比浅色更高的 alpha 才读得出来：实测 12% 白叠卡片 = #40403F（1.46:1），
-         8% 白 = 1.27:1 偏弱。故 outline 用 12%、divider 用 8%（分隔线本就该更弱）。 -->
-    <color name="outline">#1FFFFFFF</color>
-    <color name="divider">#14FFFFFF</color>
+    <color name="page">#0E1013</color>
+    <color name="background">#0E1013</color>
+    <color name="surface">#171A1F</color>
+    <color name="surface_variant">#1F242B</color>
+    <color name="panel_2">#1F242B</color>
+    <!-- 深色 hairline 改实色（vs surface 1.35:1） -->
+    <color name="outline">#2B323B</color>
+    <color name="divider">#2B323B</color>
+    <color name="border_strong">#3B434E</color>
 
     <!-- 对比卡片：夜间=近白底黑字（与日间近黑底白字互为反相） -->
-    <color name="dark_card">#F7F7F6</color>
-    <color name="dark_card_inner">#EFEFEE</color>
-    <color name="dark_card_surface">#E2E2E0</color>
-    <color name="on_dark_card">#171716</color>
-    <color name="on_dark_card_variant">#4A4A47</color>
+    <color name="dark_card">#F2F4F7</color>
+    <color name="dark_card_inner">#E9EBEF</color>
+    <color name="dark_card_surface">#DDE0E6</color>
+    <color name="on_dark_card">#15171A</color>
+    <color name="on_dark_card_variant">#555B65</color>
 
-    <!-- 文字层：三级墨（ramp 50 / 300 / 350内插） -->
-    <color name="text_primary">#F7F7F6</color>
-    <color name="text_secondary">#CBCBC8</color>
-    <color name="text_tertiary">#B4B4B0</color>
-    <color name="on_background">#F7F7F6</color>
-    <color name="on_surface">#F7F7F6</color>
-    <color name="on_surface_variant">#B4B4B0</color>
+    <!-- 文字层：三级墨 -->
+    <color name="text_primary">#F2F4F7</color>
+    <color name="text_secondary">#A7AEB9</color>
+    <color name="text_tertiary">#858D9A</color>
+    <color name="text_disabled">#5A616C</color>
+    <color name="on_background">#F2F4F7</color>
+    <color name="on_surface">#F2F4F7</color>
+    <color name="on_surface_variant">#A7AEB9</color>
 
     <!-- 组件层：主按钮/选中态近白填充 -->
-    <color name="primary">#F7F7F6</color>
-    <color name="primary_variant">#EFEFEE</color>
-    <color name="accent">#F7F7F6</color>
-    <color name="accent_soft">#373736</color>
-    <color name="on_primary">#171716</color>
+    <color name="primary">#F2F4F7</color>
+    <color name="primary_variant">#E9EBEF</color>
+    <color name="accent">#F2F4F7</color>
+    <color name="accent_soft">#1F242B</color>
+    <color name="on_primary">#15171A</color>
 
-    <color name="secondary">#CBCBC8</color>
-    <color name="secondary_variant">#9D9D99</color>
-    <color name="on_secondary">#171716</color>
+    <color name="secondary">#A7AEB9</color>
+    <color name="secondary_variant">#858D9A</color>
+    <color name="on_secondary">#15171A</color>
 
-    <!-- 状态色：仅灰度。夜间 disconnected 用 ramp 400，在 page 上 6.59:1 -->
-    <color name="status_disconnected">#9D9D99</color>
-    <color name="ble_indicator">#CBCBC8</color>
-    <color name="wifi_indicator">#F7F7F6</color>
+    <!-- 状态色 -->
+    <color name="status_disconnected">#858D9A</color>
+    <color name="ble_indicator">#A7AEB9</color>
+    <color name="wifi_indicator">#F2F4F7</color>
 
     <!-- v2.6.5 品牌强调色（尼康黄）。夜间用同一支黄：它在近黑底上的对比度 ≥ 11.5:1，
          不必为深色另调一支 —— 两支黄会让"品牌色"在明暗主题之间漂移。
          使用范围同样只限「连接状态指示灯」与「主功能按钮」。 -->
     <color name="nikon_yellow">#FFE100</color>
-    <color name="on_nikon_yellow">#171716</color>
+    <color name="on_nikon_yellow">#17181A</color>
     <color name="status_connected">#FFE100</color>
+    <!-- P0 新增：品牌黄按压/描边 + 语义状态色 + 阴影基色（注意深色 on_error 必须用深字） -->
+    <color name="accent_pressed">#D8BF00</color>
+    <color name="accent_edge">#FFE100</color>
+    <color name="state_success">#3FB950</color>
+    <color name="state_warning">#D29922</color>
+    <color name="state_danger">#F85149</color>
+    <color name="on_error">#15171A</color>
+    <color name="state_info">#58A6FF</color>
+    <color name="shadow_tint">#000000</color>
 
     <!-- 点击反馈 / 遮罩：chip 是深色侧最深的内嵌面（明度阶梯最上一档） -->
-    <color name="chip_unselected">#3E3E3C</color>
+    <color name="chip_unselected">#272D35</color>
 
-    <!-- v2.8 交互八状态（与 values/colors.xml 同名一一对应，理由见那边长注）。
-         夜间叠层方向随底色翻转：primary 底近白→压深、chip 底深→提亮、lv 恒白→恒压深。
-         focus_ring 用 ramp 300（#CBCBC8）压过近黑底 #171716（12:1）。
-         本组 token 遵守「每个颜色必须有 night 对应值」军规。 -->
-    <color name="state_hover_light">#0A000000</color>
-    <color name="state_active_light">#14000000</color>
-    <color name="state_hover_chip">#0AFFFFFF</color>
-    <color name="state_active_chip">#14FFFFFF</color>
-    <color name="state_hover_primary">#0A000000</color>
-    <color name="state_active_primary">#14000000</color>
-    <color name="focus_ring">#CBCBC8</color>
+    <!-- v2.8 交互八状态（预混实色，消除双层 shape 脏边） -->
+    <color name="state_hover_light">#F6F6F7</color>
+    <color name="state_active_light">#F1F1F2</color>
+    <color name="state_hover_chip">#30363D</color>
+    <color name="state_active_chip">#383E45</color>
+    <color name="state_hover_primary">#E9EBEE</color>
+    <color name="state_active_primary">#E0E2E6</color>
+    <!-- 深色焦点环：#858D9A 对 #0E1013 为 5.69:1、对 #F2F4F7 为 3.04:1，双边 ≥3:1 -->
+    <color name="focus_ring">#858D9A</color>
 
-    <!-- Switch：OFF 轨道需在深色卡片上 ≥3:1，实测 #777773 在 #262625 上 3.42:1 ✓
-         （#6B6B68 只有 2.84:1，不达标，故与日间同值）。
-         本组 token 原先**缺夜间值**，违反项目「每个颜色必须有 night 对应值」军规，
-         本次补齐（lv_* 与 white/black 的豁免声明见 values/colors.xml）。 -->
-    <color name="switch_track_off">#777773</color>
-    <color name="switch_thumb_off">#CBCBC8</color>
+    <!-- Switch 开关 -->
+    <color name="switch_track_off">#272D35</color>
+    <color name="switch_thumb_off">#171A1F</color>
 
     <!-- Live View 专用 -->
     <color name="liveview_scrim">#99000000</color>
@@ -112,10 +117,10 @@
     <color name="liveview_text">#E6FFFFFF</color>
 
     <!-- 底部导航 -->
-    <color name="nav_background">#171716</color>
-    <color name="nav_selected_bg">#26FFFFFF</color>
-    <color name="nav_active_icon">#F7F7F6</color>
-    <color name="nav_inactive_icon">#9D9D99</color>
+    <color name="nav_background">#0E1013</color>
+    <color name="nav_selected_bg">#272D35</color>
+    <color name="nav_active_icon">#F2F4F7</color>
+    <color name="nav_inactive_icon">#858D9A</color>
 
     <!-- v2.7 连接英雄图专用色板（与 values/colors.xml 同名 token 一一对应）。
          夜间舞台近黑，机身整体提亮一档 + hero_cam_edge 描边浮出轮廓。

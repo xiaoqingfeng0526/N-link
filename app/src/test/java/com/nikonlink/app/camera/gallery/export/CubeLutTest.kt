@@ -1,11 +1,52 @@
 package com.nikonlink.app.camera.gallery.export
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
 
 /** FR-51：.cube 解析的边界。apply() 依赖 Bitmap，留给真机走查。 */
 class CubeLutTest {
+
+    @Test
+    fun sixDecimalPhotoRowsMatchFloatParserBitForBit() {
+        val n = 17
+        val expected = IntArray(n * n * n * 3)
+        val text = buildString {
+            append("LUT_3D_SIZE $n\n")
+            for (i in expected.indices) {
+                val digits = when (i) {
+                    0 -> 0
+                    1 -> 1
+                    2 -> 9_999_999
+                    3 -> 1_000_000
+                    else -> (i * 7919) % 10_000_000
+                }
+                val field = "${digits / 1_000_000}." + (digits % 1_000_000).toString().padStart(6, '0')
+                expected[i] = java.lang.Float.parseFloat(field).toRawBits()
+                append(field).append(if (i % 3 == 2) '\n' else ' ')
+            }
+        }
+        for (lut in listOf(CubeLut.parse(text), CubeLut.parseVerifiedPhotoCube(text))) {
+            val actual = requireNotNull(lut).gpuEntries()
+            assertArrayEquals(expected, IntArray(actual.size) { actual[it].toRawBits() })
+        }
+    }
+
+    @Test
+    fun sixDecimalNearMissFallsBackWithoutAppendingPartialRows() {
+        val row = "0.123456 1.000000 0.000001"
+        val prefix = "LUT_3D_SIZE 2\n" + "$row\n".repeat(7)
+        for (parse in listOf<(String) -> CubeLut?>({ CubeLut.parse(it) }, { CubeLut.parseVerifiedPhotoCube(it) })) {
+            assertNull(parse(prefix + row.dropLast(1) + "x"))
+            val mixed = requireNotNull(parse(prefix + "0.123456 1.000000 -0.00e00"))
+            val entries = mixed.gpuEntries()
+            assertEquals(0.123456f.toRawBits(), entries[21].toRawBits())
+            assertEquals(1f.toRawBits(), entries[22].toRawBits())
+            assertEquals((-0.0f).toRawBits(), entries[23].toRawBits())
+            assertNull(parse(prefix + row.replace(' ', ',')))
+        }
+    }
 
     private val identity2 = """
         # 2x2x2 identity

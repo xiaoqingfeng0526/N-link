@@ -166,7 +166,9 @@ object AppModule {
         settings: AppSettings,
         eventLogger: AppEventLogger,
         connFlags: com.nikonlink.app.device.connect.ConnFlags,
-        baselineMetrics: com.nikonlink.app.shared.metrics.BaselineMetrics
+        baselineMetrics: com.nikonlink.app.shared.metrics.BaselineMetrics,
+        finishStore: com.nikonlink.app.camera.gallery.studio.finish.FinishStore,
+        shooting: RemoteShootingManager,
     ): TransferManager = TransferManager(
         context,
         ptpSessionManager,
@@ -178,7 +180,9 @@ object AppModule {
         settings,
         eventLogger,
         connFlags,
-        baselineMetrics
+        baselineMetrics,
+        finishStore,
+        shooting,
     )
 
     @Provides
@@ -190,11 +194,13 @@ object AppModule {
         apLinkLocks: com.nikonlink.app.device.ap.ApLinkLocks,
         connFlags: com.nikonlink.app.device.connect.ConnFlags,
         eventLogger: AppEventLogger,
-        baselineMetrics: com.nikonlink.app.shared.metrics.BaselineMetrics
+        baselineMetrics: com.nikonlink.app.shared.metrics.BaselineMetrics,
+        appSettings: com.nikonlink.app.shared.common.AppSettings,
+        @ApplicationContext context: Context,
     ): LiveViewManager =
         LiveViewManager(
             ptpSessionManager, usbPtpManager, apConnection, apLinkLocks, connFlags,
-            eventLogger, baselineMetrics
+            eventLogger, baselineMetrics, appSettings, context,
         )
 
     @Provides
@@ -205,7 +211,7 @@ object AppModule {
         context,
         NLinkDatabase::class.java,
         "n-link.db"
-    ).addMigrations(NLinkDatabase.MIGRATION_1_2, NLinkDatabase.MIGRATION_2_3).build()
+    ).addMigrations(NLinkDatabase.MIGRATION_1_2, NLinkDatabase.MIGRATION_2_3, NLinkDatabase.MIGRATION_3_4).build()
 
     @Provides
     @Singleton

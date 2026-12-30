@@ -1,0 +1,25 @@
+{
+  "commit": "314f59fab44aa6c4306afa68fc61997e9b48db16",
+  "upstream": "https://github.com/LouckXu/AesDistill",
+  "studentSHA": "74a1c8c206c3be738623c24cbeb6054948d163a5a4f1db745247326bfd0f61d7",
+  "onnxSHA": "5b056c996358fc05f9be08cda1b5308552a64292d1444aa70dcd9aef105d6c47",
+  "bytes": 4552451,
+  "teachers": [
+    "flux2_dev",
+    "step1x_v1p2",
+    "hunyuan3_distil",
+    "firered_edit_v1p1"
+  ],
+  "inputs": [
+    "encoder_view",
+    "color_summary",
+    "teacher"
+  ],
+  "outputs": [
+    "curves",
+    "global_affine",
+    "coefficient_grid"
+  ],
+  "preprocess": "aesdistill-314f59f-aa-bilinear-summary-v1",
+  "licenseSHA": "cdc4472d1db9b00d3438a8ac4cc562aae07508939da03d44ea87326916f8695f"
+}

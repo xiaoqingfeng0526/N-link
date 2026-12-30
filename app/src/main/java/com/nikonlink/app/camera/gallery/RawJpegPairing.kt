@@ -1,18 +1,14 @@
 package com.nikonlink.app.camera.gallery
 
+/** ObjectInfo is stricter than the whole-second timestamp used by older records
+ * and MTP. Missing evidence is neutral, never a new reason to pair two files. */
+internal fun conflictingCapture159(left:CameraFile,right:CameraFile):Boolean =
+    !left.captureProof158.isNullOrBlank() && !right.captureProof158.isNullOrBlank() &&
+        left.captureProof158!=right.captureProof158
+
 /**
- * RAW+JPEG 成对（v2.5 FR-17）——**只按手机侧文件名配对，不新增任何 PTP 往返**。
- *
- * 为什么值得做：机身开 RAW+JPG 时一次拍摄在卡里是两个对象，相册就占两格；千张卡库里
- * 一半格子是重复信息。而判断"这两张是不是一次拍的"根本不需要问相机——
- * 尼康的 NEF 与 JPG 同名不同缀（`DSC_0001.NEF` / `DSC_0001.JPG`），
- * 相册列表里已经有文件名了。反过来，为配对去逐张 `0x1008` 是绝对不做的：
- * 那是把一次批量元数据换来的性能全赔回去。
- *
- * 只做严格 1:1：**任何歧义一律退回平铺**。同名下出现两张 RAW、两张 JPG、
- * 或者只有一张，都不合并。理由很直接——合并的代价是"少了一格"，
- * 而少一格如果意味着某个文件在界面上再也选不到，那就是丢片级的问题，
- * 比多占一格严重得多。
+ * Use only metadata already read. Same basename narrows candidates, never establishes a pair.
+ * Ambiguous, missing or conflicting capture evidence leaves both files addressable.
  */
 object RawJpegPairing {
 
@@ -46,7 +42,7 @@ object RawJpegPairing {
      * 输入是**已经取全的**元数据（`0x9805` 批量或逐个 `0x1008` 都行），
      * 本函数不碰传输层，所以纯 JVM 可测。
      */
-    fun plan(files: List<CameraFile>): Plan {
+    fun plan(files: List<CameraFile>,trustedCaptureEvents:Map<Int,String> = emptyMap()): Plan {
         val byBase = LinkedHashMap<String, MutableList<CameraFile>>()
         for (file in files) {
             val base = baseNameOf(file.fileName) ?: continue
@@ -61,6 +57,16 @@ object RawJpegPairing {
             val jpeg = group.firstOrNull { it.format == CameraFileFormat.JPEG } ?: continue
             // 两张句柄相同（不该发生，但脏数据下必须平铺而不是把自己藏掉）就不合并
             if (raw.handle == jpeg.handle) continue
+            val rw=trustedCaptureEvents[raw.handle]?.takeIf{it.isNotBlank()}
+            val jw=trustedCaptureEvents[jpeg.handle]?.takeIf{it.isNotBlank()}
+            val trustedTogether=rw!=null&&rw==jw
+            val sameKnownCaptureTime=raw.captureTimeMillis?.let{it>0L&&it==jpeg.captureTimeMillis}==true
+            val proven=if(rw!=null||jw!=null)trustedTogether
+                else raw.storageId!=0&&raw.storageId==jpeg.storageId&&sameKnownCaptureTime&&
+                    !conflictingCapture159(raw,jpeg)
+            // Cross-card is accepted upon genuinely shared event evidence. A timestamp or basename
+            // alone is not sufficient to suppress another card's original.
+            if(!proven)continue
             hidden += jpeg.handle
             jpegOfRaw[raw.handle] = jpeg.handle
             rawOfJpeg[jpeg.handle] = raw.handle
@@ -138,7 +144,7 @@ object RawJpegPairing {
         lookup: (Int) -> CameraFile?
     ): CameraFile? = when {
         file.format == CameraFileFormat.JPEG -> file
-        else -> (plan.jpegOfRaw[file.handle] ?: file.pairedJpegHandle)?.let(lookup)
+        else -> plan.jpegOfRaw[file.handle]?.let(lookup)
     }
 
     private fun add(out: MutableList<CameraFile>, seen: MutableSet<Int>, file: CameraFile) {

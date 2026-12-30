@@ -66,7 +66,9 @@
         android:pathData="M32,34H100A8,8 0 0 1 108,42V70A8,8 0 0 1 100,78H32A8,8 0 0 1 24,70V42A8,8 0 0 1 32,34Z"
         android:strokeAlpha="0.55"
         android:strokeColor="@color/hero_cam_edge"
-        android:strokeWidth="0.9" />
+        android:strokeWidth="0.9"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
 
     <!-- 手柄区（机身左三分之一压深）：给出侧面转折，避免正面图发平 -->
     <path
@@ -80,13 +82,17 @@
         android:pathData="M33,35.4H99"
         android:strokeAlpha="0.55"
         android:strokeColor="@color/hero_cam_edge"
-        android:strokeWidth="1.6" />
+        android:strokeWidth="1.6"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
     <path
         android:fillColor="@android:color/transparent"
         android:pathData="M30,76.8H102"
         android:strokeAlpha="0.22"
         android:strokeColor="@color/hero_cam_edge"
-        android:strokeWidth="1" />
+        android:strokeWidth="1"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
 
     <!-- 镜头外圈：径向金属渐变，高光偏左上 -->
     <path android:pathData="M45.5,56a18.5,18.5 0 1,0 37,0a18.5,18.5 0 1,0 -37,0Z">
@@ -107,7 +113,9 @@
         android:pathData="M47.5,48.5A18.5,18.5 0 0 1 64,37.6"
         android:strokeAlpha="0.5"
         android:strokeColor="@color/hero_cam_edge"
-        android:strokeWidth="1.3" />
+        android:strokeWidth="1.3"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
 
     <!-- 镜筒 -->
     <path
@@ -133,7 +141,9 @@
         android:pathData="M57.4,56a6.6,6.6 0 1,0 13.2,0a6.6,6.6 0 1,0 -13.2,0Z"
         android:strokeAlpha="0.35"
         android:strokeColor="@color/hero_cam_edge"
-        android:strokeWidth="0.8" />
+        android:strokeWidth="0.8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
 
     <!-- 两处高光点：主高光（左上）+ 弱反射（右下），镜片的"活"来自这两点 -->
     <path
@@ -160,7 +170,9 @@
         android:pathData="M93.4,39.5a3.6,3.6 0 1,0 7.2,0a3.6,3.6 0 1,0 -7.2,0Z"
         android:strokeAlpha="0.35"
         android:strokeColor="@color/hero_cam_edge"
-        android:strokeWidth="0.8" />
+        android:strokeWidth="0.8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
 
     <!-- 自动对焦辅助灯 -->
     <path

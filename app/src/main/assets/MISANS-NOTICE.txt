@@ -1,0 +1,4 @@
+MiSans VF 4.009
+Copyright © 2020-2025 Beijing Xiaomi Mobile Software Co.,Ltd. All Rights Reserved.
+Unmodified MiSans font used in the N-Link UI. See MISANS-LICENSE.pdf.
+https://hyperos.mi.com/font/zh/download/

@@ -26,7 +26,11 @@ class UsbCameraDiscovery(
         usbManager?.deviceList?.values?.filter { isNikonPtp(it) } ?: emptyList()
 
     fun isNikonPtp(device: UsbDevice): Boolean {
-        if (device.vendorId == PtpConsts.NIKON_VENDOR_ID) return true
+        if (device.vendorId == PtpConsts.NIKON_VENDOR_ID) {
+            // Preserve legacy discovery if Android has not exposed descriptors yet.
+            return device.interfaceCount == 0 ||
+                (0 until device.interfaceCount).any { !device.getInterface(it).excludedFromPtp93() }
+        }
         for (i in 0 until device.interfaceCount) {
             val intf = device.getInterface(i)
             if (intf.interfaceClass == PtpConsts.USB_CLASS_IMAGING &&

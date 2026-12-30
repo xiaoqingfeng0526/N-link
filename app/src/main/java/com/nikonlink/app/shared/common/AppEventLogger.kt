@@ -13,6 +13,9 @@ import java.util.Date
 import java.util.Locale
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 
 /**
  * 全链路事件日志（设置页可导出）。
@@ -50,14 +53,59 @@ class AppEventLogger @Inject constructor(
             "usb_session", "usb_open", "link_state", "link_error", "setting",
             "device_model", "device_caps", "model_raw", "ap_panel", "lv_stop", "meta_breaker",
             // AP 连接全程打点：每一轮握手/重试都是独立样本，合并等于丢现场
-            "ap_kit"
+            "ap_kit", "usb_lv_window", "usb_photo_gap", "usb_next_photo", "photo_publish", "usb_batch_rate",
+            "usb_timing", "usb_capture_scan", "usb_publish_stage", "usb_af_window", "usb_return"
         )
+        // ADB field diagnostics for non-debuggable Preview builds. Keep normal release
+        // quiet and never forward an arbitrary event body or user-controlled strings.
+        private val USB_PHASES = setOf(
+            "usb_timing", "usb_lv_window", "usb_detach", "usb_monitor_lost", "usb_session",
+            "usb_capture_scan", "usb_publish_stage", "usb_photo_gap", "usb_next_photo",
+            "usb_batch_rate", "photo_publish", "usb_return", "usb_iso", "usb_gallery",
+        )
+        private val USB_STAGES = setOf(
+            "enum_granted", "enum_no_grant", "grant_ready", "grant_result_yes", "grant_result_no",
+            "explicit_request", "grant_still_absent", "open_ptp", "ptp_ready", "connected",
+            "start_lv", "first_frame", "first_decoded", "stable_33", "stable_50", "stable_66",
+            "recipe", "media", "prepare", "handles_ready", "batch_ready", "first_rows",
+        )
+        private val USB_FIELDS = setOf(
+            "enum_id", "session", "attempt", "pending", "ms", "delta_ms", "handles", "found", "fallback",
+            "ok", "bytes", "slot", "batch_bps", "preview", "usb", "saved", "idle", "frames", "fps_x10",
+            "min_fps", "gap_avg_ms", "freeze_ms", "body_busy", "tx_err", "capture_rounds", "blackouts",
+            "duplicates", "gap_p95_ms", "af_requests", "af_intervals", "af_p95_ms", "af_freeze_ms",
+            "requests", "wait_ms", "wait_max_ms", "chunks", "chunk_wait_ms", "chunk_hold_ms", "chunk_max_ms",
+            "other_max_ms", "catalog_requests", "catalog_ms", "yield_ms", "wait_p95_ms", "frame_hold_p95_ms",
+            "chunk_wait_p95_ms", "chunk_hold_p95_ms", "frame_first_p95_ms", "chunk_first_p95_ms",
+            "frame_hold_ms", "frame_bytes", "chunk_bytes", "bulk_reads", "sink_us", "decoded", "drawn",
+            "draw_p95_ms", "draw_freeze_ms", "iso_auto", "iso_set", "iso_candidate", "iso_prop",
+        )
+
+        internal fun previewUsbLine(phase: String, pairs: Array<out Pair<String, Any?>>): String? {
+            if (phase !in USB_PHASES || phase == "photo_publish" && pairs.none { it.first == "usb" && it.second == true })
+                return null
+            return buildString {
+                append(phase)
+                for ((name, value) in pairs) {
+                    val metric = name in USB_FIELDS && (value is Long || value is Int || value is Boolean)
+                    if (metric || name == "stage" && value is String && value in USB_STAGES)
+                        append(' ').append(name).append('=').append(value)
+                }
+            }
+        }
     }
 
+    internal val usbDiagnostics = UsbDiagnostics()
     private val logDir = File(context.filesDir, "logs").apply { mkdirs() }
     private val writerLock = Any()
     private val timeFormat = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
     private val burst = LogBurstWindow()
+
+    data class MonitorEvent(val kind: String, val code: Int?, val timestamp: Long)
+    private val monitor = MutableSharedFlow<MonitorEvent>(
+        extraBufferCapacity = 200, onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    val monitorEvents = monitor.asSharedFlow()
 
     private fun activeFile(): File {
         return logDir.listFiles { f -> f.name.startsWith("log_") && f.extension == "log" }
@@ -67,7 +115,18 @@ class AppEventLogger @Inject constructor(
 
     /** 链路打点：phase 为链路节点（connect/init/event/opensession/capture/lv/list/thumb/download/save） */
     fun event(phase: String, vararg pairs: Pair<String, Any?>) {
-        val ts = timeFormat.format(Date())
+        // Only forward monitor status and return codes. Never include serials, file paths or network identifiers.
+        when (phase) {
+            "lv_fail", "lv_stop", "lv_start", "lv_probe", "lv_start_retry", "lv_restart",
+            "lv_blackout", "lv_stop_fail", "usb_session", "data_fail" -> {
+                val code = (pairs.firstOrNull { it.first == "code" }?.second as? Number)?.toInt()
+                val detail = pairs.firstOrNull { it.first == "reason" || it.first == "kind" }?.second
+                    ?.toString()?.takeIf { it.matches(Regex("[a-zA-Z_]{1,48}")) }
+                monitor.tryEmit(MonitorEvent(if (detail == null) phase else "$phase/$detail", code,
+                    System.currentTimeMillis()))
+            }
+        }
+        val ts = synchronized(timeFormat) { timeFormat.format(Date()) }
         val body = buildString {
             pairs.forEach { (k, v) ->
                 append(' ').append(k).append('=').append(v)
@@ -78,6 +137,9 @@ class AppEventLogger @Inject constructor(
         // 不落盘、不改连接行为；放在写盘之前，保证写盘失败也不丢统计。
         ConnEventTap.publish(phase, pairs)
         Timber.tag(TAG).i(line)
+        val usbLine = usbDiagnostics.metric(phase, pairs)
+        if (usbLine != null && com.nikonlink.app.BuildConfig.BUILD_TYPE == "preview" && usbDiagnostics.detailActive())
+            android.util.Log.i("NLinkUsbPerf", usbLine)
         synchronized(writerLock) {
             if (phase in NEVER_MERGE) {
                 writeLocked(line)

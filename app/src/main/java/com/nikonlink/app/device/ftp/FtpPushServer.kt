@@ -2,11 +2,11 @@ package com.nikonlink.app.device.ftp
 
 import android.content.ContentValues
 import android.content.Context
-import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
 import com.nikonlink.app.shared.common.AppSettings
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -15,6 +15,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -128,7 +129,8 @@ class FtpPushServer @Inject constructor(
     val clients: StateFlow<Int> = _clients.asStateFlow()
 
     private var acceptJob: Job? = null
-    private var serverSocket: ServerSocket? = null
+    private val lifecycle62 = Any()
+    private var activeSession62: FtpSession62? = null
 
     /** 持久化密码：每次安装只生成一次，避免用户每次开机都要去相机里重填 */
     val password: String
@@ -153,57 +155,76 @@ class FtpPushServer @Inject constructor(
      * 这一层失败必须可解释，否则用户只看到"按钮没反应"。
      */
     fun start(port: Int = DEFAULT_PORT) {
-        if (running) return
-        val pass = password
-        acceptJob = scope.launch {
-            val ss = try {
-                ServerSocket(port).apply { reuseAddress = true }
-            } catch (e: Exception) {
-                Timber.tag(TAG).e(e, "bind failed on $port")
-                _state.value = State.Failed("端口 $port 无法监听：${e.message ?: e.javaClass.simpleName}")
-                return@launch
+        synchronized(lifecycle62) {
+            if (activeSession62 != null || !scope.isActive) return
+            val pass = password
+            val session = FtpSession62()
+            activeSession62 = session
+            acceptJob = scope.launch { listen62(port, pass, session) }
+        }
+    }
+
+    private suspend fun listen62(port: Int, pass: String, session: FtpSession62) {
+        var end: State = State.Stopped
+        try {
+            val ss = ServerSocket(port)
+            if (!session.own(ss)) return
+            ss.reuseAddress = true
+            val host = preferredLocalAddress() ?: "未获取到局域网地址"
+            synchronized(lifecycle62) {
+                if (activeSession62 !== session) return
+                running = true
+                _state.value = State.Listening(host = host, port = port, user = USER, pass = pass)
             }
-            serverSocket = ss
-            running = true
-            // 监听地址显示用「当前最可能的局域网地址」；真正回给相机的地址在 PASV 里
-            // 用控制连接的 localAddress 现算（见 replyPassive），那个才是必然可达的。
-            _state.value = State.Listening(
-                host = preferredLocalAddress() ?: "未获取到局域网地址",
-                port = port,
-                user = USER,
-                pass = pass,
-            )
             Timber.tag(TAG).i("FTP listening on $port")
-            try {
-                while (isActive) {
-                    val client = ss.accept()
-                    if (_clients.value >= MAX_CLIENTS) {
-                        client.close()
-                        continue
-                    }
-                    scope.launch { handleClient(client, pass) }
+            while (session.active) {
+                val client = ss.accept()
+                if (!session.own(client)) break
+                val admitted = synchronized(lifecycle62) {
+                    if (activeSession62 !== session || _clients.value >= MAX_CLIENTS) false
+                    else { _clients.value += 1; true }
                 }
-            } catch (e: Exception) {
-                if (isActive) Timber.tag(TAG).w(e, "accept loop ended")
-            } finally {
-                runCatching { ss.close() }
-                if (serverSocket === ss) {
-                    serverSocket = null
+                if (!admitted) {
+                    session.release(client)
+                    continue
+                }
+                scope.launch { handleClient(client, pass, session) }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (session.active) {
+                end = State.Failed("端口 $port 监听中断：${e.message ?: e.javaClass.simpleName}")
+                Timber.tag(TAG).w(e, "accept loop ended")
+            }
+        } finally {
+            session.close()
+            synchronized(lifecycle62) {
+                if (activeSession62 === session) {
                     running = false
+                    activeSession62 = null
+                    acceptJob = null
+                    _clients.value = 0
+                    _state.value = end
                 }
             }
         }
     }
 
-    /** 停止监听并断开所有在途连接（在途文件按已收到的部分落盘，不丢已传数据） */
+    /** Revoke immediately. An already submitted provider commit cannot safely be undone. */
     fun stop() {
-        running = false
-        acceptJob?.cancel()
-        acceptJob = null
-        runCatching { serverSocket?.close() }
-        serverSocket = null
-        _clients.value = 0
-        _state.value = State.Stopped
+        val old = synchronized(lifecycle62) {
+            running = false
+            val session = activeSession62
+            session?.retire()
+            activeSession62 = null
+            acceptJob?.cancel()
+            acceptJob = null
+            _clients.value = 0
+            _state.value = State.Stopped
+            session
+        }
+        old?.close()
     }
 
     fun clearHistory() {
@@ -212,8 +233,7 @@ class FtpPushServer @Inject constructor(
 
     // ───────────────────────── 单客户端会话 ─────────────────────────
 
-    private suspend fun handleClient(socket: Socket, pass: String) = withContext(Dispatchers.IO) {
-        _clients.value = _clients.value + 1
+    private suspend fun handleClient(socket: Socket, pass: String, session: FtpSession62) = withContext(Dispatchers.IO) {
         var dataServer: ServerSocket? = null
         try {
             socket.tcpNoDelay = true
@@ -225,7 +245,7 @@ class FtpPushServer @Inject constructor(
 
             reply(output, "220 N-Link FTP ready")
 
-            while (true) {
+            while (session.active) {
                 val line = input.readLine() ?: break
                 val sep = line.indexOf(' ')
                 val cmd = (if (sep < 0) line else line.substring(0, sep)).uppercase(Locale.US)
@@ -271,13 +291,13 @@ class FtpPushServer @Inject constructor(
                     "MKD", "XMKD" -> reply(output, "257 \"/\" created")
 
                     "PASV" -> {
-                        dataServer?.let { runCatching { it.close() } }
-                        dataServer = replyPassive(socket, output, extended = false)
+                        session.release(dataServer)
+                        dataServer = replyPassive(socket, output, extended = false)?.takeIf(session::own)
                     }
 
                     "EPSV" -> {
-                        dataServer?.let { runCatching { it.close() } }
-                        dataServer = replyPassive(socket, output, extended = true)
+                        session.release(dataServer)
+                        dataServer = replyPassive(socket, output, extended = true)?.takeIf(session::own)
                     }
 
                     "PORT", "EPRT" -> reply(output, "502 Active mode not supported, use PASV")
@@ -286,8 +306,8 @@ class FtpPushServer @Inject constructor(
                         if (!loggedIn) {
                             reply(output, "530 Not logged in")
                         } else {
-                            dataServer = receiveFile(output, dataServer, arg.trim())
-                            dataServer?.let { runCatching { it.close() } }
+                            receiveFile(output, dataServer, arg.trim(), session)
+                            session.release(dataServer)
                             dataServer = null
                         }
                     }
@@ -295,7 +315,7 @@ class FtpPushServer @Inject constructor(
                     "LIST", "NLST", "MLSD" -> {
                         reply(output, "150 Opening data connection")
                         dataServer?.accept()?.use { }
-                        runCatching { dataServer?.close() }
+                        session.release(dataServer)
                         dataServer = null
                         reply(output, "226 Transfer complete")
                     }
@@ -325,9 +345,11 @@ class FtpPushServer @Inject constructor(
         } catch (e: Exception) {
             Timber.tag(TAG).w(e, "client session ended")
         } finally {
-            runCatching { dataServer?.close() }
-            runCatching { socket.close() }
-            _clients.value = max(0, _clients.value - 1)
+            session.release(dataServer)
+            session.release(socket)
+            synchronized(lifecycle62) {
+                if (activeSession62 === session) _clients.value = max(0, _clients.value - 1)
+            }
         }
     }
 
@@ -340,8 +362,10 @@ class FtpPushServer @Inject constructor(
      * 日志就是同一个坑）。
      */
     private fun replyPassive(socket: Socket, output: BufferedWriter, extended: Boolean): ServerSocket? {
+        var opened: ServerSocket? = null
         return try {
             val bound = ServerSocket(0, 1, socket.localAddress)
+            opened = bound
             // accept 也要有超时：相机开了 PASV 却从不来连（配置填错、或它自己超时退出）时，
             // 裸 accept 会把这条控制连接永久挂住 —— 后面相机再来一条又要占一个线程。
             bound.soTimeout = DATA_IDLE_MS
@@ -353,10 +377,7 @@ class FtpPushServer @Inject constructor(
                 reply(output, "229 Entering Extended Passive Mode (|||$port|)")
             } else {
                 val octets = host.split(".").mapNotNull { it.toIntOrNull() }
-                if (octets.size != 4) {
-                    bound.close()
-                    return null
-                }
+                if (octets.size != 4) return null
                 val p1 = port / 256
                 val p2 = port % 256
                 reply(
@@ -364,82 +385,81 @@ class FtpPushServer @Inject constructor(
                     "227 Entering Passive Mode (${octets[0]},${octets[1]},${octets[2]},${octets[3]},$p1,$p2)",
                 )
             }
+            opened = null // ownership transfers to the session
             bound
         } catch (e: Exception) {
             Timber.tag(TAG).w(e, "open passive port failed")
             null
+        } finally {
+            opened?.let { runCatching { it.close() } }
         }
     }
 
-    /**
-     * 收一个文件：150 → 数据连接读满 → 落盘 → 226。
-     *
-     * 读满的判据是**数据连接 EOF**（机身写完就关），不是靠文件长度 —— FTP 的 STOR
-     * 不带长度，SIZE 命令机身也不一定先问。加一个空闲超时兜底半开连接。
-     */
-    private suspend fun receiveFile(
-        output: BufferedWriter,
-        dataServer: ServerSocket?,
-        rawName: String,
-    ): ServerSocket? {
-        if (dataServer == null) {
-            reply(output, "425 Use PASV first")
-            return null
-        }
-        val name = sanitize(rawName)
-        if (name == null) {
-            reply(output, "553 Invalid file name")
-            return dataServer
-        }
-        reply(output, "150 Opening data connection for $name")
-
-        val tmp = File(context.cacheDir, "ftp-in")
-        tmp.mkdirs()
-        val target = File(tmp, "${System.currentTimeMillis()}-$name")
-        var bytes = 0L
-        var dataOpened = false
+    private fun receiveFile(
+        output: BufferedWriter, dataServer: ServerSocket?, rawName: String, session: FtpSession62,
+    ) {
+        if (dataServer == null) return reply(output, "425 Use PASV first")
+        var data: Socket? = null
         try {
-            val dataSocket = dataServer.accept()
-            dataOpened = true
-            dataSocket.use { ds ->
-                ds.soTimeout = DATA_IDLE_MS
-                val input: InputStream = ds.getInputStream()
-                BufferedOutputStream(FileOutputStream(target)).use { out ->
-                    val buf = ByteArray(64 * 1024)
-                    while (true) {
-                        val n = try {
-                            input.read(buf)
-                        } catch (e: Exception) {
-                            // 空闲超时 / 对端重置：已收到的部分照常落盘，不当整单失败
-                            break
-                        }
-                        if (n <= 0) break
-                        out.write(buf, 0, n)
-                        bytes += n
-                    }
-                    out.flush()
-                }
+            receiveData62(output, rawName, session) {
+                val accepted = dataServer.accept()
+                if (!session.own(accepted)) throw FtpDisconnected62()
+                data = accepted
+                accepted.soTimeout = DATA_IDLE_MS
+                accepted.getInputStream()
             }
-        } catch (e: Exception) {
-            Timber.tag(TAG).w(e, "receive $name failed after $bytes B")
+        } finally {
+            session.release(data)
         }
+    }
 
-        val saved = if (bytes > 0) saveToMediaStore(target, name) else null
-        if (saved != null) {
-            _received.value = (listOf(
-                Received(
-                    name = name,
-                    bytes = bytes,
-                    at = System.currentTimeMillis(),
-                    savedPath = saved,
-                ),
-            ) + _received.value).take(20)
-            Timber.tag(TAG).i("received $name ($bytes B) -> $saved")
+    // The destination belongs to this STOR/APPE command, not the settings at completion.
+    // A separate command is a new transfer; neither APPE nor STOR implements resume here.
+    internal fun receiveData62(
+        output: BufferedWriter, rawName: String, session: FtpSession62, accept: () -> InputStream,
+    ) {
+        val name = sanitize(rawName) ?: return reply(output, "553 Invalid file name")
+        val location = settings.savePath
+        if (location != AppSettings.SAVE_PATH_DCIM && location != AppSettings.SAVE_PATH_DOWNLOAD)
+            return reply(output, "451 Unknown save location")
+        if (!session.active) return reply(output, "426 Session stopped")
+        reply(output, "150 Opening data connection for $name")
+        var partial: File? = null
+        try {
+            val input = try { accept() }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { return reply(output, "425 Can't open data connection") }
+            val (source, count) = input.use {
+                session.checkpoint()
+                val dir = File(context.cacheDir, "ftp-in")
+                check(dir.isDirectory || dir.mkdirs() || dir.isDirectory)
+                val stage = File.createTempFile("upload-", ".part", dir)
+                partial = stage
+                val n = BufferedOutputStream(FileOutputStream(stage)).use { out ->
+                    receiveBytes62(input, out, session)
+                }
+                check(stage.length() == n)
+                stage to n
+            }
+            session.checkpoint()
+            val saved = saveToMediaStore(source, name, location, count, session)
+            val received = Received(name, count, System.currentTimeMillis(), saved)
+            // A stop during the provider transaction may leave an already complete file.
+            // Do not forward a late completion to a different listener lifetime.
+            synchronized(lifecycle62) {
+                if (session.active) _received.update { (listOf(received) + it).take(20) }
+            }
+            reply(output, "226 Transfer complete")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: FtpDisconnected62) {
+            reply(output, "426 Data connection interrupted")
+        } catch (e: Exception) {
+            Timber.tag(TAG).w(e, "receive or publish failed")
+            reply(output, if (session.active) "451 Could not save file" else "426 Session stopped")
+        } finally {
+            partial?.let { if (!it.delete() && it.exists()) Timber.tag(TAG).w("FTP staging cleanup failed") }
         }
-        target.delete()
-        // 数据连接压根没建起来时回 425，别谎报 226 —— 相机据此才会重试或换被动端口
-        reply(output, if (dataOpened) "226 Transfer complete" else "425 Can't open data connection")
-        return dataServer
     }
 
     /** 去掉路径部分，只留文件名；拒绝空名、`.`/`..` 与非法字符，防目录穿越 */
@@ -457,14 +477,17 @@ class FtpPushServer @Inject constructor(
      * 系统相册 → `DCIM/N-Link`，Download 目录 → `Download/N-Link`。
      * 这样用户在同一个地方能同时看到下载来的和推送来的照片。
      */
-    private fun saveToMediaStore(file: File, fileName: String): String? {
+    private fun saveToMediaStore(
+        file: File, fileName: String, location: String, count: Long, session: FtpSession62,
+    ): String {
         val ext = fileName.substringAfterLast('.', "").lowercase(Locale.US)
         val collection = when {
+            location == AppSettings.SAVE_PATH_DOWNLOAD -> MediaStore.Downloads.EXTERNAL_CONTENT_URI
             VIDEO_EXT.contains(ext) -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
             IMAGE_EXT.contains(ext) -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
             else -> MediaStore.Downloads.EXTERNAL_CONTENT_URI
         }
-        val root = if (settings.savePath == AppSettings.SAVE_PATH_DOWNLOAD) {
+        val root = if (location == AppSettings.SAVE_PATH_DOWNLOAD) {
             Environment.DIRECTORY_DOWNLOADS
         } else {
             Environment.DIRECTORY_DCIM
@@ -478,20 +501,36 @@ class FtpPushServer @Inject constructor(
             put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
             put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
-        var uri: Uri? = null
-        return try {
-            uri = resolver.insert(collection, values) ?: return null
-            resolver.openOutputStream(uri)?.use { out ->
-                file.inputStream().use { it.copyTo(out) }
-            } ?: return null
+        session.checkpoint()
+        val uri = checkNotNull(resolver.insert(collection, values))
+        var published = false
+        try {
+            session.checkpoint()
+            checkNotNull(resolver.openOutputStream(uri)).use { out ->
+                file.inputStream().use { src ->
+                    val sent = try { receiveBytes62(src, out, session) }
+                    catch (e: FtpDisconnected62) {
+                        // The network transfer is already closed. A staging read fault is local.
+                        session.checkpoint()
+                        throw java.io.IOException("FTP staging read failed", e)
+                    }
+                    check(sent == count)
+                    out.flush()
+                    if (out is FileOutputStream) check(out.channel.size() == count)
+                }
+            }
             values.clear()
             values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
-            "$relativePath/$fileName"
-        } catch (e: Exception) {
-            Timber.tag(TAG).w(e, "save to MediaStore failed: $fileName")
-            uri?.let { runCatching { resolver.delete(it, null, null) } }
-            null
+            // Last revocation check. Never delete a published file on a late stop.
+            session.checkpoint()
+            check(resolver.update(uri, values, null, null) == 1)
+            published = true
+            return "$relativePath/$fileName"
+        } finally {
+            if (!published) {
+                val removed = runCatching { resolver.delete(uri, null, null) }.getOrNull()
+                if (removed != 1) Timber.tag(TAG).w("FTP pending cleanup not confirmed")
+            }
         }
     }
 

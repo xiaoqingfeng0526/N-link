@@ -23,7 +23,7 @@
         android:strokeColor="#FFFFFFFF"
         android:strokeLineCap="round"
         android:strokeLineJoin="round"
-        android:strokeWidth="1.7" />
+        android:strokeWidth="1.75" />
 
     <!-- 旋转箭头：屏幕右侧外凸弧线 -->
     <path
@@ -31,7 +31,8 @@
         android:pathData="M16.5,5.5 a8,8 0 0,1 0,12.5"
         android:strokeColor="#FFFFFFFF"
         android:strokeLineCap="round"
-        android:strokeWidth="1.7" />
+        android:strokeLineJoin="round"
+        android:strokeWidth="1.75" />
 
     <!-- 箭头尖：朝下，与弧线末端相接 -->
     <path

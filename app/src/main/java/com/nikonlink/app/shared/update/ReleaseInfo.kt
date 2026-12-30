@@ -6,7 +6,7 @@ import com.google.gson.annotations.SerializedName
  * 版本更新：GitHub Release 数据模型 + 语义化版本号解析比对
  * PRD 4.4 S1 / S2
  *
- * 数据来自 `GET /repos/Wan-1230/N-link/releases/latest`（只读公开仓库，无需 token）。
+ * 数据来自 `GET /repos/xiaoqingfeng0526/N-link/releases`（只读公开仓库，无需 token）。
  * 字段全部可空：接口任一字段缺失都不能让解析抛异常，否则会把「接口变更」变成「App 崩溃」。
  */
 

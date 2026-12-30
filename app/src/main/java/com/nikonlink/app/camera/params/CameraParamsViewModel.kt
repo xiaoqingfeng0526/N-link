@@ -30,6 +30,8 @@ class CameraParamsViewModel @Inject constructor(
     val exposureProgram: StateFlow<CameraParam> = paramManager.exposureProgram
     val meteringMode: StateFlow<CameraParam> = paramManager.meteringMode
     val paramsLocked: StateFlow<Boolean> = paramManager.paramsLocked
+    internal val exposureAccess = paramManager.exposureAccess
+    suspend fun currentFocalMm() = paramManager.readCurrentFocalLengthMm()
     val cameraInfo: StateFlow<CameraInfo> = paramManager.cameraInfo
 
     // ==================== 档位真源（PRD 3.4 S1） ====================
@@ -152,8 +154,18 @@ class CameraParamsViewModel @Inject constructor(
         paramManager.stopPolling()
     }
 
-    fun readAll() {
-        viewModelScope.launch { paramManager.readAllParameters() }
+    fun refreshMonitorControls() {
+        viewModelScope.launch {
+            try { paramManager.refreshMonitorControls() }
+            catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { timber.log.Timber.w(e, "Monitor refresh failed") }
+        }
+    }
+
+    internal suspend fun readWhileVisible() = paramManager.readAllParameters()
+
+    fun readAll(manual: Boolean = false) {
+        viewModelScope.launch { paramManager.readAllParameters(manual) }
     }
 
     /** 快门次数查询失败后手动重试 */
@@ -312,7 +324,9 @@ class CameraParamsViewModel @Inject constructor(
         val options = paramManager.commonIsoValues
         val target = IsoCatalog.matchNearest(isoValue, options)
         if (!paramManager.setIso(target)) {
-            return@withContext ParamApplyResult(false, "参数已锁定，请先解锁后再调整")
+            val reason = if (paramsLocked.value) "参数已锁定，请先解锁后再调整"
+                else "相机未确认 ISO 更改，当前读数 ${iso.value.currentValue}"
+            return@withContext ParamApplyResult(false, reason)
         }
         val applied = paramManager.iso.value
         val label = if (target == IsoCatalog.AUTO_ISO_RAW) "Auto" else "$target"
@@ -325,6 +339,9 @@ class CameraParamsViewModel @Inject constructor(
                 ParamApplyResult(true, "已设为 ISO $label")
         }
     }
+
+    internal suspend fun monitorChoices(kind:MonitorCameraChoice)=paramManager.monitorChoices(kind)
+    internal suspend fun applyMonitorChoice(offered:MonitorCameraOptions,choice:Int)=paramManager.applyMonitorChoice(offered,choice)
 
     /** 测光模式循环：矩阵 → 中央重点 → 点测光 → 高光重点 */
     fun cycleMeteringMode() {

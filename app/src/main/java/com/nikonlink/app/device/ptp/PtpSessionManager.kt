@@ -105,8 +105,8 @@ class PtpSessionManager @Inject constructor(
 
     private var commandSocket: Socket? = null
     private var eventSocket: Socket? = null
-    private var commandOutput: java.io.OutputStream? = null
-    private var commandInput: java.io.InputStream? = null
+    @Volatile private var commandOutput: java.io.OutputStream? = null
+    @Volatile private var commandInput: java.io.InputStream? = null
     private var eventOutput: java.io.OutputStream? = null
     private var eventInput: java.io.InputStream? = null
 
@@ -161,7 +161,7 @@ class PtpSessionManager @Inject constructor(
      * 免得每个分块都先吃一次拒绝。
      */
     @Volatile
-    private var partialExSticky = false
+    private var partialExGeneration83: Int? = null
 
     /**
      * 最近一次 `GetDeviceInfo` 里机身自报的 `Model` 原文（FR-36，如 `NIKON Z 50II`）。
@@ -603,7 +603,7 @@ class PtpSessionManager @Inject constructor(
             // 事件通道不再无限阻塞（0）；45s 无入站即由读超时唤醒并判死，
             // 与心跳的 30s 判死窗口形成双保险，避免半开连接下永久挂起
             eventSocket?.soTimeout = EVENT_READ_TIMEOUT_MS
-            partialExSticky = false
+            partialExGeneration83 = null
             connectGeneration++
             _sessionState.value = PtpSessionState.CONNECTED
             startKeepAlive()
@@ -629,7 +629,12 @@ class PtpSessionManager @Inject constructor(
     /**
      * 发送 PTP 命令并等待响应
      */
-    suspend fun sendCommand(operationCode: Int, parameters: List<Int> = emptyList()): CommandResponsePacket {
+    suspend fun sendCommand(operationCode: Int, parameters: List<Int> = emptyList()): CommandResponsePacket =
+        sendBound83(CommandBinding83(), operationCode, parameters)
+
+    private suspend fun sendBound83(
+        bound: CommandBinding83, operationCode: Int, parameters: List<Int> = emptyList()
+    ): CommandResponsePacket {
         val txId = transactionId.incrementAndGet()
         val packet = CommandRequestPacket(txId, operationCode, parameters)
 
@@ -642,16 +647,16 @@ class PtpSessionManager @Inject constructor(
                     // 回退说明: 上一版在此加了 sessionState != CONNECTED 拦截，
                     // 但 connect() 握手阶段状态还是 CONNECTING，导致 OpenSession 被拦截、无法连接。
                     // 现仅保留空流防护（防断联后 NPE），不再检查会话状态。
-                    if (commandOutput == null || commandInput == null) {
+                    if (!bound.current()) {
                         Timber.tag(TAG).w("sendCommand skipped (stream closed): op=0x${operationCode.toString(16)}")
                         return@withLock CommandResponsePacket(txId, PtpConstants.RESPONSE_GENERAL_ERROR)
                     }
-                    sendPacket(packet)
+                    bound.send(packet)
                     // 等待命令响应（可能先收到数据包）
                     var response: CommandResponsePacket? = null
                     while (response == null) {
-                        when (val packet = PtpPacket.fromStream(commandInput!!) ?: break) {
-                            is PingPacket -> sendPacket(PongPacket)
+                        when (val packet = bound.read() ?: break) {
+                            is PingPacket -> bound.send(PongPacket)
                             is CommandResponsePacket -> if (packet.transactionId == txId) {
                                 response = packet
                             } else {
@@ -696,12 +701,22 @@ class PtpSessionManager @Inject constructor(
      */
     suspend fun registerHost(
         onProgress: ((String) -> Unit)? = null
+    ): HostRegistrationResult = registerBound83(CommandBinding83(), onProgress)
+
+    // Keep both steps of registration pinned to the camera which accepted Prepare.
+    private suspend fun registerBound83(
+        bound: CommandBinding83, onProgress: ((String) -> Unit)?
     ): HostRegistrationResult = withContext(Dispatchers.IO) {
+        fun changed() = HostRegistrationResult.Failure(
+            phase = "connection", detail = "相机连接已变化，请核对机身后重新注册"
+        )
         eventLogger.event("hostreg", "phase" to "start")
         onProgress?.invoke("正在预备注册…")
 
         // 1. PrepareHost（无参数）
-        val prepare = sendCommand(PtpConstants.OP_NIKON_HOST_REGISTRATION_PREPARE)
+        if (!bound.current()) return@withContext changed()
+        val prepare = sendBound83(bound, PtpConstants.OP_NIKON_HOST_REGISTRATION_PREPARE)
+        if (!bound.current()) return@withContext changed()
         if (!prepare.isOk) {
             val code = "0x${prepare.responseCode.toString(16)}"
             Timber.tag(TAG).e("hostreg prepare failed: $code")
@@ -730,10 +745,12 @@ class PtpSessionManager @Inject constructor(
 
         // 3. ConfirmHost（参数固定 0x2001 = OK）
         onProgress?.invoke("正在确认注册…")
-        val confirm = sendCommand(
-            PtpConstants.OP_NIKON_HOST_REGISTRATION_CONFIRM,
+        if (!bound.current()) return@withContext changed()
+        val confirm = sendBound83(
+            bound, PtpConstants.OP_NIKON_HOST_REGISTRATION_CONFIRM,
             listOf(PtpConstants.HOST_REGISTRATION_CONFIRM_OK)
         )
+        if (!bound.current()) return@withContext changed()
         if (!confirm.isOk) {
             val code = "0x${confirm.responseCode.toString(16)}"
             Timber.tag(TAG).e("hostreg confirm failed: $code")
@@ -760,6 +777,12 @@ class PtpSessionManager @Inject constructor(
         parameters: List<Int> = emptyList(),
         onProgress: ((Long, Long) -> Unit)? = null,
         sink: OutputStream? = null
+    ): PtpDataResult =
+        readBound83(CommandBinding83(), operationCode, parameters, onProgress, sink)
+
+    private suspend fun readBound83(
+        bound: CommandBinding83, operationCode: Int, parameters: List<Int>,
+        onProgress: ((Long, Long) -> Unit)? = null, sink: OutputStream? = null
     ): PtpDataResult {
         val txId = transactionId.incrementAndGet()
         val packet = CommandRequestPacket(txId, operationCode, parameters)
@@ -767,7 +790,7 @@ class PtpSessionManager @Inject constructor(
         return withContext(Dispatchers.IO) {
             commandMutex.withLock {
                 try {
-                    sendPacket(packet)
+                    bound.send(packet)
 
                     val dataChunks = if (sink == null) mutableListOf<ByteArray>() else null
                     var declaredSize = 0L
@@ -776,13 +799,15 @@ class PtpSessionManager @Inject constructor(
 
                     // 读取数据包直到收到本事务的响应
                     while (true) {
-                        val pkt = PtpPacket.fromStream(commandInput!!) ?: break
+                        val pkt = bound.read() ?: break
                         when (pkt) {
                             is StartDataPacket -> {
+                                if (pkt.transactionId != txId) throw IOException("PTP data transaction changed")
                                 declaredSize = pkt.totalSize.toLong()
                                 onProgress?.invoke(0L, declaredSize)
                             }
                             is DataPacket -> {
+                                if (pkt.transactionId != txId) throw IOException("PTP data transaction changed")
                                 if (sink != null) {
                                     sink.write(pkt.data)
                                 } else {
@@ -792,6 +817,7 @@ class PtpSessionManager @Inject constructor(
                                 onProgress?.invoke(receivedSize, progressTotal(receivedSize, declaredSize))
                             }
                             is EndDataPacket -> {
+                                if (pkt.transactionId != txId) throw IOException("PTP data transaction changed")
                                 if (sink != null) {
                                     sink.write(pkt.data)
                                 } else {
@@ -819,6 +845,7 @@ class PtpSessionManager @Inject constructor(
                         lastDataRejectCode = 0
                         if (sink != null) {
                             sink.flush()
+                            bound.requireCurrent()
                             PtpDataResult.Success(ByteArray(0), finalResponse)
                         } else {
                             val combinedData = ByteArray(receivedSize.toInt())
@@ -865,6 +892,7 @@ class PtpSessionManager @Inject constructor(
         parameters: List<Int> = emptyList(),
         data: ByteArray
     ): CommandResponsePacket {
+        val bound = CommandBinding83()
         val txId = transactionId.incrementAndGet()
         val packet = CommandRequestPacket(txId, operationCode, parameters, dataPhase = true)
 
@@ -872,31 +900,31 @@ class PtpSessionManager @Inject constructor(
             commandMutex.withLock {
                 lastCommandAt = System.currentTimeMillis()
                 try {
-                    if (commandOutput == null || commandInput == null) {
+                    if (!bound.current()) {
                         Timber.tag(TAG).w(
                             "sendCommandWithDataOut skipped (stream closed): op=0x${operationCode.toString(16)}"
                         )
                         return@withLock CommandResponsePacket(txId, PtpConstants.RESPONSE_GENERAL_ERROR)
                     }
-                    sendPacket(packet)
-                    sendPacket(StartDataPacket(txId, data.size))
+                    bound.send(packet)
+                    bound.send(StartDataPacket(txId, data.size))
                     if (data.isEmpty()) {
-                        sendPacket(EndDataPacket(txId, ByteArray(0)))
+                        bound.send(EndDataPacket(txId, ByteArray(0)))
                     } else {
                         // 单包上限取 64KB：位置包远小于它，这里只是让方法对未来更大的载荷也成立
                         val chunkSize = 64 * 1024
                         var offset = 0
                         while (offset + chunkSize < data.size) {
-                            sendPacket(DataPacket(txId, data.copyOfRange(offset, offset + chunkSize)))
+                            bound.send(DataPacket(txId, data.copyOfRange(offset, offset + chunkSize)))
                             offset += chunkSize
                         }
-                        sendPacket(EndDataPacket(txId, data.copyOfRange(offset, data.size)))
+                        bound.send(EndDataPacket(txId, data.copyOfRange(offset, data.size)))
                     }
 
                     var response: CommandResponsePacket? = null
                     while (response == null) {
-                        when (val pkt = PtpPacket.fromStream(commandInput!!) ?: break) {
-                            is PingPacket -> sendPacket(PongPacket)
+                        when (val pkt = bound.read() ?: break) {
+                            is PingPacket -> bound.send(PongPacket)
                             is CommandResponsePacket -> if (pkt.transactionId == txId) {
                                 response = pkt
                             } else {
@@ -986,8 +1014,8 @@ class PtpSessionManager @Inject constructor(
      * 获取缩略图
      * PRD 2.1: 支持缩略图预览
      */
-    suspend fun getThumbnail(handle: Int): ByteArray? = withThumbLane {
-        val result = sendCommandWithData(PtpConstants.OP_GET_THUMBNAIL, listOf(handle))
+    suspend fun getThumbnail(handle: Int): ByteArray? = withThumbLane { bound ->
+        val result = readBound83(bound, PtpConstants.OP_GET_THUMBNAIL, listOf(handle))
         (result as? PtpDataResult.Success)?.data
     }
 
@@ -997,8 +1025,8 @@ class PtpSessionManager @Inject constructor(
      * 0x90C4 返回机身生成的更大预览图。部分机型不支持该操作（返回错误响应），
      * 调用方必须能接受 null 并回退 [getThumbnail]。
      */
-    suspend fun getLargeThumbnail(handle: Int): ByteArray? = withThumbLane {
-        val result = sendCommandWithData(PtpConstants.OP_NIKON_GET_LARGE_THUMB, listOf(handle))
+    suspend fun getLargeThumbnail(handle: Int): ByteArray? = withThumbLane { bound ->
+        val result = readBound83(bound, PtpConstants.OP_NIKON_GET_LARGE_THUMB, listOf(handle))
         (result as? PtpDataResult.Success)?.data
     }
 
@@ -1010,12 +1038,15 @@ class PtpSessionManager @Inject constructor(
      * 下载时每张都被反复插队，表现就是「全屏单张下载很快、网格里批量下载明显变慢」。
      * 把缩略图收敛成「同时在途一张」后，下载分块最多被一张挡住，而不是被一队。
      */
-    private suspend fun <T> withThumbLane(block: suspend () -> T): T =
-        if (connFlags.isEnabled(com.nikonlink.app.device.connect.ConnFlags.TRANSFER_THUMB_YIELD)) {
-            thumbLane.withLock { block() }
+    private suspend fun withThumbLane(block: suspend (CommandBinding83) -> ByteArray?): ByteArray? {
+        // The thumbnail lane can queue a handle before it reaches commandMutex.
+        val bound = CommandBinding83()
+        return if (connFlags.isEnabled(com.nikonlink.app.device.connect.ConnFlags.TRANSFER_THUMB_YIELD)) {
+            thumbLane.withLock { if (bound.current()) block(bound) else null }
         } else {
-            block()
+            block(bound)
         }
+    }
 
     private val thumbLane = Mutex()
 
@@ -1049,22 +1080,28 @@ class PtpSessionManager @Inject constructor(
         maxBytes: Int,
         sink: OutputStream? = null
     ): ByteArray? {
+        val bound = CommandBinding83()
+        val offset64 = offset.toLong() and 0xFFFFFFFFL
         bulkDepth.incrementAndGet()
         try {
-            if (partialExSticky) return getPartialObjectEx(handle, offset.toLong() and 0xFFFFFFFFL, maxBytes, sink)
-            val result = sendCommandWithData(
-                PtpConstants.OP_GET_PARTIAL_OBJECT,
+            if (partialExGeneration83 == bound.generation)
+                return partialEx83(bound, handle, offset64, maxBytes, sink)
+            var received = false
+            val result = readBound83(
+                bound, PtpConstants.OP_GET_PARTIAL_OBJECT,
                 listOf(handle, offset, maxBytes),
+                onProgress = { count, _ -> if (count > 0L) received = true },
                 sink = sink
             )
+            if (!bound.current()) return null
             if (result is PtpDataResult.Success) return result.data
             // STA（「连接到电脑」）下尼康把 0x101B 锁成 0x200F，而 0x9431 不受锁：
-            // 切过去并粘滞到会话结束。sink 上一次失败不会写入任何字节（拒绝发生在数据相之前）。
+            // 只在同一连接、尚未收到任何数据时切换。禁止把重试结果拼接到残片后。
             val code = (result as? PtpDataResult.Failure)?.response?.responseCode
-            if (isStaSession && code == PtpConstants.RESPONSE_ACCESS_DENIED) {
-                partialExSticky = true
+            if (isStaSession && code == PtpConstants.RESPONSE_ACCESS_DENIED && !received && bound.current()) {
+                partialExGeneration83 = bound.generation
                 eventLogger.event("partial_ex_switch", "handle" to handle, "from" to "0x101b", "to" to "0x9431")
-                return getPartialObjectEx(handle, offset.toLong() and 0xFFFFFFFFL, maxBytes, sink)
+                return partialEx83(bound, handle, offset64, maxBytes, sink)
             }
             return null
         } finally {
@@ -1082,17 +1119,26 @@ class PtpSessionManager @Inject constructor(
         maxBytes: Int,
         sink: OutputStream? = null
     ): ByteArray? {
+        val bound = CommandBinding83()
         bulkDepth.incrementAndGet()
         try {
-            val result = sendCommandWithData(
-                PtpConstants.OP_NIKON_GET_PARTIAL_OBJECT_EX,
-                listOf(handle, (offset and 0xFFFFFFFFL).toInt(), (offset ushr 32).toInt(), maxBytes, 0),
-                sink = sink
-            )
-            return (result as? PtpDataResult.Success)?.data
+            return partialEx83(bound, handle, offset, maxBytes, sink)
         } finally {
             bulkDepth.decrementAndGet()
         }
+    }
+
+    private suspend fun partialEx83(
+        bound: CommandBinding83, handle: Int, offset: Long, maxBytes: Int, sink: OutputStream?
+    ): ByteArray? {
+        if (!bound.current()) return null
+        val result = readBound83(
+            bound, PtpConstants.OP_NIKON_GET_PARTIAL_OBJECT_EX,
+            listOf(handle, (offset and 0xFFFFFFFFL).toInt(), (offset ushr 32).toInt(), maxBytes, 0),
+            sink = sink
+        )
+        if (!bound.current()) return null
+        return (result as? PtpDataResult.Success)?.data
     }
 
     /** 尼康 0x9421 GetObjectSize：数据相 u64。失败/非正值返回 null。 */
@@ -1139,7 +1185,7 @@ class PtpSessionManager @Inject constructor(
      * 删除相机存储卡中的对象。
      */
     suspend fun deleteObject(handle: Int): Boolean {
-        return sendCommand(PtpConstants.OP_DELETE_OBJECT, listOf(handle)).isOk
+        return sendCommand(PtpConstants.OP_DELETE_OBJECT, PtpConstants.deleteParams(handle)).isOk
     }
 
     /**
@@ -1201,6 +1247,7 @@ class PtpSessionManager @Inject constructor(
      * PRD 2.4: 参数变更实时同步至相机（< 100ms 响应）
      */
     suspend fun setDevicePropValue(propCode: Int, value: ByteArray): Boolean {
+        val bound = CommandBinding83()
         val txId = transactionId.incrementAndGet()
         // PTP/IP 发送数据：Cmd_Request(dataPhase=2) → StartData → Data → EndData → Cmd_Response
         val cmdPacket = CommandRequestPacket(
@@ -1212,12 +1259,12 @@ class PtpSessionManager @Inject constructor(
         return withContext(Dispatchers.IO) {
             commandMutex.withLock {
                 try {
-                    sendPacket(cmdPacket)
-                    sendPacket(StartDataPacket(txId, value.size))
-                    sendPacket(EndDataPacket(txId, value))
+                    bound.send(cmdPacket)
+                    bound.send(StartDataPacket(txId, value.size))
+                    bound.send(EndDataPacket(txId, value))
                     // 等待响应
-                    val response = PtpPacket.fromStream(commandInput!!)
-                    (response as? CommandResponsePacket)?.isOk ?: false
+                    val response = bound.read()
+                    response is CommandResponsePacket && response.transactionId == txId && response.isOk
                 } catch (e: Exception) {
                     Timber.tag(TAG).e(e, "Set prop failed: 0x${propCode.toString(16)}")
                     false
@@ -1284,6 +1331,37 @@ class PtpSessionManager @Inject constructor(
      * 那 50 秒里用户看到的只有"卡住不动"。
      */
     fun isLinkDead(): Boolean = _sessionState.value == PtpSessionState.ERROR
+
+    // Pin the actual streams before dispatch/queueing. connectGeneration changes only
+    // after the handshake, so checking the generation alone would miss the new socket
+    // while it is still CONNECTING. OpenSession and other handshake commands remain valid.
+    private inner class CommandBinding83 {
+        val generation = connectGeneration
+        private val output = commandOutput
+        private val input = commandInput
+
+        fun current() = output != null && input != null && output === commandOutput &&
+            input === commandInput && generation == connectGeneration
+
+        fun requireCurrent() {
+            if (!current()) throw IOException("PTP command connection changed")
+        }
+
+        fun send(packet: PtpPacket) = synchronized(this@PtpSessionManager) {
+            requireCurrent()
+            val stream = checkNotNull(output)
+            stream.write(packet.toBytes())
+            stream.flush()
+            requireCurrent()
+        }
+
+        fun read(): PtpPacket? {
+            requireCurrent()
+            val packet = PtpPacket.fromStream(checkNotNull(input))
+            requireCurrent()
+            return packet
+        }
+    }
 
     @Synchronized
     private fun sendPacket(packet: PtpPacket) {

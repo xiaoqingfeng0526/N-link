@@ -1,5 +1,6 @@
 package com.nikonlink.app.device.usb
 
+import com.camerakit.usb.excludedFromPtp93
 import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
@@ -74,6 +75,7 @@ internal class UsbPtpTransport private constructor(
             // 某些 MTP/PTP 固件不完整填写 class/subclass，但仍提供一对 bulk 端点。
             for (index in 0 until device.interfaceCount) {
                 val intf = device.getInterface(index)
+                if (intf.excludedFromPtp93()) continue
                 var hasIn = false
                 var hasOut = false
                 for (endpointIndex in 0 until intf.endpointCount) {

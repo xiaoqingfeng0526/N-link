@@ -1,27 +1,20 @@
 package com.nikonlink.app.camera.liveview
 
-import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.nikonlink.app.MainActivity
 import com.nikonlink.app.databinding.ActivityLiveviewBinding
 import dagger.hilt.android.AndroidEntryPoint
 
 /**
- * 全屏实时取景页。
- * 由遥控页的「全屏监看」入口打开，支持横竖屏跟随重力感应，进入后自动启动 LiveView。
+ * 「拍摄」入口的实时取景页。横竖屏共用同一个宿主和取景会话。
  */
 @AndroidEntryPoint
 class LiveViewActivity : AppCompatActivity() {
-
-    companion object {
-        fun start(context: Context) {
-            context.startActivity(Intent(context, LiveViewActivity::class.java))
-        }
-    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -39,8 +32,14 @@ class LiveViewActivity : AppCompatActivity() {
 
         if (savedInstanceState == null) {
             supportFragmentManager.beginTransaction()
-                .replace(binding.fragmentContainer.id, LiveViewFragment.newAutoStart())
+                .replace(binding.fragmentContainer.id, LiveViewFragment())
                 .commit()
         }
+    }
+
+    fun selectTab(index: Int) {
+        if (index == MainActivity.TAB_REMOTE) return
+        setResult(RESULT_OK, Intent().putExtra(MainActivity.EXTRA_OPEN_TAB, index))
+        finish()
     }
 }

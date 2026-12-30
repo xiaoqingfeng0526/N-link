@@ -63,9 +63,9 @@
          这两个值不是"最终阴影浓度"，而是**喂给 Android 投影管线的着色**：
          系统还会按高度再乘一层衰减，所以默认那套（纯黑 × 系统 alpha）在浅底上发硬。
          压低 alpha + 拉开 key/ambient 比例，才得到柔和的双层阴影。 -->
-    <color name="glass_shadow_key">#33000000</color>
-    <color name="glass_shadow_ambient">#1A000000</color>
-    <color name="glass_shadow_floating">#1F000000</color>
+    <color name="glass_shadow_key">#2E1A1D24</color>
+    <color name="glass_shadow_ambient">#1A1A1D24</color>
+    <color name="glass_shadow_floating">#381A1D24</color>
     <dimen name="glass_elevation_l3">8dp</dimen>
     <dimen name="glass_elevation_l1">1.5dp</dimen>
     <dimen name="glass_stroke_w">1dp</dimen>

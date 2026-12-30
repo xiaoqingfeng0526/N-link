@@ -29,6 +29,8 @@ class NLinkApp : Application(), Configuration.Provider {
     @Inject
     lateinit var cameraLocationSyncManager: CameraLocationSyncManager
 
+    @Inject lateinit var finishStoreProvider:javax.inject.Provider<com.nikonlink.app.camera.gallery.studio.finish.FinishStore>
+
     override val workManagerConfiguration: Configuration
         get() = Configuration.Builder()
             .setWorkerFactory(workerFactory)
@@ -39,6 +41,15 @@ class NLinkApp : Application(), Configuration.Provider {
         const val CHANNEL_TRANSFER = "file_transfer"
     }
 
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            org.nlink.portrait.DetectorIdleP1.invalidate()
+            com.nikonlink.app.camera.gallery.studio.finish.ColorPipeline.trimVerifiedCubeCache()
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         eventLogger.installCrashHandler()
@@ -47,6 +58,11 @@ class NLinkApp : Application(), Configuration.Provider {
         scheduleHealthCheck()
         // 只观察前台/连接/权限，不改连接链路；关闭时立即停更。
         cameraLocationSyncManager.start()
+        com.nikonlink.app.camera.gallery.studio.finish.RawP6Scratch12.recoverAsync(this)
+        // No new activity, transport or renderer is opened on a fresh install.
+        if(java.io.File(noBackupFilesDir,com.nikonlink.app.camera.gallery.studio.finish.CaptureSourceJournal11.DIRECTORY)
+            .isDirectory)finishStoreProvider.get().recoverCapturedSources()
+
     }
 
     private fun initLogging() {

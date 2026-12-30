@@ -202,7 +202,7 @@ class ThumbnailCache @Inject constructor(
         }
     }
 
-    fun diskFile(handle: Int): File = File(diskDir, "$handle.jpg")
+    fun diskFile(handle: Int): File = File(diskDir, "oriented_$handle.jpg")
 
     /**
      * 磁盘缓存里图片的长边（读 JPEG 头，不解像素）；没有缓存返回 0。
@@ -216,6 +216,11 @@ class ThumbnailCache @Inject constructor(
             BitmapFactory.decodeFile(file.absolutePath, options)
             maxOf(options.outWidth, options.outHeight)
         }.getOrDefault(0)
+    }
+
+    internal fun remove(handle: Int) {
+        memory.remove(handle)
+        runCatching { diskFile(handle).delete() }
     }
 
     fun clear() {
@@ -233,7 +238,8 @@ class ThumbnailCache @Inject constructor(
                 sample *= 2
             }
             val options = BitmapFactory.Options().apply { inSampleSize = sample }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+            val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: return null
+            PhotoOrientation.apply(raw, PhotoOrientation.read(bytes)).also { if (it !== raw) raw.recycle() }
         } catch (e: Exception) {
             Timber.tag(TAG).w("thumb decode failed: ${e.message}")
             null

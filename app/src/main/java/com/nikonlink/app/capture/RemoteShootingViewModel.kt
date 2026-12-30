@@ -17,6 +17,11 @@ class RemoteShootingViewModel @Inject constructor(
 ) : ViewModel() {
 
     val shootingState: StateFlow<ShootingState> = remoteManager.shootingState
+    internal val monitorInterval get() = remoteManager.monitorInterval
+    internal val monitorTimer get() = remoteManager.monitorTimer
+    internal val hasActiveSchedule get() = remoteManager.hasActiveSchedule
+    internal val moviePresentation=remoteManager.moviePresentation
+    internal fun refreshMoviePresentation()=remoteManager.refreshMoviePresentation()
     val shotCount: StateFlow<Int> = remoteManager.shotCount
     val intervalProgress: StateFlow<IntervalProgress> = remoteManager.intervalProgress
     val bulbExposureTime: StateFlow<Long> = remoteManager.bulbExposureTime
@@ -32,6 +37,8 @@ class RemoteShootingViewModel @Inject constructor(
     }
 
     /** 切换画面模式（联动/遥控）；结果由 shootingMessage 透出 */
+    suspend fun restoreBodyControl() = remoteManager.setCameraDisplayMode(false)
+
     fun setCameraDisplayMode(remote: Boolean) {
         viewModelScope.launch { remoteManager.setCameraDisplayMode(remote) }
     }

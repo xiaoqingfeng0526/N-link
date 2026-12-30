@@ -1,0 +1,66 @@
+{
+  "id": "chocotan2026/pixelmaster",
+  "sha": "6c78ad9d375fb85d6c20922b8f990d8380230a3f",
+  "siblings": [
+    {
+      "rfilename": "models/retouch/body_skin_unify.onnx",
+      "blobId": "645bb6667f2e6e1803fef63919a05af9a1e163f9",
+      "size": 22827807,
+      "lfs": {
+        "sha256": "05fa0b44b5883c85663febdc66603340081844b3aba0a5db4babc5a2c86c3d5c",
+        "size": 22827807,
+        "pointerSize": 133
+      }
+    },
+    {
+      "rfilename": "models/retouch/face_blemish.onnx",
+      "blobId": "2160cb0b4546e29eb2a10215498f321298a71adc",
+      "size": 17491899,
+      "lfs": {
+        "sha256": "60bd3ea0c67f2be3373d64a34d1ca64f0dce7e2b403d05ba11445909dfb45bc9",
+        "size": 17491899,
+        "pointerSize": 133
+      }
+    },
+    {
+      "rfilename": "models/retouch/face_neutral_gray.onnx",
+      "blobId": "7de3f09951a3f566449a5af43df1a816fde8e192",
+      "size": 4944347,
+      "lfs": {
+        "sha256": "eb3a6170e17da6e64700a752e80cc25e597c1c4324d7c7e9642d343e07e82a5e",
+        "size": 4944347,
+        "pointerSize": 132
+      }
+    },
+    {
+      "rfilename": "models/retouch/face_skin_unify.onnx",
+      "blobId": "9817f2c235b9518e3f02414476fe6fdb14a29ca2",
+      "size": 10563620,
+      "lfs": {
+        "sha256": "a17883887ecff5ba995b09fae672acd534ef82da1d28cd8f610992bf43a21c9f",
+        "size": 10563620,
+        "pointerSize": 133
+      }
+    },
+    {
+      "rfilename": "models/retouch/face_textured_smooth.onnx",
+      "blobId": "4485cb8ca3f9ba851ebd330e69a4d141cc8b3c90",
+      "size": 11433147,
+      "lfs": {
+        "sha256": "bdd00f8cbc5ed8d025bfd16d3666e4820cf739ab82e2ca2d531fb98eda46c16a",
+        "size": 11433147,
+        "pointerSize": 133
+      }
+    },
+    {
+      "rfilename": "models/retouch/face_wrinkles.onnx",
+      "blobId": "7fe1ec6072288a2cccbf4a7c3d9623cc73921a67",
+      "size": 10514378,
+      "lfs": {
+        "sha256": "5a52f9b910eda736826cd54ceae2e482d80d9389ae2d7708ace44821fb4f887d",
+        "size": 10514378,
+        "pointerSize": 133
+      }
+    }
+  ]
+}

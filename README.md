@@ -1,5 +1,7 @@
 # N-Link
 
+**Android 摄影工作流分支** · [构建与编辑操作](STUDIO.md) · [第三方与分发范围](OPEN_SOURCE_REVIEW.md)
+
 > 为尼康 Z 系列微单打造的 Android 连接与遥控伴侣 —— 稳定连接 · 极速传图 · 全功能遥控。
 
 ![Android](https://img.shields.io/badge/Android-10%2B-3DDC84?style=flat-square&logo=android)

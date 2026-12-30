@@ -92,8 +92,11 @@
     <string name="txt_画面缩小">画面缩小</string>
     <string name="txt_重置缩放">重置缩放</string>
     <string name="label_dashboard_text">设备</string>
-    <string name="label_transfer_text">相机照片</string>
+    <!-- 5 项 Dock 下每项只剩 ~54–78dp（1080px 屏），「相机照片」四字在 560/640dpi 会被截断，
+         故压到两字；文案缩短而不降字号，字阶仍是 labelSmall 令牌 -->
+    <string name="label_transfer_text">相册</string>
     <string name="label_remote_text">拍摄</string>
+    <string name="label_processing_text">处理</string>
     <string name="label_settings_text">设置</string>
     <string name="tv_mark_label_text">标记</string>
     <string name="tv_download_label_text">下载</string>
@@ -173,6 +176,9 @@
     <string name="txt_分享保留_g">分享副本保留 GPS</string>
     <string name="txt_关闭时分享副">仅影响 App 生成的分享副本：关闭时剥离位置；相机内照片与原图不受影响</string>
     <string name="txt_位置与隐私">位置与隐私</string>
+    <string name="txt_取景">取景</string>
+    <string name="txt_取景帧率">取景帧率</string>
+    <string name="txt_取景帧率说明">30 帧更流畅（USB 连续拉取，解码功耗与发热更高）；15 帧更省电，与旧版节奏一致</string>
     <string name="txt_向相机发送位置">向相机发送位置信息</string>
     <string name="txt_向相机发送位置说明">连接相机后把手机位置写入相机，供此后拍摄的照片记录地点；仅 App 使用期间生效</string>
     <string name="txt_两个位置选项的区别">这两个位置选项有什么区别？</string>
@@ -270,4 +276,59 @@
     <string name="txt_用户名">用户名</string>
     <string name="txt_密码">密码</string>
     <string name="btn_ftp_toggle_text">启动 FTP 服务器</string>
+    <!-- 相机待机（任务 3）：相机断电后整屏纯黑等待，点击恢复 -->
+    <string name="txt_相机待机等待">相机待机等待</string>
+    <string name="txt_相机待机等待说明">相机断电后纯黑待机，到点停止轮询</string>
+    <string name="standby_waiting">等待相机 · 已等待 %1$s</string>
+    <string name="standby_gave_up">已停止等待，点击恢复</string>
+    <string name="standby_timeout_minutes">%1$d 分钟</string>
+    <string name="standby_timeout_off">不超时</string>
+    <!-- 监看错误与状态文案（任务 5：从 LiveViewManager / 拍摄页里挪出来） -->
+    <string name="lv_err_not_connected">相机尚未连接，请先完成配对</string>
+    <string name="lv_err_start_failed">实时取景启动失败，请检查相机模式（P/A/S/M）并重试</string>
+    <string name="lv_err_usb_not_ready">USB 已连接，机身暂不允许取景。请唤醒相机，退出回放或菜单后重试。</string>
+    <string name="lv_err_start_exception">实时取景启动异常：%1$s</string>
+    <string name="lv_err_unknown">未知错误</string>
+    <string name="lv_err_camera_hint">相机提示：%1$s</string>
+    <string name="lv_err_link_lost">与相机的连接已断开，请返回重连后再开启监看</string>
+    <string name="lv_err_no_frames">实时取景长时间无画面，已自动停止，请重试</string>
+    <string name="lv_state_running">监看中</string>
+    <string name="lv_state_starting">启动中</string>
+    <string name="lv_state_error">监看异常</string>
+    <string name="lv_state_retry">重试</string>
+    <string name="lv_state_stopped">未监看</string>
+    <string name="btn_got_it">知道了</string>
+    <string name="remote_status_ready">拍摄就绪</string>
+
+    <!-- ── 处理页（出片流水线统一入口）────────────────────────────── -->
+    <string name="txt_处理">处理</string>
+    <string name="txt_按顺序执行">按顺序执行：下载 → 调色 → 版式 → 输出</string>
+    <string name="txt_自动下载新照说明">相机拍了新照片就自动收进手机（需连接就绪）</string>
+    <string name="txt_自动套lut">自动套 LUT</string>
+    <string name="txt_自动套lut说明">下载完成后按下面的 LUT 调色</string>
+    <string name="txt_lut文件名">当前 LUT</string>
+    <string name="txt_lut未导入">未导入（可选）</string>
+    <string name="txt_lut导入">导入 LUT</string>
+    <string name="txt_lut更换">更换 LUT</string>
+    <string name="txt_lut清除">清除</string>
+    <string name="txt_lut未导入不能开">先导入一个 .cube 文件才能开启</string>
+    <string name="txt_自动套版式">自动套版式</string>
+    <string name="txt_自动套版式说明">按选中的版式加参数条或白边</string>
+    <string name="txt_版式">版式</string>
+    <string name="txt_版式无样式">无样式</string>
+    <string name="txt_版式参数栏">参数栏</string>
+    <string name="txt_版式白边框">白边框</string>
+    <string name="txt_版式未选不能开">先选一个版式才能开启</string>
+    <string name="txt_输出规格">输出规格</string>
+    <string name="txt_尺寸上限">尺寸上限</string>
+    <string name="txt_尺寸上限说明">超出上限的图按长边等比缩小</string>
+    <string name="txt_原图不缩放">原图（不缩放）</string>
+    <string name="txt_长边像素">长边 %1$d</string>
+    <string name="txt_上次处理">上次处理</string>
+    <string name="txt_只读">只读</string>
+    <string name="txt_没有处理记录">还没有处理记录</string>
+    <string name="txt_处理记录说明">出片流水线还没开始运行，跑起来后这里会显示上次处理了几张、什么时间。</string>
+    <string name="txt_上次处理张数">上次处理 %1$d 张</string>
+    <string name="txt_处理时间">时间 %1$s</string>
+    <string name="txt_调色">调色</string>
 </resources>

@@ -1,6 +1,9 @@
 package com.nikonlink.app.capture
 
 import com.nikonlink.app.camera.liveview.LiveViewManager
+import com.nikonlink.app.camera.gallery.CompletedShutter
+import com.nikonlink.app.camera.gallery.IntakeChannel
+import com.nikonlink.app.camera.gallery.IntakeWire
 import com.nikonlink.app.camera.liveview.LvChannel
 import com.nikonlink.app.camera.liveview.ApLvChannel
 import com.nikonlink.app.camera.liveview.UsbLvChannel
@@ -45,7 +48,7 @@ class RemoteShootingManager @Inject constructor(
      */
     private val usbChannel: LvChannel = UsbLvChannel(usbPtpManager)
     private val wifiChannel: LvChannel = WifiLvChannel(ptpSession)
-    private val apChannel: LvChannel = ApLvChannel(apConnection)
+    private val apChannel = ApLvChannel(apConnection)
 
     /** 当前遥控通道：USB 优先，其次 AP 直连，最后 WiFi(PTP/IP)。 */
     private fun ch(): LvChannel = when {
@@ -102,8 +105,48 @@ class RemoteShootingManager @Inject constructor(
      */
     private val managerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
-    private var intervalJob: Job? = null
-    private var timerJob: Job? = null
+    @Volatile private var intervalJob: Job? = null
+    @Volatile private var timerJob: Job? = null
+
+    // capture() returns to IDLE while the schedule still owns the next exposure.
+    // Expose identity only, never the ability to cancel from a stale drawer.
+    internal val monitorInterval: Any? get() = intervalJob?.takeIf { it.isActive }
+    internal val monitorTimer: Any? get() = timerJob?.takeIf { it.isActive }
+    internal val hasActiveSchedule: Boolean get() = monitorTimer != null || monitorInterval != null
+    // Only admission and the persisted intake switch share the monitor. Never hold
+    // it over camera I/O. A pending command owns the gap before its first state change.
+    @Volatile internal var commandPending178 = false
+        private set
+
+    private fun available178(replacing: Job? = null, movieStart: Boolean = false): Boolean {
+        if (commandPending178 || settings.usbIntakeOnly) return false
+        val movie = moviePresentation.value
+        if (!movieStart && (movie.busy || movie.offersStop)) return false
+        if ((monitorTimer != null && monitorTimer !== replacing) ||
+            (monitorInterval != null && monitorInterval !== replacing)) return false
+        return when (_shootingState.value) {
+            ShootingState.IDLE -> true
+            ShootingState.TIMER_COUNTDOWN -> replacing != null && replacing === timerJob
+            ShootingState.INTERVAL_SHOOTING -> replacing != null && replacing === intervalJob
+            // The movie controller independently checks session turnover before START.
+            ShootingState.VIDEO_RECORDING, ShootingState.VIDEO_PREPARING -> movieStart
+            else -> false
+        }
+    }
+
+    private suspend fun command178(owner: Job? = null, movieStart: Boolean = false,
+                                   action: suspend () -> Boolean): Boolean {
+        synchronized(this) {
+            if (owner != null && (!owner.isActive || (owner !== timerJob && owner !== intervalJob))) return false
+            if (!available178(owner, movieStart)) {
+                _shootingMessage.value = "请先结束当前拍摄或录像任务"
+                return false
+            }
+            commandPending178 = true
+        }
+        try { return action() } finally { commandPending178 = false }
+    }
+
     private var focusJob: Job? = null
     private var bulbStartTime = 0L
 
@@ -167,6 +210,80 @@ class RemoteShootingManager @Inject constructor(
     )
     val captureEvents: SharedFlow<Long> = _captureEvents.asSharedFlow()
 
+    private val _intakeShutters = MutableSharedFlow<CompletedShutter>(extraBufferCapacity = 32,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    internal val intakeShutters = _intakeShutters.asSharedFlow()
+    private val intakeReceipts = ArrayDeque<CompletedShutter>()
+    internal fun recentIntakeShutters(wire: IntakeWire): List<CompletedShutter> = synchronized(intakeReceipts) {
+        intakeReceipts.filter { it.wire == wire && it.transaction != null }
+    }
+    private fun publishIntakeShutter(event: CompletedShutter) {
+        synchronized(intakeReceipts) {
+            if (intakeReceipts.size >= 64) intakeReceipts.removeFirst()
+            intakeReceipts.addLast(event)
+        }
+        _intakeShutters.tryEmit(event)
+    }
+
+    private fun intakeWire(channel: LvChannel): IntakeWire? = when (channel) {
+        usbChannel -> usbPtpManager.sessionGeneration.takeIf { usbPtpManager.isConnected() }
+            ?.let { IntakeWire(IntakeChannel.USB, it) }
+        wifiChannel -> ptpSession.connectGeneration.takeIf { ptpSession.isConnected() }
+            ?.let { IntakeWire(IntakeChannel.WIFI, it) }
+        apChannel -> apConnection.session()?.let { IntakeWire(IntakeChannel.AP, it) }
+        else -> null
+    }
+
+    // A delayed shutter belongs to the channel AND connection which accepted it.
+    // AP needs identity comparison: equal camera metadata is not a session lease.
+    private inner class Shutter83(val route: LvChannel, val wire: IntakeWire, val epoch: Long) {
+        // AP may reuse its engine after reconnecting. Bind to the Connected instance too.
+        private val connection = if (route === apChannel) apConnection.state.value else null
+        fun current(): Boolean {
+            if (!controlAllowed(epoch)) return false
+            val now = if (ch() === route) intakeWire(route) else null
+            val same = if (route === apChannel) now?.connection === wire.connection &&
+                connection is com.camerakit.api.CameraState.Connected && apConnection.state.value === connection
+                else now == wire
+            if (!same) _shootingMessage.value = "相机连接已变化，拍摄已中止。请核对机身后重新发起拍摄。"
+            return same
+        }
+    }
+
+    private fun shutter83(): Shutter83? {
+        val epoch = settings.usbIntakeEpoch45.value
+        if (!controlAllowed(epoch)) return null
+        val route = ch()
+        return Shutter83(route, intakeWire(route) ?: return null, epoch)
+    }
+
+    // Same single InitiateCapture command and arguments as UsbLvChannel/WifiLvChannel;
+    // retain its existing response transaction for matching events instead of throwing it away.
+    private suspend fun releaseForIntake(ticket: Shutter83): Boolean {
+        fun ready(): Boolean {
+            val movie = moviePresentation.value
+            return !movie.busy && !movie.offersStop && ticket.current()
+        }
+        if (!ready()) return false
+        val wire = ticket.wire
+        val channel = ticket.route
+        val started = android.os.SystemClock.elapsedRealtimeNanos()
+        var transaction: Int? = null
+        val success = when (channel) {
+            usbChannel -> usbPtpManager.sendCommand(PtpConstants.OP_INITIATE_CAPTURE, listOf(0))?.let {
+                transaction = it.transactionId; it.isOk
+            } ?: false
+            wifiChannel -> ptpSession.sendCommand(PtpConstants.OP_INITIATE_CAPTURE, listOf(0, 0)).let {
+                transaction = it.transactionId; it.isOk
+            }
+            else -> apChannel.captureViaMediaFirst(::ready)
+        }
+        if (!ticket.current()) return false
+        if (success) publishIntakeShutter(CompletedShutter(wire, started, transaction))
+        return success
+    }
+    private var intakeBulbStart: Pair<IntakeWire, Long>? = null
+
     /** 相机剩余存储空间 */
     private val _remainingShots = MutableStateFlow(-1)
     val remainingShots: StateFlow<Int> = _remainingShots.asStateFlow()
@@ -191,11 +308,13 @@ class RemoteShootingManager @Inject constructor(
      * 半按对焦
      * PRD 2.2: 支持半按对焦 + 全按拍摄
      */
-    suspend fun halfPressFocus(): Boolean {
-        if (!isRemoteReady()) return false
+    suspend fun halfPressFocus(): Boolean =
+        shutter83()?.let { halfPressFocus83(it) } ?: false
+
+    private suspend fun halfPressFocus83(ticket: Shutter83): Boolean {
         return withContext(Dispatchers.IO) {
             try {
-                ch().afDrive()
+                ticket.current() && ticket.route.afDrive()
             } catch (e: Exception) {
                 Timber.tag(TAG).e(e, "Half press focus failed")
                 false
@@ -210,8 +329,11 @@ class RemoteShootingManager @Inject constructor(
      * Fix: 旧版发完 AF_DRIVE 立即释放快门导致无法合焦；
      * 现改为触发对焦 → 等待 AF_SETTLE_MS 对焦收敛 → 再释放快门
      */
-    suspend fun capture(autofocus: Boolean = true, focusWaitMs: Long = AF_SETTLE_MS): Boolean {
-        if (!isRemoteReady()) return false
+    suspend fun capture(autofocus: Boolean = true, focusWaitMs: Long = AF_SETTLE_MS): Boolean =
+        command178 { shutter83()?.let { capture83(it, autofocus, focusWaitMs) } ?: false }
+
+    private suspend fun capture83(ticket: Shutter83, autofocus: Boolean = true, focusWaitMs: Long = AF_SETTLE_MS): Boolean {
+        if (!ticket.current()) return false
         // 拍照宽限期：AF（含等待收敛）+ 曝光 + 写卡期间 0x9203 取不到监看帧是
         // 正常现象，遥控模式（0x90C2 机身控制）下相机处理更久。不宽限的话，
         // 帧循环按「连续 5 次无帧」阈值在 ~1s 内自停监看——用户感知即
@@ -222,17 +344,18 @@ class RemoteShootingManager @Inject constructor(
         liveViewManager.beginCaptureGuard()
         return withContext(Dispatchers.IO) {
             try {
+                if (!ticket.current()) return@withContext false
                 _shootingState.value = ShootingState.CAPTURING
                 if (autofocus) {
                     // 第一步: 触发 AF 对焦
-                    runCatching { halfPressFocus() }
+                    runCatching { halfPressFocus83(ticket) }
                     // 第二步: 等待对焦收敛（对焦未完成不释放快门，确保合焦拍摄）
                     Timber.tag(TAG).d("Waiting ${focusWaitMs}ms for AF to settle")
                     delay(focusWaitMs)
                 }
-                // 第三步: 释放快门（走当前通道：USB / AP / WiFi）
+                // 第三步: 释放快门前复验拍摄请求绑定的会话
                 // 曝光瞬间相机会回一帧全黑监看图；窗口内由 LiveViewManager 丢弃并保留上一帧
-                val success = ch().capture()
+                val success = releaseForIntake(ticket)
                 if (success) {
                     _shotCount.value++
                     // 通知相册自动同步（优化项 3）
@@ -257,8 +380,12 @@ class RemoteShootingManager @Inject constructor(
      * 才重新触发，保证按住期间对焦连续不中断；松开时发 AF_DRIVE_CANCEL 停止。
      */
     fun startContinuousFocus() {
+        val modeEpoch = settings.usbIntakeEpoch45.value
+        if (!controlAllowed(modeEpoch)) return
         if (focusJob?.isActive == true) return
+        if (usbPtpManager.isConnected()) usbPtpManager.holdFocus(true)
         focusJob = managerScope.launch {
+            if (!controlAllowed(modeEpoch)) return@launch
             // 按下立即启动对焦
             try {
                 ch().afDrive()
@@ -269,18 +396,23 @@ class RemoteShootingManager @Inject constructor(
             // 按住期间: 等上一轮对焦完成后再重新触发，保持对焦连续
             while (isActive && isRemoteReady()) {
                 delay(AF_HOLD_INTERVAL_MS)
-                if (!isActive) break
+                if (!isActive || !controlAllowed(modeEpoch)) break
                 try {
                     ch().afDrive()
                 } catch (e: Exception) {
                     Timber.tag(TAG).w(e, "Continuous AF re-drive failed")
                 }
             }
+        }.also { job ->
+            job.invokeOnCompletion {
+                if (focusJob === job) usbPtpManager.holdFocus(false)
+            }
         }
         Timber.tag(TAG).i("Continuous focus started")
     }
 
     fun stopContinuousFocus() {
+        usbPtpManager.holdFocus(false)
         focusJob?.cancel()
         focusJob = null
         managerScope.launch {
@@ -295,23 +427,36 @@ class RemoteShootingManager @Inject constructor(
      * 定时拍摄
      * PRD 2.2: 自定义倒计时（2s/5s/10s/自定义）
      */
-    fun startTimerCapture(delaySeconds: Int) {
+    @Synchronized fun startTimerCapture(delaySeconds: Int) {
+        if (!available178(timerJob)) {
+            _shootingMessage.value = "请先结束当前拍摄或录像任务"
+            return
+        }
+        val ticket = shutter83() ?: return
         cancelTimer()
         _shootingState.value = ShootingState.TIMER_COUNTDOWN
         _timerCountdown.value = delaySeconds
 
         timerJob = managerScope.launch {
             for (i in delaySeconds downTo 1) {
-                _timerCountdown.value = i
+                synchronized(this@RemoteShootingManager) {
+                    if (coroutineContext[Job] !== timerJob || !isActive) return@launch
+                    _timerCountdown.value = i
+                }
                 delay(1000)
             }
-            _timerCountdown.value = 0
-            capture()
-            _shootingState.value = ShootingState.IDLE
+            val job = requireNotNull(coroutineContext[Job])
+            command178(job) { _timerCountdown.value = 0; capture83(ticket) }
+            synchronized(this@RemoteShootingManager) {
+                if (job === timerJob) {
+                    _timerCountdown.value = 0
+                    if (_shootingState.value == ShootingState.TIMER_COUNTDOWN) _shootingState.value = ShootingState.IDLE
+                }
+            }
         }
     }
 
-    fun cancelTimer() {
+    @Synchronized fun cancelTimer() {
         timerJob?.cancel()
         timerJob = null
         _timerCountdown.value = 0
@@ -326,7 +471,12 @@ class RemoteShootingManager @Inject constructor(
      * 间隔拍摄（延时摄影）
      * PRD 2.2: 设定间隔时间 + 拍摄张数，支持长时间延时摄影
      */
-    fun startIntervalCapture(config: IntervalConfig) {
+    @Synchronized fun startIntervalCapture(config: IntervalConfig) {
+        if (!available178(intervalJob)) {
+            _shootingMessage.value = "请先结束当前拍摄或录像任务"
+            return
+        }
+        val ticket = shutter83() ?: return
         cancelInterval()
         _shootingState.value = ShootingState.INTERVAL_SHOOTING
         _intervalProgress.value = IntervalProgress(
@@ -338,15 +488,19 @@ class RemoteShootingManager @Inject constructor(
         intervalJob = managerScope.launch {
             var failures = 0
             for (i in 1..config.totalShots) {
-                if (!isActive) break
+                if (!isActive || !ticket.current()) break
 
-                val success = capture()
-                if (!success) failures++
-                _intervalProgress.value = _intervalProgress.value.copy(
-                    completedShots = i,
-                    lastShotSuccess = success,
-                    failedShots = failures
-                )
+                val job = requireNotNull(coroutineContext[Job])
+                var entered = false
+                val success = command178(job) { entered = true; capture83(ticket) }
+                if (!entered || !ticket.current()) break
+                synchronized(this@RemoteShootingManager) {
+                    if (!isActive || job !== intervalJob) return@launch
+                    if (!success) failures++
+                    _intervalProgress.value = _intervalProgress.value.copy(
+                        completedShots = i, lastShotSuccess = success, failedShots = failures
+                    )
+                }
 
                 Timber.tag(TAG).i("Interval shot $i/${config.totalShots}: ${if (success) "OK" else "FAIL"}")
 
@@ -355,8 +509,11 @@ class RemoteShootingManager @Inject constructor(
                     delay(config.intervalMs)
                 }
             }
-            _shootingState.value = ShootingState.IDLE
-            if (failures > 0) {
+            synchronized(this@RemoteShootingManager) {
+                if (coroutineContext[Job] !== intervalJob) return@launch
+                if (_shootingState.value == ShootingState.INTERVAL_SHOOTING) _shootingState.value = ShootingState.IDLE
+            }
+            if (failures > 0 && ticket.current()) {
                 _shootingMessage.value =
                     "间隔拍摄结束：${config.totalShots} 张中 $failures 张失败（相机未响应或连接中断）"
             }
@@ -364,7 +521,7 @@ class RemoteShootingManager @Inject constructor(
         }
     }
 
-    fun cancelInterval() {
+    @Synchronized fun cancelInterval() {
         intervalJob?.cancel()
         intervalJob = null
         if (_shootingState.value == ShootingState.INTERVAL_SHOOTING) {
@@ -412,7 +569,11 @@ class RemoteShootingManager @Inject constructor(
      * 3. 全程响应码可见：失败中文化 + 忙态可重试，不再「点了没反应」。
      * 4. PRD D3：曝光中重复触发直接忽略；失败时恢复快门档位，不留脏状态。
      */
-    suspend fun bulbStart(): Boolean {
+    suspend fun bulbStart(): Boolean = command178 { openBulb178() }
+
+    private suspend fun openBulb178(): Boolean {
+        val modeEpoch = settings.usbIntakeEpoch45.value
+        if (!controlAllowed(modeEpoch)) return false
         if (!isRemoteReady()) {
             _shootingMessage.value = "相机尚未连接"
             return false
@@ -432,6 +593,7 @@ class RemoteShootingManager @Inject constructor(
 
         return withContext(Dispatchers.IO) {
             try {
+                if (!controlAllowed(modeEpoch)) return@withContext false
                 // ---- 前置：进入远程控制模式并切到 M 档（标准 B 门流程，best-effort）----
                 // 画面模式=联动：曝光期间临时进入控制模式（0x90C2(1)，相机屏熄并显示
                 //   「已连接到智能设备」），收门后自动退出恢复相机屏显示；
@@ -478,12 +640,16 @@ class RemoteShootingManager @Inject constructor(
                 var lastCode = 0
                 var firstCode = 0
                 var firstLabel = ""
-                for (command in BulbPolicy.startPlan(channel, storageIds)) {
+                plan@ for (command in BulbPolicy.startPlan(channel, storageIds)) {
                     var attempt = 0
                     while (true) {
+                        if (!controlAllowed(modeEpoch)) break@plan
+                        val startWire = intakeWire(ch())
+                        val shutterStarted = android.os.SystemClock.elapsedRealtimeNanos()
                         val (ok, code) = bulbCommand(command.opcode, command.params)
                         if (ok) {
                             openCaptureStarted = command.usesOpenCapture
+                            intakeBulbStart = startWire?.takeIf { it == intakeWire(ch()) }?.let { it to shutterStarted }
                             _shootingState.value = ShootingState.BULB_EXPOSING
                             bulbStartTime = System.currentTimeMillis()
                             _bulbExposureTime.value = 0L
@@ -608,6 +774,10 @@ class RemoteShootingManager @Inject constructor(
                     _shootingState.value = ShootingState.IDLE
                     _shotCount.value++
                     _captureEvents.tryEmit(System.currentTimeMillis())
+                    intakeBulbStart?.let { (wire, started) ->
+                        if (wire == intakeWire(ch())) publishIntakeShutter(CompletedShutter(wire, started, null))
+                    }
+                    intakeBulbStart = null
                     Timber.tag(TAG).i("Bulb exposure ended: ${_bulbExposureTime.value}ms")
                     clearBulbTimeout()
                     // 仅退出"本次曝光临时进入"的控制模式；遥控模式下保持相机屏熄
@@ -667,12 +837,15 @@ class RemoteShootingManager @Inject constructor(
      * 退出失败时自动重试，避免相机滞留「已连接」画面导致后续快门无响应。
      */
     suspend fun setCameraDisplayMode(remote: Boolean): Boolean {
+        val modeEpoch = settings.usbIntakeEpoch45.value
+        if (remote && !controlAllowed(modeEpoch)) return false
         if (!isRemoteReady()) {
             _shootingMessage.value = "相机尚未连接"
             return false
         }
         var attempt = 0
         while (attempt <= CONTROL_MODE_EXIT_RETRIES) {
+            if (remote && !controlAllowed(modeEpoch)) return false
             if (changeCameraModeResult(enter = remote)) return true
             delay(CONTROL_MODE_EXIT_RETRY_DELAY_MS)
             attempt++
@@ -685,10 +858,12 @@ class RemoteShootingManager @Inject constructor(
      * 定时 B 门：开始曝光并调度 [durationSec] 后自动收门。
      * 曝光中可随时 [bulbStop] 提前结束（定时任务一并撤销）。
      */
-    suspend fun bulbStartTimed(durationSec: Int): Boolean {
+    suspend fun bulbStartTimed(durationSec: Int): Boolean = command178 { timedBulb178(durationSec) }
+
+    private suspend fun timedBulb178(durationSec: Int): Boolean {
         // 先启动再登记时长：bulbStart 成功路径会把时长清空（手动模式语义），
         // 这里在其后写入，保证定时模式的剩余时长展示生效
-        val started = bulbStart()
+        val started = openBulb178()
         if (!started) {
             _bulbDurationMs.value = null
             return false
@@ -755,7 +930,103 @@ class RemoteShootingManager @Inject constructor(
      * 不到一秒即退出且未开录——0x90C2 是 B 门/拍照的远程控制入口（仅在 B 门使用），
      * 不属于录像链路，本版已从录像路径移除。
      */
-    suspend fun startVideoRecording(): Boolean {
+    suspend fun startVideoRecording(): Boolean = command178(movieStart = true) { movieOperation(start = true) }
+    suspend fun stopVideoRecording(): Boolean = movieOperation(start = false)
+
+    private val movieLock = kotlinx.coroutines.sync.Mutex()
+    private val movieFactsLock=Any()
+    @Volatile private var recordingWire: IntakeWire?=null
+    @Volatile private var movieReadback: MovieReadback?=null
+    private val _moviePresentation=MutableStateFlow(MoviePresentation())
+    internal val moviePresentation=_moviePresentation.asStateFlow()
+
+    /** Only a transport owner with explicit body evidence may call this reducer. */
+    internal fun observeMovieBody(value:BodyMovieReadback):Boolean = synchronized(movieFactsLock) {
+        val connected=intakeWire(ch())
+        if(connected!=value.session)return@synchronized false
+        val gate=if(recordingWire!=connected||movieReadback==null){
+            // A body-first observation must work before any phone command.
+            recordingWire=connected
+            _moviePresentation.value=MoviePresentation()
+            MovieReadback(value.session,verifyAvailable=true).also {movieReadback=it}
+        } else requireNotNull(movieReadback)
+        if (!gate.observe(value)) return@synchronized false
+        _moviePresentation.value=_moviePresentation.value.copy(
+            body=value.state,needsReadback=gate.awaitingReadback())
+        true
+    }
+
+    internal fun refreshMoviePresentation() = synchronized(movieFactsLock) {
+        if(recordingWire!=intakeWire(ch())){
+            recordingWire=null;movieReadback=null
+            _moviePresentation.value=MoviePresentation()
+        }
+    }
+
+    private suspend fun movieOperation(start:Boolean):Boolean {
+        val modeEpoch = settings.usbIntakeEpoch45.value
+        if (start && !controlAllowed(modeEpoch)) return false
+        if(!movieLock.tryLock())return false
+        try {
+            val channel=ch()
+            val wire=intakeWire(channel) ?: run { _shootingMessage.value="相机尚未连接";return false }
+            // Even a verified STOPPED body must not authorize START in a gap.
+            // Allow explicit STOP through the existing readback/session checks.
+            if (start && hasActiveSchedule) {
+                _shootingMessage.value = "请先结束定时或间隔拍摄，再开始录像"
+                return false
+            }
+            val gate=synchronized(movieFactsLock){
+                if(recordingWire!=wire||movieReadback==null) {
+                    // Retire observations and app acknowledgements, not the camera's physical recording.
+                    recordingWire=wire
+                    movieReadback=MovieReadback(wire,verifyAvailable=false)
+                    _moviePresentation.value=MoviePresentation()
+                    if(_shootingState.value==ShootingState.VIDEO_RECORDING||_shootingState.value==ShootingState.VIDEO_PREPARING)
+                        _shootingState.value=ShootingState.IDLE
+                    liveViewManager.endExpectedStall()
+                }
+                requireNotNull(movieReadback)
+            }
+            val command=if(start)MovieCommand.START else MovieCommand.STOP
+            val legacyAllowed=if(start)_shootingState.value==ShootingState.IDLE else _shootingState.value==ShootingState.VIDEO_RECORDING
+            if(!gate.begin(command,legacyAllowed)){
+                _shootingMessage.value="无法确认机身录像状态，请先在机身核对"
+                return false
+            }
+            var uncertain=false
+            var accepted=false
+            synchronized(movieFactsLock){
+                if(movieReadback===gate)_moviePresentation.value=_moviePresentation.value.copy(pending=command)
+            }
+            fun current()=(!start || controlAllowed(modeEpoch)) && intakeWire(ch())==wire&&intakeWire(channel)==wire
+            return try {
+                accepted=(if(start)startMovie(channel,::current){uncertain=true}
+                    else stopMovie(channel,::current){uncertain=true})&&current()
+                accepted
+            } finally {
+                synchronized(movieFactsLock){
+                    val same=current()&&movieReadback===gate
+                    gate.finish(uncertain||!same)
+                    if(same)_moviePresentation.value=_moviePresentation.value.copy(
+                        pending=null,needsReadback=gate.awaitingReadback(),
+                        acknowledged=if(accepted)command else _moviePresentation.value.acknowledged)
+                    else if(movieReadback===gate)_moviePresentation.value=MoviePresentation()
+                }
+            }
+        } finally { movieLock.unlock() }
+    }
+
+    private suspend fun usbMovieHint(): String? {
+        if (!usbPtpManager.isConnected()) return null
+        val data = usbPtpManager.getDevicePropValue(0xD0A4) ?: return null
+        if (data.size < 4) return null
+        val bits = java.nio.ByteBuffer.wrap(data).order(java.nio.ByteOrder.LITTLE_ENDIAN).int
+        Timber.tag(TAG).i("MovieRecordProhibitCondition=0x" + bits.toUInt().toString(16))
+        return com.camerakit.ap.movieRestrictionHint(bits)
+    }
+
+    private suspend fun startMovie(channel:LvChannel,current:()->Boolean,ambiguous:()->Unit): Boolean {
         if (!isRemoteReady()) {
             _shootingMessage.value = "相机尚未连接"
             return false
@@ -764,29 +1035,37 @@ class RemoteShootingManager @Inject constructor(
             // v1.3.0（需求 7）：联动画面（相机屏同显）下，机身转入录像应用模式后会停止
             // 向 PTP 推 LV 帧 —— 这是**预期行为**，必须提前给监看开"期望停流"，
             // 否则连续 5 次取帧失败会把监看判死并 cancel 帧循环（用户看到"画面断开"）。
+            if (usbPtpManager.isConnected()) {
+                val selector = try { usbPtpManager.getDevicePropValue(0xD1A6) }
+                    catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { null }
+                if (selector != null && selector.size in listOf(1, 2, 4) && selector.all { it == 0.toByte() }) {
+                    _shootingMessage.value = "机身仍在照片档，请拨至视频档再点红色快门"
+                    return@withContext false
+                }
+            }
             val graceForMovie = isLinkedDisplay()
             if (graceForMovie) liveViewManager.beginExpectedStall("movie_recording")
             try {
                 _shootingState.value = ShootingState.VIDEO_PREPARING
 
                 // ① 进入应用模式（同类实现 ChangeApplicationMode(1)；失败不阻断——部分机型不需要）
-                changeApplicationMode(enter = true)
+                if(current()) changeApplicationMode(channel,enter=true)
                 delay(VIDEO_MODE_SETTLE_MS)
 
                 var lvStartedHere = false
-                var attempt = 0
                 while (true) {
-                    val (ok, code) = movieRecordingCommand(start = true)
+                    val (ok, code) = movieRecordingCommand(channel,current,start=true); if(code<0)ambiguous()
                     when {
                         ok -> {
                             _shootingState.value = ShootingState.VIDEO_RECORDING
                             _shootingMessage.value = null
                             Timber.tag(TAG).i(
-                                "Video recording started (lvStartedHere=$lvStartedHere)"
+                                "Video start command accepted (lvStartedHere=$lvStartedHere)"
                             )
                             // 需求 7：应用模式切换后确认监看仍在跑；掉了就重启一次
                             // （标准做法：CaptureComplete 后 restart liveview）
-                            if (graceForMovie) ensureLiveViewAfterModeChange()
+                            // An accepted body command is not a mandate to start a user-stopped monitor.
                             return@withContext true
                         }
                         code == PtpConstants.RESPONSE_NIKON_NOT_LIVE_VIEW && !lvStartedHere -> {
@@ -795,22 +1074,18 @@ class RemoteShootingManager @Inject constructor(
                             _shootingMessage.value = "正在启动监看…"
                             if (!liveViewManager.isRunning() && !liveViewManager.ensureRunning()) {
                                 _shootingState.value = ShootingState.IDLE
-                                _shootingMessage.value = describeMovieRejection(code)
-                                changeApplicationMode(enter = false)
+                                _shootingMessage.value = (usbMovieHint() ?: describeMovieRejection(code)) + " (0x" + code.toString(16) + ")"
+                                if(current()) changeApplicationMode(channel,enter=false)
                                 if (graceForMovie) liveViewManager.endExpectedStall()
                                 return@withContext false
                             }
                             delay(VIDEO_LV_SETTLE_MS)
                             lvStartedHere = true
                         }
-                        BulbPolicy.isBusy(code) && attempt < VIDEO_BUSY_RETRIES -> {
-                            delay(500)
-                            attempt++
-                        }
                         else -> {
                             _shootingState.value = ShootingState.IDLE
-                            _shootingMessage.value = describeMovieRejection(code)
-                            changeApplicationMode(enter = false)
+                            _shootingMessage.value = (usbMovieHint() ?: describeMovieRejection(code)) + " (0x" + code.toString(16) + ")"
+                            if(current()&&code>=0) changeApplicationMode(channel,enter=false)
                             if (graceForMovie) liveViewManager.endExpectedStall()
                             return@withContext false
                         }
@@ -820,10 +1095,9 @@ class RemoteShootingManager @Inject constructor(
                 @Suppress("UNREACHABLE_CODE")
                 error("unreachable")
             } catch (e: Exception) {
-                Timber.tag(TAG).e(e, "Video start failed")
+                ambiguous();Timber.tag(TAG).e(e, "Video start failed")
                 _shootingState.value = ShootingState.IDLE
                 _shootingMessage.value = "录制启动异常：${e.message ?: "未知错误"}"
-                changeApplicationMode(enter = false)
                 if (graceForMovie) liveViewManager.endExpectedStall()
                 false
             }
@@ -849,7 +1123,7 @@ class RemoteShootingManager @Inject constructor(
     private suspend fun ensureLiveViewAfterModeChange() {
         if (liveViewManager.isRunning()) return
         delay(LIVE_VIEW_RESTART_SETTLE_MS)
-        if (liveViewManager.isRunning()) return
+        if (settings.usbIntakeOnly || liveViewManager.isRunning()) return
         val ok = runCatching { liveViewManager.ensureRunning() }.getOrDefault(false)
         Timber.tag(TAG).i("Live view restart after mode change: ok=$ok")
     }
@@ -857,39 +1131,28 @@ class RemoteShootingManager @Inject constructor(
     /**
      * 停止视频录制（Nikon 0x920B EndMovieRec），结束后退出应用模式并恢复拍照链路。
      */
-    suspend fun stopVideoRecording(): Boolean {
+    private suspend fun stopMovie(channel:LvChannel,current:()->Boolean,ambiguous:()->Unit): Boolean {
         if (!isRemoteReady()) {
             _shootingMessage.value = "相机尚未连接"
             return false
         }
         return withContext(Dispatchers.IO) {
             try {
-                var attempt = 0
                 while (true) {
-                    val (ok, code) = movieRecordingCommand(start = false)
+                    val (ok, code) = movieRecordingCommand(channel,current,start=false); if(code<0)ambiguous()
                     when {
                         ok -> {
                             _shootingState.value = ShootingState.IDLE
                             // 退出应用模式（同类实现 ChangeApplicationMode(0)）
-                            changeApplicationMode(enter = false)
+                            if(current()) changeApplicationMode(channel,enter=false)
                             // 需求 7：停止录像 → 退出"期望停流"并确认监看恢复
                             // （相机恢复推流后画面自动回来，无需用户手动点"开始监看"）
                             liveViewManager.endExpectedStall()
-                            ensureLiveViewAfterModeChange()
-                            Timber.tag(TAG).i("Video recording stopped")
+                            Timber.tag(TAG).i("Video stop command accepted; body write status unavailable")
                             return@withContext true
                         }
-                        BulbPolicy.isBusy(code) && attempt < VIDEO_BUSY_RETRIES -> {
-                            delay(500)
-                            attempt++
-                        }
                         else -> {
-                            // 停止失败也回归空闲，避免 UI 永远停在「录制中」
-                            _shootingState.value = ShootingState.IDLE
-                            _shootingMessage.value = describeMovieRejection(code)
-                            changeApplicationMode(enter = false)
-                            liveViewManager.endExpectedStall()
-                            ensureLiveViewAfterModeChange()
+                            _shootingMessage.value = "未确认停录，请先在机身核对录制状态 (0x" + code.toString(16) + ")"
                             return@withContext false
                         }
                     }
@@ -898,22 +1161,18 @@ class RemoteShootingManager @Inject constructor(
                 @Suppress("UNREACHABLE_CODE")
                 error("unreachable")
             } catch (e: Exception) {
-                Timber.tag(TAG).e(e, "Video stop failed")
-                _shootingState.value = ShootingState.IDLE
-                _shootingMessage.value = "停止录制异常：${e.message ?: "未知错误"}"
-                changeApplicationMode(enter = false)
-                liveViewManager.endExpectedStall()
-                ensureLiveViewAfterModeChange()
+                ambiguous();Timber.tag(TAG).e(e, "Video stop failed")
+                _shootingMessage.value = "未确认停录，请先在机身核对录制状态"
                 false
             }
         }
     }
 
     /** 发 0x9435 ChangeApplicationMode（1=进入应用模式，0=退出）；失败不抛出 */
-    private suspend fun changeApplicationMode(enter: Boolean) {
+    private suspend fun changeApplicationMode(channel:LvChannel,enter: Boolean) {
         val param = if (enter) 1 else 0
         runCatching {
-            val r = ch().command(PtpConstants.OP_NIKON_CHANGE_APPLICATION_MODE, listOf(param))
+            val r = channel.command(PtpConstants.OP_NIKON_CHANGE_APPLICATION_MODE, listOf(param))
             Timber.tag(TAG).d("ChangeApplicationMode($param) response=${Integer.toHexString(r.code)}")
         }.onFailure { e ->
             Timber.tag(TAG).w(e, "ChangeApplicationMode($param) failed")
@@ -932,8 +1191,10 @@ class RemoteShootingManager @Inject constructor(
     }
 
     /** 按当前通道发录像命令，返回 (是否成功, 响应码) */
-    private suspend fun movieRecordingCommand(start: Boolean): Pair<Boolean, Int> {
-        val r = if (start) ch().startMovieRec() else ch().stopMovieRec()
+    private suspend fun movieRecordingCommand(channel:LvChannel,current:()->Boolean,start: Boolean): Pair<Boolean, Int> {
+        if(!current())return false to -1
+        val r = if (start) channel.startMovieRec() else channel.stopMovieRec()
+        if(!current())return false to -1
         return r.isOk to r.code
     }
 
@@ -961,7 +1222,7 @@ class RemoteShootingManager @Inject constructor(
      * PRD 2.2: 剩余存储空间 / 电量显示
      */
     suspend fun refreshCameraStatus() {
-        if (!isRemoteReady()) return
+        if (settings.usbIntakeOnly || !isRemoteReady()) return
         withContext(Dispatchers.IO) {
             try {
                 // 读取电池电量
@@ -985,6 +1246,11 @@ class RemoteShootingManager @Inject constructor(
     fun resetShotCount() {
         _shotCount.value = 0
     }
+
+    // Scope new commands to the mode in which the user requested them. Never gate
+    // stops, releases or rollback of a change already sent to the camera.
+    private fun controlAllowed(epoch: Long): Boolean =
+        !settings.usbIntakeOnly && epoch == settings.usbIntakeEpoch45.value
 
     private fun isRemoteReady(): Boolean {
         return ptpSession.isConnected() || usbPtpManager.isConnected() || apConnection.isConnected()

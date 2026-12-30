@@ -39,7 +39,10 @@ class LvFrameDecoder(
 ) {
 
     /** CONFLATED：永远只留最新一帧，旧帧直接被顶掉，不会积压 */
-    private val pending = Channel<ByteArray>(Channel.CONFLATED)
+    private data class Frame(val bytes:ByteArray,val accepted:Long,val choice:Choice)
+    private val pending = Channel<Frame>(Channel.CONFLATED)
+    internal var onTimedDelivery:((Long)->Unit)?=null
+    internal fun diagnosticDelivered()=delivered.get()
     private var dispatcher: ExecutorCoroutineDispatcher = newDecodeDispatcher()
     private var dispatcherClosed = false
     private var consumer: Job? = null
@@ -57,6 +60,25 @@ class LvFrameDecoder(
     private val submitted = AtomicInteger(0)
     private val delivered = AtomicInteger(0)
 
+    // Capture before work, re-check on the main dispatcher. Even Off → A → Off
+    // cannot publish a pending result from the previous selection.
+    private class Choice(val filter: ((Bitmap) -> Bitmap)?)
+    @Volatile private var current = Choice(null)
+    var transform: ((Bitmap) -> Bitmap)?
+        get() = current.filter
+        set(value) { current = Choice(value) }
+
+    private fun preview(bitmap: Bitmap, choice: Choice): Bitmap {
+        val filter = choice.filter ?: return bitmap
+        val scale = minOf(1f, 720f / maxOf(bitmap.width, bitmap.height))
+        val small = if (scale == 1f) bitmap else Bitmap.createScaledBitmap(bitmap,
+            (bitmap.width * scale).toInt().coerceAtLeast(1), (bitmap.height * scale).toInt().coerceAtLeast(1), true)
+        val result = runCatching { filter(small) }.getOrDefault(small)
+        if (result !== small) small.recycle()
+        if (small !== bitmap) bitmap.recycle()
+        return result
+    }
+
     fun start() {
         if (consumer?.isActive == true) return
         if (dispatcherClosed) {
@@ -66,10 +88,17 @@ class LvFrameDecoder(
         consumer = scope.launch(dispatcher) {
             for (data in pending) {
                 if (!isActive) break
-                val bitmap = runCatching { decode(data) }.getOrNull() ?: continue
+                val choice = data.choice
+                if (choice !== current) continue
+                val bitmap = runCatching { decode(data.bytes)?.let { preview(it, choice) } }.getOrNull() ?: continue
                 // 上屏必须回主线程：ImageView 只能在 Main 上被触碰
                 withContext(Dispatchers.Main.immediate) {
+                    if (choice !== current) {
+                        bitmap.recycle()
+                        return@withContext
+                    }
                     delivered.incrementAndGet()
+                    if(data.accepted!=0L)onTimedDelivery?.invoke(data.accepted)
                     onFrame(bitmap)
                 }
             }
@@ -83,9 +112,10 @@ class LvFrameDecoder(
     }
 
     /** 提交一帧。旧帧若还没开始解码会被这一帧顶掉（这是刻意的，见类注释第 2 条）。 */
-    fun submit(data: ByteArray) {
+    fun submit(data: ByteArray) { enqueue(data,0L) }
+    internal fun enqueue(data:ByteArray,stamp:Long){
         submitted.incrementAndGet()
-        pending.trySend(data)
+        pending.trySend(Frame(data,stamp,current))
     }
 
     /** 停止消费（页面视图销毁时调用），释放解码线程 */

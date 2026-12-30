@@ -172,15 +172,17 @@ internal class ApLvChannel(
      * 部分机身把第一参数按存储 ID 解释（-1 被拒时回退 0x100E InitiateCapture）。
      * 只改 AP 通道，STA/USB 通道保持原样。
      */
-    private suspend fun captureViaMediaFirst(): Boolean {
+    internal suspend fun captureViaMediaFirst(current: () -> Boolean = { true }): Boolean {
+        if (!current()) return false
         val media = PtpConstants.OP_NIKON_INITIATE_CAPTURE_REC_IN_MEDIA
         val r1 = command(media, listOf(-1, 0))
         if (r1.isOk) return true
         if (r1.code == PtpConstants.RESPONSE_PARAMETER_NOT_SUPPORTED) {
+            if (!current()) return false
             val r2 = command(media, listOf(-1))
             if (r2.isOk) return true
         }
-        return command(PtpConstants.OP_INITIATE_CAPTURE, listOf(0, 0)).isOk
+        return current() && command(PtpConstants.OP_INITIATE_CAPTURE, listOf(0, 0)).isOk
     }
 
     override suspend fun afDriveCancel(): Boolean =

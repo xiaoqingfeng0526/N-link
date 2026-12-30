@@ -16,7 +16,6 @@ import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
 import com.nikonlink.app.R
 import com.nikonlink.app.shared.ui.glass.NlGlass
-import com.nikonlink.app.shared.ui.pressEffect
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 
@@ -76,7 +75,7 @@ internal class TransferQueueSheet(
             }
         )
 
-        val adapter = QueueAdapter { handle -> viewModel.removeTransfer(handle) }
+        val adapter = QueueAdapter(viewModel::removeTransfer)
         val list = RecyclerView(context).apply {
             layoutManager = LinearLayoutManager(context)
             this.adapter = adapter
@@ -100,7 +99,11 @@ internal class TransferQueueSheet(
         val rowH = dp(52)
 
         val job = owner.lifecycleScope.launch {
-            combine(viewModel.queue, viewModel.transferState) { q, s -> q to s }.collect { (q, state) ->
+            var previousQueue: List<TransferTask>? = null
+            combine(viewModel.queue, viewModel.transferState, viewModel.transferSpeedBps, viewModel.batchAverageBps) {
+                q, s, speed, average -> Triple(q, s, speed to average)
+            }.collect { (q, state, rates) ->
+                val (speed, average) = rates
                 val s = TransferQueueSummary.of(q)
                 val paused = state is TransferState.Paused
                 summary.text = when {
@@ -110,6 +113,21 @@ internal class TransferQueueSheet(
                         if (s.failed > 0) append(" · 失败 ${s.failed}")
                         if (s.active > 0) append(" · 剩余 ${s.active}")
                         if (paused) append(" · 已暂停")
+                        if (state is TransferState.Downloading) {
+                            val rate = android.text.format.Formatter.formatFileSize(context, speed)
+                            val phase = if (state.processing) "处理中" else "传输中"
+                            append("\n$phase · ${state.file.fileName}  ·  $rate/s")
+                            if (average > 0) {
+                                append("\n批次平均 ${android.text.format.Formatter.formatFileSize(context, average)}/s")
+                                val left = q.filter { it.status == TransferTaskStatus.PENDING }.sumOf { it.file.size } +
+                                    (state.total - state.received).coerceAtLeast(0) - state.stagedBytes
+                                if (left > 0) append(" · 传输约 ${(left + average - 1) / average} 秒")
+                            }
+                            if (state.total > 0L) {
+                                val percent = (100.0 * state.received / state.total).toInt().coerceIn(0, 100)
+                                append("  ·  $percent%")
+                            }
+                        }
                     }
                 }
                 btnPause.text = if (paused) "继续" else "暂停"
@@ -121,7 +139,16 @@ internal class TransferQueueSheet(
                 setEnabled(btnRetry, s.failed > 0)
                 setEnabled(btnClear, s.finished > 0)
                 setEnabled(btnCancel, q.isNotEmpty())
-                adapter.submitList(q)
+                if (previousQueue === q) return@collect
+                previousQueue = q
+                adapter.submitList(q.sortedBy {
+                    when (it.status) {
+                        TransferTaskStatus.DOWNLOADING -> 0
+                        TransferTaskStatus.PENDING -> 1
+                        TransferTaskStatus.FAILED -> 2
+                        else -> 3
+                    }
+                })
                 list.layoutParams = (list.layoutParams as LinearLayout.LayoutParams).apply {
                     height = (q.size * rowH).coerceAtMost(maxListH)
                 }
@@ -143,7 +170,7 @@ internal class TransferQueueSheet(
         TextView(context).apply {
             text = label
             gravity = Gravity.CENTER
-            minHeight = dp(36)
+            minHeight = dp(48)
             setBackgroundResource(R.drawable.bg_chip)
             setPadding(dp(14), dp(8), dp(14), dp(8))
             setTextColor(context.getColor(R.color.text_primary))
@@ -151,12 +178,11 @@ internal class TransferQueueSheet(
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { marginEnd = dp(8) }
-            pressEffect()
             onClick?.let { cb -> setOnClickListener { cb() } }
         }
 
     private inner class QueueAdapter(
-        private val onRemove: (Int) -> Unit
+        private val onRemove: (TransferTask) -> Unit
     ) : ListAdapter<TransferTask, QueueAdapter.Holder>(DIFF) {
 
         inner class Holder(
@@ -196,6 +222,7 @@ internal class TransferQueueSheet(
                 gravity = Gravity.CENTER
                 minWidth = dp(48)
                 minHeight = dp(48)
+                setBackgroundResource(R.drawable.bg_chip)
                 setTextSize(TypedValue.COMPLEX_UNIT_PX, captionPx())
                 setTextColor(context.getColor(R.color.text_secondary))
                 contentDescription = "从队列移除"
@@ -209,7 +236,7 @@ internal class TransferQueueSheet(
             val task = getItem(position)
             holder.name.text = task.file.fileName
             holder.status.text = when (task.status) {
-                TransferTaskStatus.PENDING -> "排队中"
+                TransferTaskStatus.PENDING -> "待下载"
                 TransferTaskStatus.DOWNLOADING -> "下载中"
                 TransferTaskStatus.COMPLETED -> "已完成"
                 TransferTaskStatus.FAILED -> "失败" + (task.failReason?.let { "：$it" } ?: "")
@@ -224,13 +251,13 @@ internal class TransferQueueSheet(
                 task.status == TransferTaskStatus.FAILED ||
                 task.status == TransferTaskStatus.CANCELLED
             holder.remove.visibility = if (removable) View.VISIBLE else View.INVISIBLE
-            holder.remove.setOnClickListener { onRemove(task.file.handle) }
+            holder.remove.setOnClickListener { onRemove(task) }
         }
     }
 
     private companion object {
         val DIFF = object : DiffUtil.ItemCallback<TransferTask>() {
-            override fun areItemsTheSame(a: TransferTask, b: TransferTask) = a.file.handle == b.file.handle
+            override fun areItemsTheSame(a: TransferTask, b: TransferTask) = a.sameRow191(b)
             override fun areContentsTheSame(a: TransferTask, b: TransferTask) =
                 a.status == b.status && a.failReason == b.failReason && a.file.fileName == b.file.fileName
         }

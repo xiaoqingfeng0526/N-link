@@ -284,6 +284,7 @@ class UsbPtpLink private constructor(
             if (chosen == null) {
                 for (i in 0 until device.interfaceCount) {
                     val intf = device.getInterface(i)
+                    if (intf.excludedFromPtp93()) continue
                     val hasBulkIn = (0 until intf.endpointCount).any {
                         intf.getEndpoint(it).type == UsbConstants.USB_ENDPOINT_XFER_BULK &&
                             intf.getEndpoint(it).direction == UsbConstants.USB_DIR_IN

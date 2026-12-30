@@ -26,6 +26,7 @@ class UsbPtpTransactionTest {
     private val writes = mutableListOf<ByteArray>()
     private val reads = ArrayDeque<ByteArray>()
     private var readCount = 0
+    private val requested = mutableListOf<Int>()
     private val manager: UsbPtpManager
 
     init {
@@ -51,6 +52,7 @@ class UsbPtpTransactionTest {
         }
         every { connection.bulkTransfer(input, any(), any(), any()) } answers {
             readCount++
+            requested.add(thirdArg<Int>())
             if (reads.isEmpty()) -1 else {
                 val bytes = reads.removeFirst()
                 bytes.copyInto(secondArg())
@@ -151,6 +153,127 @@ class UsbPtpTransactionTest {
         reads.add(data.copyOfRange(5, 30))
         reads.add(data.copyOfRange(30, data.size) + container(3, PtpConstants.RESPONSE_OK, 1))
         assertArrayEquals(payload, manager.sendCommandWithData(PtpConstants.OP_GET_OBJECT))
+    }
+
+    @Test fun partialStreamWidensOnlyKnownSpansAndPreservesJoinedResponse() = runBlocking {
+        manager.setKeepAlivePaused(true)
+        val partial = PtpConstants.OP_GET_PARTIAL_OBJECT
+        val payload = ByteArray(148_000) { (it * 13 + 99).toByte() }
+        val data = container(2, partial, 1, payload)
+        reads.add(data.copyOfRange(0, 16_384))
+        reads.add(data.copyOfRange(16_384, 81_920))
+        reads.add(data.copyOfRange(81_920, 147_456))
+        reads.add(data.copyOfRange(147_456, data.size) + container(3, PtpConstants.RESPONSE_OK, 1))
+        val sink = ByteArrayOutputStream()
+        assertNotNull(manager.sendCommandWithData(partial, listOf(11, 0, payload.size), sink = sink))
+        assertEquals(listOf(16_384, 65_536, 65_536, 16_384), requested)
+        assertArrayEquals(payload, sink.toByteArray())
+        val report = manager.frameBudget.drain().toMap()
+        assertEquals(4, report["bulk_reads"])
+        assertEquals(payload.size.toLong(), report["chunk_bytes"])
+        assertEquals(1, report["chunks"])
+        assertTrue((report["chunk_first_p95_ms"] as Long) >= 0)
+    }
+
+    @Test fun shortBulkRepliesRemainValidWhenWiderReadsAreRequested() = runBlocking {
+        val op = PtpConstants.OP_GET_PARTIAL_OBJECT
+        val payload = ByteArray(98_304) { it.toByte() }
+        val data = container(2, op, 1, payload)
+        var at = 0
+        while (at < data.size) {
+            val end = minOf(at + 8192, data.size)
+            reads.add(data.copyOfRange(at, end))
+            at = end
+        }
+        reads.add(container(3, PtpConstants.RESPONSE_OK, 1))
+        val sink = ByteArrayOutputStream()
+        assertNotNull(manager.sendCommandWithData(op, listOf(11, 0, payload.size), sink = sink))
+        assertTrue(65_536 in requested)
+        assertArrayEquals(payload, sink.toByteArray())
+    }
+
+    @Test fun locationLosesAdmissionWhileQueuedWithoutWritingOrConsumingTxId() = runBlocking {
+        setField("_usbState", kotlinx.coroutines.flow.MutableStateFlow(UsbConnectionState.CONNECTED))
+        var checks = 0
+        val code = manager.sendCommandDataOut(PtpConstants.OP_NIKON_UPDATE_LOCATION,
+            emptyList(), ByteArray(41), manager.sessionGeneration) { ++checks == 1 }
+        assertEquals(2, checks)
+        assertEquals(UsbPtpManager.NOT_SUBMITTED, code)
+        assertTrue(writes.isEmpty())
+        assertEquals(0, readCount)
+        reads.add(container(3, PtpConstants.RESPONSE_OK, 1))
+        assertTrue(manager.sendCommand(PtpConstants.OP_NIKON_DEVICE_READY)!!.isOk)
+        assertEquals(1, UsbPtpProtocol.parseContainerHeader(writes.single())!!.transactionId)
+    }
+
+    @Test fun locationCannotUsePreviewOrAnEarlierSessionAndCanClearWhenIdle() = runBlocking {
+        setField("_usbState", kotlinx.coroutines.flow.MutableStateFlow(UsbConnectionState.CONNECTED))
+        val op = PtpConstants.OP_NIKON_UPDATE_LOCATION
+        val packet = ByteArray(41)
+        manager.setKeepAlivePaused(true)
+        assertEquals(UsbPtpManager.NOT_SUBMITTED, manager.sendCommandDataOut(op, emptyList(), packet))
+        manager.setKeepAlivePaused(false)
+        assertEquals(UsbPtpManager.NOT_SUBMITTED, manager.sendCommandDataOut(op, emptyList(), packet, -1))
+        assertTrue(writes.isEmpty())
+        reads.add(container(3, PtpConstants.RESPONSE_OK, 1))
+        assertEquals(PtpConstants.RESPONSE_OK, manager.sendCommandDataOut(op, emptyList(), packet))
+        assertEquals(2, writes.size)
+        assertArrayEquals(packet, writes.last().drop(12).toByteArray())
+    }
+
+    @Test fun cancelAlbumBetweenDataAndResponseDoesNotPoisonNextLiveFrame() = runBlocking {
+        // 2296/2297: a tab change while GetObjectInfo was already on the bus.
+        var tx = 0
+        for (op in listOf(0x1008, 0x1007, 0x100a, 0x90c4, 0x9805, 0x1005)) {
+            val payload = ByteArray(40) { 7 }
+            val objectData = container(2, op, ++tx, payload)
+            reads.add(objectData.copyOfRange(0, 23))
+            reads.add(objectData.copyOfRange(23, objectData.size))
+            reads.add(container(3, 0x2001, tx))
+            val frame = byteArrayOf(23, 24, 25)
+            reads.add(container(2, 0x9203, ++tx, frame) + container(3, 0x2001, tx))
+            val page = launch {
+                val caller = currentCoroutineContext()
+                manager.sendCommandWithData(op, onProgress = { _, _ -> caller.cancel() })
+            }
+            page.join()
+            assertTrue(page.isCancelled)
+            assertArrayEquals(frame, manager.getLiveViewImage())
+            assertTrue(reads.isEmpty())
+            assertEquals(tx, writes.size)
+        }
+    }
+
+    @Test fun readinessProbeIsNotBuriedBehindPropertyTimeoutsAfterAFailedFrame() = runBlocking {
+        manager.setKeepAlivePaused(true)
+        assertNull(manager.getLiveViewImage())
+        repeat(2) { assertNull(manager.getDevicePropValue(0x500f)) }
+        assertEquals(1, writes.size)
+        reads.add(container(3, PtpConstants.RESPONSE_DEVICE_BUSY, 2))
+        assertTrue(manager.probeLinkAlive())
+        reads.add(container(2, 0x1015, 3, byteArrayOf(7)) + container(3, 0x2001, 3))
+        assertArrayEquals(byteArrayOf(7), manager.getDevicePropValue(0x500f))
+        assertEquals(3, writes.size)
+    }
+
+    @Test fun cancelledOrOlderCatalogWorkCannotSendToNewSession() = runBlocking {
+        val lock = UsbPtpManager::class.java.getDeclaredField("commandMutex")
+            .apply { isAccessible = true }.get(manager) as kotlinx.coroutines.sync.Mutex
+        lock.lock()
+        val old = launch(kotlinx.coroutines.Dispatchers.IO, start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            assertNull(manager.getObjectInfo(1))
+        }
+        val cancelled = launch(kotlinx.coroutines.Dispatchers.IO, start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            manager.getObjectInfo(2)
+        }
+        cancelled.cancel()
+        setField("connectionGeneration", manager.sessionGeneration + 1)
+        lock.unlock()
+        old.join()
+        cancelled.join()
+        assertTrue(writes.isEmpty())
+        reads.add(container(2, 0x9203, 1, byteArrayOf(10)) + container(3, 0x2001, 1))
+        assertArrayEquals(byteArrayOf(10), manager.getLiveViewImage())
     }
 
     private fun setField(name: String, value: Any) {

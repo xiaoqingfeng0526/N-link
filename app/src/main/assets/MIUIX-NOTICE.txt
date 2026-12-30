@@ -1,0 +1,8 @@
+Miuix, Copyright 2025, miuix-kotlin-multiplatform contributors
+https://github.com/compose-miuix-ui/miuix
+top.yukonga.miuix.kmp:miuix-android:0.4.6
+Compose Multiplatform resources, JetBrains s.r.o. and contributors
+https://github.com/JetBrains/compose-multiplatform
+org.jetbrains.compose.components:components-resources-android:1.8.1
+Both Android libraries are distributed unmodified under Apache License 2.0 (MIUIX-LICENSE.txt).
+N-Link supplies its own theme, gesture targets and Android haptics.

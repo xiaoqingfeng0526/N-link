@@ -20,7 +20,8 @@ class RawJpegPairingTest {
         size = 1000L + handle,
         formatCode = 0,
         storageId = 1,
-        format = format
+        format = format,
+        captureTimeMillis=123456L
     )
 
     private fun nef(handle: Int, name: String = "DSC_0001.NEF") = file(handle, name, CameraFileFormat.RAW)
@@ -29,6 +30,22 @@ class RawJpegPairingTest {
 
     private fun byHandle(files: List<CameraFile>): (Int) -> CameraFile? =
         { handle -> files.firstOrNull { it.handle == handle } }
+
+    @Test
+    fun differentCardOrDifferentTimeCannotConsumeAnOriginal() {
+        val a=nef(17)
+        val late=jpg(34).copy(storageId=2,captureTimeMillis=183456L)
+        assertTrue(RawJpegPairing.plan(listOf(a,late)).isEmpty)
+        assertTrue(RawJpegPairing.plan(listOf(late,a)).isEmpty)
+        assertTrue(RawJpegPairing.plan(listOf(a,late.copy(captureTimeMillis=a.captureTimeMillis))).isEmpty)
+        assertTrue(RawJpegPairing.plan(listOf(a.copy(captureTimeMillis=null),jpg(34))).isEmpty)
+        assertTrue(RawJpegPairing.plan(listOf(a,jpg(34).copy(captureTimeMillis=123457L))).isEmpty)
+        assertEquals(34,RawJpegPairing.plan(listOf(a,late),
+            mapOf(17 to "trusted-event",34 to "trusted-event")).jpegOfRaw[17])
+        assertTrue(RawJpegPairing.plan(listOf(a,jpg(34)),
+            mapOf(17 to "event-a",34 to "event-b")).isEmpty)
+        assertEquals(setOf(17,34),AutoOutput.plan(listOf(a,late),AutoOutput.Mode.JPEG,null).keys)
+    }
 
     @Test
     fun `同名 NEF 与 JPG 合成一条，藏起的只有那张 JPG`() {
