@@ -98,7 +98,7 @@ internal fun AesLookControls(photo:StudioPhoto,store:FinishStore,recipe:FinishRe
         else -> "正在校验色表"
     })
     Text("LUTFormer 通用版 · FiveK Expert C")
-    Text("内置模型，每张照片独立生成全局色表。")
+    Text("每张照片在本机独立生成全局色表。")
     if(aes!=null&&!aes.isFormer&&aes.active)Text(AesLook.RETIRED)
     Row(Modifier.horizontalScroll(rememberScrollState())){
         TextButton({if(static?.active==true)confirm=true else analyze()},enabled=model==true&&!busy){

@@ -78,7 +78,12 @@ class MaskModelsActivity : ComponentActivity() {
                 verticalArrangement=Arrangement.spacedBy(12.dp)){
                 item("explain"){
                     Column(verticalArrangement=Arrangement.spacedBy(6.dp)){
-                        Text("模型已内置，初次使用会在本机准备。照片和推理均留在设备上。")
+                        if(DirectModels283.enabled) {
+                            Text("直连版从上游获取模型，照片和推理均留在设备上。")
+                            Button({ DirectSetup283.show(this@MaskModelsActivity) },enabled=running==null) {
+                                Text("下载或检查全部模型")
+                            }
+                        } else Text("模型已内置，初次使用会在本机准备。照片和推理均留在设备上。")
                         if(requested!=null)Text("请为编辑器安装或启用「${requested.label}」，然后返回重试。")
                         if(status.isNotBlank())Text(status,Modifier.testTag("mask_model_feedback"),color=MaterialTheme.colorScheme.primary)
                         running?.let{part->
@@ -108,8 +113,8 @@ class MaskModelsActivity : ComponentActivity() {
                                 val s=states[part]
                                 Text("${part.label} · ${size(part.bytes)} · "+when(s){
                                     ModelState.INSTALLED->"已安装"
-                                    ModelState.BUILT_IN->"内置，已校验"
-                                    ModelState.DISABLED->"已停用（APK 内置副本未删除）"
+                                    ModelState.BUILT_IN->"本机，已校验"
+                                    ModelState.DISABLED->"已停用（本机副本未删除）"
                                     ModelState.CORRUPT->"完整性校验失败"
                                     ModelState.MISSING->"未安装"
                                     null->"检查中"
@@ -124,8 +129,8 @@ class MaskModelsActivity : ComponentActivity() {
                                         Text(if(installed)"离线更新" else "离线导入")
                                     }
                                     if(part!=MaskModel.SUBJECT && !installed)TextButton({
-                                        operation(part,"已恢复内置模型"){MaskModels.restoreBundled258(app,part)}
-                                    },enabled=!busy){Text("恢复内置")}
+                                        operation(part,"已恢复本机模型"){MaskModels.restoreBundled258(app,part)}
+                                    },enabled=!busy){Text("恢复本机")}
                                     if(part.url!=null && installed)TextButton({
                                         operation(part,"已下载并校验 ${part.label}"){progress->MaskModels.download(app,part,progress)}
                                     },enabled=!busy,modifier=Modifier.testTag("download_${part.name}")){
@@ -144,8 +149,8 @@ class MaskModelsActivity : ComponentActivity() {
                                         Text(if(part==MaskModel.SUBJECT)"删除并停用" else "删除")
                                     }
                                     if(part==MaskModel.SUBJECT&&s==ModelState.DISABLED)TextButton({
-                                        operation(part,"已启用内置主体模型"){MaskModels.restoreBuiltIn(app)}
-                                    },enabled=!busy){Text("启用内置模型")}
+                                        operation(part,"已启用本机主体模型"){MaskModels.restoreBuiltIn(app)}
+                                    },enabled=!busy){Text("启用本机模型")}
                                 }
                                 Text(when(part){
                                     MaskModel.SUBJECT->"U²-NetP · Apache-2.0 · 发布源：LUMEN RAW / GitHub"
@@ -161,7 +166,7 @@ class MaskModelsActivity : ComponentActivity() {
         }
         confirm?.let{part->
             AlertDialog(onDismissRequest={confirm=null},title={Text("移除 ${part.label}？")},
-                text={Text(if(part==MaskModel.SUBJECT)"已存的蒙版不变，不会自动恢复内置模型。" else "移除本地模型，不删除照片或已经保存的蒙版。")},
+                text={Text(if(part==MaskModel.SUBJECT)"已存的蒙版不变，不会自动恢复本机模型。" else "移除本地模型，不删除照片或已经保存的蒙版。")},
                 confirmButton={TextButton({
                     confirm=null
                     operation(part,"已移除 ${part.label}"){MaskModels.delete(app,part)}

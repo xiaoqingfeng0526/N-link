@@ -159,7 +159,7 @@ fun SettingsScreen(
                     if(active==0) {
                         val context=androidx.compose.ui.platform.LocalContext.current
                         SettingsGroup(title = "照片编辑") {
-                            NLinkListRow(title = "蒙版模型管理",subtitle = "主体、人物、天空和物体",onClick = { MaskModelsActivity.open(context) })
+                            NLinkListRow(title = "AI 模型管理",subtitle = "模型准备、主体、人物、天空和物体",onClick = { MaskModelsActivity.open(context) })
                             NLinkListDivider()
                             NLinkListRow(title="人像与自动调色模型",
                                 subtitle="前往「自动出片」调整人像和自动调色。",

@@ -12,7 +12,7 @@ import java.io.InputStream
 import java.nio.FloatBuffer
 import java.util.concurrent.CancellationException
 
-/** FiveK Expert C only. Load the pinned graph from the APK, without network access or extraction. */
+/** FiveK Expert C only. Read the pinned local graph. Inference never opens a network connection. */
 internal object LutFormer {
     const val SHA="5661192963f19c47e90e14832d44a5a0ccf2f274756f19b2c9680edbefe6c466"
     internal const val ASSET="lutformer/lutformer_five.onnx"
@@ -68,6 +68,7 @@ internal object LutFormer {
     // Older sideloads are a recovery source only. A corrupt old file must not shadow the APK.
     internal fun modelBytes(context:Context):ByteArray {
         try {
+            if(DirectModels283.enabled) return DirectModels283.fiveK(context)
             return context.assets.open(ASSET).use(::verified)
         } catch(_:java.io.IOException) {
             // An incomplete installation can still use an explicitly restored, identical graph.

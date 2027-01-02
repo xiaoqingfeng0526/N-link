@@ -85,7 +85,26 @@ if(htpLab) {
         providers.gradleProperty("nlink12Fresh42051Scope").orNull=="true")
 }
 
-// Source builds need the pinned local model inputs. Never silently ship a partial APK.
+// One tree, two independent distribution policies. Assets must never leak from a full build.
+val directModels = providers.gradleProperty("nlinkDirect").orNull?.toBooleanStrict()
+    ?: !file("src/main/assets/lutformer/lutformer_five.onnx").isFile
+val directAssets = layout.buildDirectory.dir("generated/directModelAssets")
+val stageDirectAssets = tasks.register<Sync>("stageDirectAssets") {
+    from("src/main/assets") { exclude("**/*.onnx", "**/*.pth", "**/*.tflite", "**/*.nlmodel") }
+    from("src/direct/assets")
+    into(directAssets)
+    doLast {
+        val rows = destinationDir.resolve("first-run/sources.tsv").readLines().map { it.split('\t') }
+        check(rows.size==22 && rows.map{it.first()}.distinct().size==22)
+        for (r in rows) {
+            check(r.size==6 && r.last().startsWith("https://"))
+            if(r[2]!=r[4]) check(destinationDir.resolve("first-run/"+r[0]+".layout.bin").isFile)
+        }
+        for (s in destinationDir.resolve("ai-default/index.tsv").readLines())
+            check(rows.any { listOf(it[0],it[3],it[4])==s.split('\t') })
+        check(destinationDir.walk().none { it.extension.lowercase() in setOf("onnx","pth","tflite","nlmodel") })
+    }
+}
 val offlineAi258 = file("src/main/assets/ai-default")
 val checkOfflineAi258 = tasks.register("checkOfflineAi258") {
     inputs.dir(offlineAi258)
@@ -121,16 +140,21 @@ val checkOfflineAi258 = tasks.register("checkOfflineAi258") {
         check(files.size == 19 && files.toSet() == offlineAi258.listFiles()!!.filter { it.extension=="onnx" }.map { it.name }.toSet())
     }
 }
+if (directModels) tasks.matching { it.name=="preBuild" || it.name.contains("lint",ignoreCase=true) }.configureEach {
+    dependsOn(stageDirectAssets)
+}
 tasks.matching { it.name.startsWith("merge") && it.name.endsWith("Assets") }.configureEach {
-    dependsOn(checkOfflineAi258)
+    if (directModels) dependsOn(stageDirectAssets) else dependsOn(checkOfflineAi258)
 }
 
 android {
     namespace = "com.nikonlink.app"
+    if (directModels) sourceSets.getByName("main").assets.setSrcDirs(listOf(directAssets))
     compileSdk = 35
 
     defaultConfig {
         applicationId = "com.nikonlink.app"
+        buildConfigField("boolean","NLINK_DIRECT",directModels.toString())
         manifestPlaceholders["nlinkTestTarget"] = "com.nikonlink.app" +
             (if (providers.gradleProperty("nlink12Fresh42051Scope").orNull=="true") ".p12raw42051" else if (providers.gradleProperty("nlink20EpochScope").orNull=="true") ".p20epochlab" else if (providers.gradleProperty("nlink24TurnScope").orNull=="true") ".p24turnlab"
             else if (providers.gradleProperty("nlink24ManualScope").orNull == "true") ".p24masklab"
@@ -138,7 +162,7 @@ android {
             else if (providers.gradleProperty("nlinkIsolatedPerfLab").orNull == "true") ".p4lab" else ".debug")
         minSdk = 29 // Android 10 - PRD requirement: BLE 5.0 full support
         targetSdk = 35
-        versionCode = 49
+        versionCode = 51
         versionName = "3.5.0"
         buildConfigField("boolean", "NLINK_HTP14", "false")
         buildConfigField("boolean", "NLINK_RGB_HTP190", (!htpLab).toString())
@@ -244,7 +268,8 @@ android {
             buildConfigField("boolean","NLINK_RGB_HTP190",(!htpLab).toString())
             buildConfigField("boolean","NLINK_DAILY_HTP249",daily249.toString())
             isDebuggable = false
-            versionNameSuffix = "-preview.20261213.8"
+            if (directModels) applicationIdSuffix = ".debug.direct"
+            versionNameSuffix = if (directModels) "-preview.20270102.283-direct" else "-preview.20270102.283"
             buildConfigField("boolean", "NLINK_RAW12_NATIVE_DEFAULT", "false")
             buildConfigField("boolean", "NLINK_RAW12_PRODUCT", "false")
             buildConfigField("boolean", "NLINK_GPU_CANDIDATE", "false")

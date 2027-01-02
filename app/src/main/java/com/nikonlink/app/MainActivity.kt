@@ -216,6 +216,7 @@ class MainActivity : AppCompatActivity() {
             if (attached) handleUsbAttachEntry(intent)
         }
         checkPermissionsAndStart()
+        if(!attached) com.nikonlink.app.camera.gallery.studio.finish.DirectSetup283.firstLaunch(this)
     }
 
     override fun onResume() {

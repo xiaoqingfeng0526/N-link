@@ -250,7 +250,7 @@ internal fun PortraitControls(source:String?,store:FinishStore,recipe:FinishReci
         effectChip("body_skin_affine257","新版身体匀肤")
         effectChip("body_skin_unify","身体匀肤 · 实验")
     }
-    if(settingUp)EditorStage47("正在准备内置模型")
+    if(settingUp)EditorStage47("正在准备本机模型")
     else if(checking)EditorStage47("正在校验人像模型")
     else if(installing&&deleteId==null)EditorStage47("正在导入人像模型")
     if(layer!=null && incompatible!=null){
@@ -347,7 +347,7 @@ internal fun PortraitControls(source:String?,store:FinishStore,recipe:FinishReci
                 catch(e:Exception){notice="恢复失败，请检查存储空间"}
                 finally{installing=false}
             }
-        },enabled=ready){Text("恢复内置人像模型")}
+        },enabled=ready){Text("恢复本机人像模型")}
         TextButton({localPicker.launch(arrayOf("*/*"))},enabled=ready){Text("导入人像模型")}
         TextButton(onClick={managing=true},enabled=ready){Text("管理本地人像模型")}
         TextButton(onClick={
@@ -377,7 +377,7 @@ internal fun PortraitControls(source:String?,store:FinishStore,recipe:FinishReci
                     }
                     appendLine((labels[item.id]?:item.id)+" · "+state)
                 }
-                append("保留原配方与旧模型。检测与分割模型已内置。")
+                append("保留原配方与旧模型。检测与分割模型可在本机准备。")
             })},
             dismissButton={TextButton(onClick={report257=null}){Text("关闭")}},
             confirmButton={if(available.isNotEmpty())TextButton(onClick={
@@ -417,7 +417,7 @@ internal fun PortraitControls(source:String?,store:FinishStore,recipe:FinishReci
                 installing=true
                 try {
                     withContext(Dispatchers.IO){PortraitLocalInstall.delete(context,id)}
-                    notice="已删除 "+id+"，可用「恢复内置人像模型」重新启用。"
+                    notice="已删除 "+id+"，可用「恢复本机人像模型」重新启用。"
                     deleteId=null
                 }catch(e:CancellationException){throw e}
                 catch(e:Exception){notice=e.message?:"删除失败";deleteId=null}

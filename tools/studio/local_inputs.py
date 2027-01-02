@@ -23,9 +23,12 @@ def sha(path):
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--from-tree", type=Path, help="Authorized source tree, with app/ at its root")
+    cli.add_argument("--direct", action="store_true", help="Skip offline model weights")
     options = cli.parse_args()
     missing = []
     files = json.loads((HERE / "local-inputs.json").read_text(encoding="utf-8"))
+    if options.direct:
+        files = {k:v for k,v in files.items() if not (k.startswith("app/src/main/assets/") and k.endswith(".onnx"))}
     for name, expected in files.items():
         rel = Path(name)
         if rel.parts[:2] not in (("app", "src"), ("app", "libs")) or ".." in rel.parts:

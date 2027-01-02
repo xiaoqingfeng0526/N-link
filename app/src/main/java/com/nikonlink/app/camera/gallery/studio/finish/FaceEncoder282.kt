@@ -31,7 +31,7 @@ internal object FaceEncoder282 {
 
     private fun open(context: Context): OrtSession {
         val bytes = ByteArray(SIZE)
-        context.assets.open(ASSET).use { stream ->
+        DirectModels283.open(context,ASSET).use { stream ->
             var offset = 0
             while (offset < SIZE) {
                 val n = stream.read(bytes, offset, SIZE - offset)

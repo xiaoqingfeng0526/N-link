@@ -11,7 +11,7 @@ import kotlinx.coroutines.sync.withLock
 import org.nlink.portrait.Body46
 import org.nlink.portrait.OrtOps
 
-/** Ship model data, not a downloader. Stage for file-based engines once per digest. */
+/** Stage verified bundled or downloaded models for file-based engines once per digest. */
 internal object BundledModels258 {
     private val pending = MutableStateFlow(false)
     val preparing = pending.asStateFlow()
@@ -20,6 +20,7 @@ internal object BundledModels258 {
     private const val DIR = "ai-default"
 
     fun start(app:Context) {
+        if (DirectModels283.enabled && !DirectModels283.complete(app)) return
         if (!pending.compareAndSet(false,true)) return
         scope.launch {
             try { install(app) }
@@ -49,6 +50,7 @@ internal object BundledModels258 {
             for (line in rows) {
                 task.ensureActive()
                 val (id,size,hash)=line.split('\t')
+                if(DirectModels283.enabled && !restorePortrait && !DirectModels283.present(c,id))continue
                 try {
                     val mask=MaskModel.entries.firstOrNull { it.id==id }
                     if(mask!=null){
@@ -63,7 +65,7 @@ internal object BundledModels258 {
                     seedOnce(markers,hash,restorePortrait){
                         val dest=File(home,"$id.onnx")
                         if(!dest.exists()){
-                            c.assets.open("$DIR/$id.onnx").use{ stream ->
+                            DirectModels283.open(c,"$DIR/$id.onnx").use{ stream ->
                                 VerifiedModelFile.install(dest,size.toLong(),hash,stream,{task.ensureActive()},{},
                                     commit={activate->
                                         PortraitHost.withModelMutation12{

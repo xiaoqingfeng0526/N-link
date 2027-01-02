@@ -12,7 +12,15 @@
 - 画笔、修复、单图选脸、仅限 JPEG 的塑形或底色等需在目标底片重选。对依赖画幅的调整检查方向和比例。自动语义蒙版传递参数，恢复时在目标原片上生成。缺失的素材或模型不能靠恢复记录重新下载。
 - 人像分析与强度混合分离。当前预览可按已完成分析复用匹配的面部步骤，包括单项归零与恢复。修改目标人物、改变模型版本或缺少所需数据时仍需重新计算。编辑会话中的预览场不会充当原尺寸交付结果。
 
-默认构建为 ARM64，本地完整版包含 22 份 ONNX 文件。智能调色仅保留 LUTFormer 通用版，支持调节总强度或关闭。仍启用旧调色模型的历史配方需手动替换或关闭后再出片。缺文件或校验不符会阻止打包。首次启动另需约 299 MB 空间用于准备文件型模型，无需联网下载。模型版本与兼容性见 [模型核对表](MODEL_VERSIONS.md)。
+### ARM64 直连版和本地完整版
+
+**线上直连版**使用独立包名 `com.nikonlink.app.debug.direct`，与本地 Preview 的相册记录、编辑历史、人物和模型目录分开。首次打开后点「连接并下载」，或稍后进入设置 → 照片编辑 → AI 模型管理。应用从 GitHub、Hugging Face 和 Google MediaPipe 直接下载固定版本的 22 个文件，合计 369,674,666 字节。预留至少 750 MB 用于下载、转换和保存本机恢复副本。失败后重试可跳过已校验的完整文件。未同意下载时仍可使用普通功能，缺模型的效果需要先完成准备。模型在本地运行，不向上游提交照片、特征或配方。请遵守各模型的使用条款，尤其是面部解析的非商业研究限制。下载不授予额外权利。
+
+仓库缺少本地 FiveK ONNX 时默认选择直连构建，已有 FiveK 的本地工作树默认校验全量模型。发行时应始终显式指定构建模式。
+
+直连版使用随 APK 固定的[上游清单](app/src/direct/assets/first-run/sources.tsv)，每行分别是标识、下载长度与摘要、目标长度与摘要、HTTPS 来源。四个布局文件只有空权重图和读取规则。LUTFormer 在设备上从固定 FiveK 文件读取张量，人物、天空执行逐通道量化，身体分割做布局转换。只读取已验证的字节区间，不执行下载的 Python 代码。其余 18 项与原文件一致。
+
+**本地完整版**包含 22 份 ONNX 文件。智能调色仅保留 LUTFormer 通用版，支持调节总强度或关闭。仍启用旧调色模型的历史配方需手动替换或关闭后再出片。缺文件或校验不符会阻止打包。首次启动另需约 299 MB 空间用于准备文件型模型，无需联网下载。模型版本与兼容性见 [模型核对表](MODEL_VERSIONS.md)。
 
 ## 源码构建
 
@@ -33,10 +41,16 @@
 
 ### 安装包选择
 
-默认 Preview 和 Release 仅打包 `arm64-v8a`。Release 固定使用 ARM64。多架构 Preview 只供内部模拟器和兼容性检查，显式传入 `-PnlinkArm64Only=false`。两次 Preview 构建使用同一路径，请分开存放产物。所有版本都包含相同的模型。不同 ABI 的原生功能支持范围仍需分别验证。
+默认 Preview 和 Release 仅打包 `arm64-v8a`。Release 固定使用 ARM64。多架构 Preview 只供内部模拟器和兼容性检查，显式传入 `-PnlinkArm64Only=false`。两次 Preview 构建使用同一路径，请分开存放产物。两种模式的模型功能对应，直连 APK 不含权重。不同 ABI 的原生功能支持范围仍需分别验证。
 
 ```sh
-# 默认包验收
+# 直连版，发布前校验没有权重。其他本地 JNI、AAR 等材料仍需准备。
+python tools/studio/local_inputs.py --direct
+./gradlew -PnlinkDirect=true :app:assemblePreview :app:checkPreviewDuplicateClasses
+python tools/studio/check_models.py app/build/outputs/apk/preview/app-preview.apk --expect-abi arm64-v8a --direct
+
+# 将直连产物单独保存后，再构建本地完整版，不上传此包
+./gradlew -PnlinkDirect=false :app:assemblePreview
 python tools/studio/check_models.py app/build/outputs/apk/preview/app-preview.apk --expect-abi arm64-v8a
 # 内部测试包
 ./gradlew -PnlinkArm64Only=false :app:assemblePreview

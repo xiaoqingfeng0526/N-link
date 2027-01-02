@@ -100,8 +100,8 @@ internal object MaskModels {
         return value
     }
     private fun builtin(c:Context,force:Boolean=false):Boolean {
-        if(!force)packaged?.let{return it}
-        return runCatching{c.assets.open(asset).use{VerifiedModelFile.digest(it)}==MaskModel.SUBJECT.hash}
+        if(!force && (!DirectModels283.enabled || packaged==true))packaged?.let{return it}
+        return runCatching{DirectModels283.open(c,asset).use{VerifiedModelFile.digest(it)}==MaskModel.SUBJECT.hash}
             .getOrDefault(false).also{packaged=it}
     }
     fun state(c:Context,m:MaskModel,force:Boolean=false):ModelState=when{
@@ -115,7 +115,7 @@ internal object MaskModels {
     fun suggestedReady(c:Context,m:MaskModel):Boolean {
         if(disabled(c,m))return false
         val p=path(c,m)
-        if(!p.exists())return m==MaskModel.SUBJECT&&packaged!=false
+        if(!p.exists())return m==MaskModel.SUBJECT && (if(DirectModels283.enabled) DirectModels283.present(c,"subject") else packaged!=false)
         if(!p.isFile||p.length()!=m.bytes)return false
         val last=p.lastModified()
         return synchronized(known){known[p.absolutePath]?.takeIf{it.bytes==m.bytes&&it.time==last}?.valid!=false}
@@ -129,7 +129,7 @@ internal object MaskModels {
     }
     fun packagedSubject(c:Context):ByteArray {
         check(!disabled(c,MaskModel.SUBJECT)&&builtin(c)){ "主体模型不可用" }
-        return c.assets.open(asset).use{it.readBytes()}
+        return DirectModels283.open(c,asset).use{it.readBytes()}
     }
     private fun installLocal(m:MaskModel,dst:File,source:InputStream,checkpoint:()->Unit,progress:(Long)->Unit,
                              commit:((()->Unit)->Unit)){
@@ -197,7 +197,7 @@ internal object MaskModels {
         replace(c,m,progress){use->fromRelease(checkNotNull(m.url),m.bytes,use)}
     suspend fun restoreBundled258(c:Context,m:MaskModel,onlyMissing:Boolean=false){
         require(m!=MaskModel.SUBJECT)
-        replace(c,m,{},onlyMissing=onlyMissing){use-> c.assets.open("ai-default/${m.id}.onnx").use(use) }
+        replace(c,m,{},onlyMissing=onlyMissing){use-> DirectModels283.open(c,"ai-default/${m.id}.onnx").use(use) }
     }
     suspend fun restoreBuiltIn(c:Context)=withContext(Dispatchers.IO){
         mutate.withLock{
