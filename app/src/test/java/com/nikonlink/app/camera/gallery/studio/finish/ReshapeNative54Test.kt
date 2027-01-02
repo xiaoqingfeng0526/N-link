@@ -14,7 +14,7 @@ class ReshapeNative54Test {
     private val gray=texture.copy(algorithm="neutral_gray")
     private val base=ColorLayer(reshape=shape,portrait=texture)
     private val cube=base.copy(source=ColorSource.CUBE,cubePath="film.cube",cubeSha256="d".repeat(64))
-    private val aes=AesLook(AesStyle.FLUX.wireId,.75f,.5f)
+    private val aes=AesLook.former(.75f)
     private fun recipe(c:ColorLayer)=FinishRecipe(color=c,export=output)
 
     @Test fun nativeLayerRequiresItsOwnSourceProviderAndOriginalSize(){

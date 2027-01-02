@@ -121,6 +121,15 @@ internal object LxReplay {
         closed: () -> Boolean, bind: (CodecBytePump?) -> Unit,
         report: (VideoFrameStats, String?) -> Unit
     ) {
+        // Local identity distinguishes rebinds even when the camera repeats all three wire IDs.
+        val bindingId = LxGenerationMeter.nextBinding()
+        m.lxGeneration = null
+        var activeMeter: LxGenerationMeter? = null
+        fun startGeneration(g: Long, mode: LxMode) {
+            val next = LxGenerationMeter(src.binding, g, bindingId, mode, src.live != null)
+            activeMeter = next
+            m.lxGeneration = next
+        }
         val plan = offline?.plan
         val cursor = plan?.cursor()
         val gate = offline?.gate
@@ -175,8 +184,10 @@ internal object LxReplay {
                     src.event("restart-at-idr pts=$pts")
                 }
                 val notify = capabilityForGeneration
+                val meter = checkNotNull(activeMeter)
                 val d = decoder ?: Decoder(src, cap, checkNotNull(fixed ?: target?.surface),
-                    m, closed, reportForGeneration) { current = it; notify(it) }.also { decoder = it }
+                    m, meter, { closed() || (live != null && (!live.valid || live.generation != meter.generation)) },
+                    reportForGeneration) { current = it; notify(it) }.also { decoder = it }
                 return d.submit(au, pts)
             } catch (e: MediaCodec.CodecException) {
                 src.event("decoder-reset " + e.diagnosticInfo)
@@ -196,6 +207,9 @@ internal object LxReplay {
         fun counters() = longArrayOf(checkNotNull(live).bytesReceived, wire.completed,
             wire.truncatedAus, m.offered.get(), m.decoded.get(), m.rendered.get())
         fun finishGeneration() {
+            val done = activeMeter?.finish() ?: return
+            activeMeter = null
+            src.event(done.event())
             if (liveGeneration == 0L) return
             val end = counters()
             val delta = end.indices.map { end[it] - start[it] }
@@ -230,7 +244,7 @@ internal object LxReplay {
             }
             private fun prepare(generation: Long) {
                 // Includes generation changes first encountered on the file lane. Never reset fileOffset.
-                retire()
+                try { retire() } finally { finishGeneration() }
                 offline?.offers?.verifyBoundary()
                 lastSeq = 0L
                 if (offline != null) {
@@ -238,6 +252,7 @@ internal object LxReplay {
                     capabilityForGeneration = {}
                     checkStop()
                     val mode = gate?.verifyBoundary(generation) ?: checkNotNull(cursor).advance(generation)
+                    startGeneration(generation, mode)
                     cap = LxHardware.probe(mode)
                     current = cap
                     // Each Decoder gets a callback closed over this reset parameter. No mutable
@@ -256,7 +271,7 @@ internal object LxReplay {
                         // No LX65 data is required to verify a real input slot. Keep that slot
                         // on this exact codec for the first IDR (or EOS on an empty segment).
                         val notify = capabilityForGeneration
-                        val d = Decoder(src, cap, surface, m, closed, reportForGeneration) {
+                        val d = Decoder(src, cap, surface, m, checkNotNull(activeMeter), closed, reportForGeneration) {
                             current = it
                             notify(it)
                         }
@@ -267,7 +282,7 @@ internal object LxReplay {
                 } else if (live != null) {
                     checkStop()
                     check(live.generation == generation)
-                    finishGeneration()
+                    startGeneration(generation, cap.mode)
                     liveGeneration = generation
                     start = counters()
                     val surface = checkNotNull(fixed)
@@ -277,14 +292,17 @@ internal object LxReplay {
                     capabilityForGeneration = { if (active()) src.report(it) }
                     reportForGeneration = { stats, error -> if (active()) report(stats, error) }
                     val notify = capabilityForGeneration
-                    val d = Decoder(src, cap, surface, m, { !active() }, reportForGeneration) {
+                    val d = Decoder(src, cap, surface, m, checkNotNull(activeMeter), { !active() }, reportForGeneration) {
                         current = it
                         notify(it)
                     }
                     decoder = d
                     d.reserveFirst(live::remaining, ::checkStop)
                     check(active() && surface.isValid)
-                } else src.report(current)
+                } else {
+                    startGeneration(generation, cap.mode)
+                    src.report(current)
+                }
                 src.event("generation=" + generation)
                 ip = LxIp(cap.mode, {}, { g, s, why ->
                     m.rejected.incrementAndGet()
@@ -302,6 +320,8 @@ internal object LxReplay {
             }
             override fun packet(au: LxPacket) {
                 require(au.length <= cap.mode.maxAu) { "AU 超出本代约定容量" }
+                // Include an intact AU even if IP validation, slot capacity or the codec then rejects it.
+                checkNotNull(activeMeter).complete(au)
                 checkNotNull(ip).packet(au)
                 // A single pump read can contain the tail AU and the next generation.
                 // Release already-available output before the parser advances. Never wait for stale frames.
@@ -328,7 +348,7 @@ internal object LxReplay {
                     accountTruncation()
                 }
                 try {
-                    live.receive(wire) {
+                    live.receive(wire, { g -> checkNotNull(activeMeter).acknowledged(g) }) {
                         checkStop()
                         accountLive()
                         drainReady()
@@ -392,7 +412,7 @@ internal object LxReplay {
 
     private class Decoder(
         val src:Lx65Source,val cap:LxAvailability,surface:Surface,
-        val m:VideoMetrics,val closed:()->Boolean,val report:(VideoFrameStats,String?)->Unit, val capacity:(LxAvailability)->Unit
+        val m:VideoMetrics,val meter:LxGenerationMeter,val closed:()->Boolean,val report:(VideoFrameStats,String?)->Unit, val capacity:(LxAvailability)->Unit
     ):AutoCloseable{
         private val d=LxHardware.open(cap,surface)
         private val info=MediaCodec.BufferInfo()
@@ -401,7 +421,7 @@ internal object LxReplay {
         private var origin=0L
         private var smallest=Int.MAX_VALUE
         private var updated=0L
-        private val frames=LxFrameWindow62(m,closed)
+        private val frames=LxFrameWindow62(m,meter,closed)
         val needsRestart get()=frames.needsRestart
         init {
             try{
@@ -410,6 +430,7 @@ internal object LxReplay {
                     if(codec !== d)return@setOnFrameRenderedListener
                     frames.rendered(pts)
                 },Handler(Looper.getMainLooper()))
+                meter.opened()
             }catch(e:Exception){runCatching{d.release()};throw e}
         }
         private val firstSlot = LxFirstSlot()
@@ -418,6 +439,7 @@ internal object LxReplay {
                 val buffer = checkNotNull(d.getInputBuffer(index))
                 buffer.clear()
                 smallest = buffer.remaining()
+                meter.slot(smallest)
                 val observed = cap.observed(smallest)
                 capacity(observed)
                 if (observed.reason != null) throw IOException(observed.reason + " " + smallest)
@@ -440,6 +462,7 @@ internal object LxReplay {
                         val picture=info.size>0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG==0
                         if(picture) {
                             if(!outputKnown){LxHardware.verifyOutput(cap.mode,d.getOutputFormat(slot));outputKnown=true}
+                            meter.decoded()
                             m.decoded.incrementAndGet()
                         }
                         val pts=info.presentationTimeUs
@@ -484,6 +507,7 @@ internal object LxReplay {
             b.clear()
             if(b.remaining()<smallest) {
                 smallest=b.remaining()
+                meter.slot(smallest)
                 val observed=cap.observed(smallest)
                 capacity(observed)
                 if(observed.reason!=null)throw IOException(observed.reason+" "+smallest+" < "+cap.mode.maxAu)
@@ -491,6 +515,7 @@ internal object LxReplay {
             b.put(au.data,0,au.length)
             val now=System.nanoTime()
             d.queueInputBuffer(slot,0,au.length,pts,if(au.key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+            meter.queued(au)
             frames.queued(pts,now)
             m.offered.incrementAndGet()
             src.event("queued g="+au.generation+" seq="+au.seq+" pts="+pts+" n="+au.length)
@@ -522,7 +547,7 @@ internal object LxReplay {
 
 /** One instance per decoder. Only the codec worker mutates pending; a listener
  * may deliver feedback concurrently or after its codec has been retired. */
-internal class LxFrameWindow62(private val m:VideoMetrics,private val closed:()->Boolean) {
+internal class LxFrameWindow62(private val m:VideoMetrics,private val meter:LxGenerationMeter?=null,private val closed:()->Boolean) {
     // Worker owns output order. Publish both maps under the callback lock.
     // Retired tags can still identify stale output but no longer count as live work.
     private val pending=LinkedHashMap<Long,Long>()
@@ -590,7 +615,10 @@ internal class LxFrameWindow62(private val m:VideoMetrics,private val closed:()-
             val advanced=pts>latestRenderedPts
             if(advanced)latestRenderedPts=pts
             publishDepth()
-            if(!closed())m.presented(timestamp,System.nanoTime(),advanced)
+            if(!closed()){
+                meter?.rendered()
+                m.presented(timestamp,System.nanoTime(),advanced)
+            }
         }
     }
     // Do not spend the EOS grace period waiting for holes behind a proved frame.

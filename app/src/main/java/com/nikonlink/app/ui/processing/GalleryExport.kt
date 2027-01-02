@@ -62,15 +62,19 @@ internal fun estimateGalleryPixels(
     }
     val required = if (input.raw) RenderMemory.raw(width,height,snapshot)
         else RenderMemory.legacy(width,height)
-    val stream = required > remainingHeap &&
-        (input.jpeg&&JpegStreaming.eligible(width,height,snapshot,remainingHeap,input.orientation)||
+    // Gallery preflight has no export trace. Include the actual local kernel and
+    // its halo in the budget, even when a large heap could hold a legacy bitmap.
+    val localVariant = if (input.jpeg && com.nikonlink.app.BuildConfig.NLINK_GPU_LOCAL_QUALIFIED &&
+        JpegStreaming.ordinaryLocalRecipe(snapshot)) "F-local-gpu" else null
+    val stream = (required > remainingHeap || (source && input.jpeg && ExportRaster.beyondJpeg(width,height))) &&
+        (input.jpeg&&JpegStreaming.eligible(width,height,snapshot,remainingHeap,input.orientation,localVariant)||
             input.raw&&NikonRaw.rawStreamingSupported(snapshot,remainingHeap))
     val strips = input.jpeg && !JpegStreaming.wholeJpegGuide(width,height,snapshot,input.orientation) &&
         RenderMemory.needsStrips(input.rasterWidth,input.rasterHeight,snapshot,remainingHeap)
     val constrained = source && longest > 2560 && required > remainingHeap && !strips && !stream
     if(source&&input.jpeg&&ExportRaster.beyondJpeg(width,height)){
-        val issue=JpegStreaming.extendedIssue(width,height,snapshot,false)
-            ?:JpegStreaming.restriction(width,height,snapshot)
+        val issue=JpegStreaming.extendedIssue(width,height,snapshot,false,localVariant)
+            ?:JpegStreaming.restriction(width,height,snapshot,localVariant)
             ?:if(!stream)"当前预算不允许超大 JPEG 原尺寸分带" else null
         if(issue!=null)return GalleryPixelEstimate(width,height,true,issue,strict=true)
         val fitted=recipe.photoCrop.size(width,height)
@@ -87,7 +91,7 @@ internal fun estimateGalleryPixels(
     return GalleryPixelEstimate((plan.width * fit).roundToInt().coerceAtLeast(1),
         (plan.height * fit).roundToInt().coerceAtLeast(1), constrained,
         if(constrained&&input.raw)NikonRaw.rawStreamingIssue(snapshot,remainingHeap)
-        else if (constrained && input.jpeg) JpegStreaming.restriction(width,height,snapshot) else null)
+        else if (constrained && input.jpeg) JpegStreaming.restriction(width,height,snapshot,localVariant) else null)
 }
 
 internal fun nefGallerySource(name: String?, providerName: String?, providerType: String?): Boolean =

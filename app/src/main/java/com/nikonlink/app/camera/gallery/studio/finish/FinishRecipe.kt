@@ -19,8 +19,11 @@ data class FinishRecipe(
     val photoCrop: PhotoCrop = PhotoCrop(),
     val photoLocal: PhotoLocal = PhotoLocal(),
     val automaticMasks: List<AutoMaskCommand> = emptyList(),
+    // Random, device-local enrollment generation only. Never a name, embedding or face id.
+    val peopleRevision282: String? = null,
 ) {
-    init { require(automaticMasks.size<=4 && automaticMasks.map{it.parameters.kind}.distinct().size==automaticMasks.size) }
+    init { require(peopleRevision282==null || peopleRevision282.matches(Regex("[a-f0-9]{32}")))
+        require(automaticMasks.size<=4 && automaticMasks.map{it.parameters.kind}.distinct().size==automaticMasks.size) }
     companion object {
         /** 当前引擎版本。反序列化遇到更高的版本要拒绝，不要静默降级。 */
         const val CURRENT_VERSION = 1

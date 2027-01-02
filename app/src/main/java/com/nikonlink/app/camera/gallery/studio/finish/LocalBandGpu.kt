@@ -8,7 +8,7 @@ internal object LocalBandGpu {
     fun reviewExact45Jpeg(context:android.content.Context)=RapidPreviewLab.available(context)&&
         RapidPreviewLab.prefs(context).getBoolean(REVIEW_EXACT_45_JPEG,false)
     fun enabled(context:android.content.Context):Boolean {
-        if(!RapidPreviewLab.available(context))return false
+        if(!RapidPreviewLab.available(context))return com.nikonlink.app.BuildConfig.NLINK_GPU_LOCAL_QUALIFIED
         val p=RapidPreviewLab.prefs(context)
         return if(p.contains(OPT_IN))p.getBoolean(OPT_IN,false)
         else com.nikonlink.app.BuildConfig.NLINK_GPU_LOCAL_QUALIFIED&&!p.getBoolean("rapid_bounded_local",false)

@@ -21,7 +21,7 @@ def verify(path, expected_abis=None):
             raise SystemExit(f"ABI mismatch: expected {sorted(expected_abis)}, got {sorted(abis)}")
         print("Native ABIs:", ", ".join(sorted(abis)))
         entries = [entry for entry in apk.infolist() if entry.filename.endswith(".onnx")]
-        if len(models) != 21 or sorted(e.filename for e in entries) != sorted(models):
+        if len(models) != 22 or sorted(e.filename for e in entries) != sorted(models):
             raise SystemExit("Unexpected model inventory, missing file or duplicate entry")
         for entry in entries:
             h = hashlib.sha256()

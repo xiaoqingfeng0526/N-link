@@ -123,8 +123,10 @@ internal fun SyncFilmDialog(store: FinishStore, film: FilmSession, current: Stri
                 Text("这份历史底色只适用于原照片，同步时将排除底色。")
             if ((scope==RecipeScope.ALL || scope==RecipeScope.COLOR_ONLY) &&
                 (recipe.color.skinGuard?.selectedSource?.isNotEmpty()==true ||
-                    recipe.color.portrait?.steps?.any { it.selectedSource.isNotEmpty() }==true))
+                    recipe.color.portrait?.let { !it.personBound282 && it.steps.any { s -> s.selectedSource.isNotEmpty() } }==true))
                 Text("手选人脸只适用于当前照片。同步后，各张照片将使用自己的主脸。")
+            if ((scope==RecipeScope.ALL || scope==RecipeScope.COLOR_ONLY) && recipe.color.portrait?.personBound282==true)
+                Text("本图按人物匹配的专属美颜不会复制给其他照片。")
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 RecipeScope.entries.forEach { item ->
                     FilterChip(selected = scope == item, onClick = { scope = item }, label = { Text(item.label) })

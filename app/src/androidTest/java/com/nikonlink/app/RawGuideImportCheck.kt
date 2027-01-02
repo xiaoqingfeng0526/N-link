@@ -30,12 +30,12 @@ internal object RawGuideImportCheck {
             val portrait=if(comparison.endsWith("-no-face")) null else
                 PortraitLayer(p.id,p.revision,p.modelPackSha256,.65f,com.nikonlink.portrait.api.Target.MAIN_FACE)
             val color=ColorLayer(source=ColorSource.CUBE,cubePath=cube.absolutePath,portrait=portrait,
-                aes=AesLook("firered_edit_v1p1",.7f,.85f),cubeSha256=cubeSha,
+                aes=AesLook.former(.7f),cubeSha256=cubeSha,
                 adjust=Adjust(basic=BasicAdjust(exposure=.18f,temperature=14f,tint=-9f,shadows=28f,highlights=-38f)),
                 develop=DevelopColor().with(MixerColor.BLUE,DevelopHsl(hue=16f,chroma=27f,light=-8f)))
             FinishRecipe(color=color,export=ExportLayer(sizeMode=if(comparison.startsWith("social")) SizeMode.SOCIAL else SizeMode.SOURCE,jpegQuality=94))
         } else FinishRecipe(color=ColorLayer(
-            aes=AesLook("firered_edit_v1p1",.52f,.7f),
+            aes=AesLook.former(.52f),
             adjust=Adjust(basic=BasicAdjust(exposure=.32f,shadows=19f,highlights=-23f))),
             export=ExportLayer(sizeMode=SizeMode.SOURCE,jpegQuality=94))
         val reference = args.getString("reference")=="1"

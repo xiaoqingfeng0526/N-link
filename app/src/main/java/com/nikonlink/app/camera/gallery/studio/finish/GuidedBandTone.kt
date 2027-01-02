@@ -262,14 +262,6 @@ internal class GuidedBandTone(color:ColorLayer,private val exactFast:Boolean=fal
                     if(aesPrefix)trace?.count("aesGuidePassPixels",w.toLong()*(bottom-top))
                     val returned148=trial147?.bands
                     try{toned=ExportPerf.aesPhase(trace,"Guide"){
-                        val packed=if(nativeBand18!=null&&fusedRawCube!=null)
-                            ExportPerf.measure(trace,"raw18DirectP6ReadAndConvert"){nativeBand18(top,bottom)} else null
-                        val gpu=packed?.let{
-                            ExportPerf.wallAndOwnerCpu(trace,"r04GuideLookCpu"){
-                                baseRuntime?.applyPacked18(beforeColor,it,top,w,h,requireNotNull(fusedRawCube))
-                            }
-                        }
-                        if(gpu==null){
                             val begin195=if(timing195!=null)System.nanoTime()else 0L
                             val b=ExportPerf.measure(trace,"raw12GuideOwnedSourceRead"){read(top,bottom)}
                             timing195?.let{it.readNs+=System.nanoTime()-begin195}
@@ -288,18 +280,6 @@ internal class GuidedBandTone(color:ColorLayer,private val exactFast:Boolean=fal
                                 else before(b,0,top,w,h)
                             }.also { timing195?.let{it.lookNs+=System.nanoTime()-look195} } }
                             finally { offer66=false; if(trial147!=null)baseRuntime?.guide147=null }
-                        }else {
-                            trace?.count("raw18GuideAcceptedNoSourceBitmap",w.toLong()*(bottom-top))
-                            var result:Bitmap?=null
-                            try {
-                                result=ExportPerf.wallAndOwnerCpu(trace,"r04GuideLookCpu"){
-                                    ExportPerf.wallAndOwnerCpu(trace,"raw12PrefixLegacyCpu"){
-                                        ColorPipeline.finishDirectPrefix18(gpu,beforeColor.adjust)
-                                    }
-                                }
-                                result
-                            } finally {if(result!==gpu&&!gpu.isRecycled)gpu.recycle()}
-                        }
                     }}
                     catch(t:Throwable){release();throw t}
                     val picture=requireNotNull(toned)

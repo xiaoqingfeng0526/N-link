@@ -6,7 +6,6 @@
 #include "nlink_live_detail.hpp"
 #include "nlink_live_local.hpp"
 #include "nlink_p3_guide.hpp"
-#include "nlink_aes_live.hpp"
 #include "nlink_portrait109.hpp"
 namespace nlink_live_color {
 using namespace nlink_color;
@@ -14,7 +13,6 @@ struct Session {
     ANativeWindow* window=nullptr;
     Engine egl;
     std::unique_ptr<Color> color;
-    std::unique_ptr<nlink_aes_live::Stage> aes;
     std::unique_ptr<nlink_portrait109::Field> portrait;
     bool leavingPortrait=false, first122=false;
     GLuint original=0, mid=0, displayBuffer=0, tex=0, displayProg=0, vao=0;
@@ -81,7 +79,7 @@ struct Session {
     Session(const Session&)=delete;
     ~Session(){
         if(eglGetCurrentContext()==egl.c&&egl.c!=EGL_NO_CONTEXT){
-            profiler.release();portrait.reset();aes.reset();gpuGuide.reset();local.reset();detail.reset();color.reset(); GLuint buffers[]{original,mid,displayBuffer,raw,rawRgb,rawConfig};
+            profiler.release();portrait.reset();gpuGuide.reset();local.reset();detail.reset();color.reset(); GLuint buffers[]{original,mid,displayBuffer,raw,rawRgb,rawConfig};
             glDeleteBuffers(6,buffers);if(rawProg)glDeleteProgram(rawProg);glDeleteTextures(1,&tex);
             glDeleteVertexArrays(1,&vao);if(displayProg)glDeleteProgram(displayProg);
         }
@@ -234,11 +232,6 @@ void main(){ vec3 q=vec3(uv,1.);vec2 p=vec2(dot(roiX,q),dot(roiY,q));
             leavingPortrait=false;
             changed=true;baseDirty=true;
         }
-        if(aes){
-            const bool changedAes=aes->dirty||changed;
-            image=aes->apply(image,changed);
-            if(changedAes){aes->dirty=false;baseDirty=true;changed=true;}
-        }
         if(hasBase){
             if(baseDirty){
                 if(guideEpoch>=0&&raw){
@@ -341,25 +334,7 @@ Java_com_nikonlink_app_camera_gallery_studio_finish_LiveColorPreview_nativeDraw(
     }
     catch(const std::exception& x){__android_log_print(ANDROID_LOG_WARN,"NLinkLiveGpu","draw: %s",x.what());return JNI_FALSE;}
 }
-extern "C" JNIEXPORT jint JNICALL
-Java_com_nikonlink_app_camera_gallery_studio_finish_LiveColorPreview_nativeAes(JNIEnv* e,jobject,jlong token,
-        jfloatArray params,jintArray validation,jfloat t,jfloat local){
-    try{
-        auto s=reinterpret_cast<nlink_live_color::Session*>(token);
-        nlink_color::check(s,"AES live session");
-        s->color->context();
-        if(t==0.f){if(s->aes)s->aes->adjust(0.f,0.f);return 3;}
-        if(params){
-            if(!s->aes)s->aes=std::make_unique<nlink_aes_live::Stage>(s->w,s->h);
-            s->aes->setModel(e,params,validation);
-        }
-        nlink_color::check(s->aes&&s->aes->mode,"AES live coefficients absent");
-        s->aes->adjust(t,local);
-        return static_cast<jint>(s->aes->mode);
-    }catch(const std::exception& err){
-        __android_log_print(ANDROID_LOG_WARN,"NLinkAes","live native fallback: %s",err.what());return 0;
-    }
-}
+
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_nikonlink_app_camera_gallery_studio_finish_LiveColorPreview_nativeClose(JNIEnv*,jobject,jlong token){

@@ -1,0 +1,10 @@
+OpenCV Zoo SFace (MobileFaceNet, 2021dec, INT8)
+Copyright (C) 2021, Shenzhen Institute of Artificial Intelligence and Robotics for Society, all rights reserved.
+Third party copyrights belong to their respective owners.
+SFace contribution by Yaoyao Zhong, ONNX conversion by Chengrui Wang.
+Model and licensing information from the OpenCV Zoo directory:
+https://github.com/opencv/opencv_zoo/tree/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_recognition_sface
+The original model bytes are unmodified. Apache License 2.0 is included in LICENSE.
+The five-landmark target coordinates follow OpenCV FaceRecognizerSF:
+https://github.com/opencv/opencv/blob/4.x/modules/objdetect/src/face_recognize.cpp
+N-Link provides its own Kotlin resampling and Tensor/ORT path.

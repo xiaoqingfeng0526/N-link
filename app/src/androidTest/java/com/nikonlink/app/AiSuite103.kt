@@ -202,20 +202,20 @@ internal object AiSuite103 {
             task("shape"){it.put("result",AiShape103.run(context,b))}
             task("masks"){it.put("result",AiMasks103.run(context,b))}
             if(mode!="negative"){
-                for(style in AesStyle.entries)task("aes-"+style.wireId){row->
+                task("lutformer-fivek"){row->
                     val trace=ExportPerf.Trace("F")
-                    val look=AesLook(style.wireId,.7f,.85f)
+                    val look=AesLook.former(.7f)
                     val a=ExportPerf.record(trace){
                         val t=now()
-                        val pred=AesStudent.prepare(context,pin,"bench103-$w-$h",look,{}){clone(b)}
+                        val pred=LutFormer.prepare(context,pin,"bench103-$w-$h",{}){clone(b)}
                         row.put("prepareMs",ms(t))
                         val t2=now()
-                        val cached=AesStudent.prepare(context,pin,"bench103-$w-$h",look.copy(strength=.4f),{}){clone(b)}
+                        val cached=LutFormer.prepare(context,pin,"bench103-$w-$h",{}){clone(b)}
                         row.put("reuseMs",ms(t2)).put("same",pred===cached)
                         pred
                     }
                     val t=now()
-                    val out=AesRender.apply(b,a,look,0,0,w,h){}
+                    val out=a.blend(b,look.strength)
                     row.put("oracleMs",ms(t)).put("trace",trace.describe())
                     audit(row,out)
                 }

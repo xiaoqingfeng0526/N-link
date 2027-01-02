@@ -21,7 +21,7 @@ internal object PortraitRoute190 {
         return p.active && p.steps.any{it.active && it.algorithm=="blemish_multihead"}
     }
 
-    // Only AesStudent's process-local precursor key. Never change recipes, export
+    // Only LUTFormer's process-local precursor key. Never change recipes, export
     // receipts, source SHA, model epochs or persistent cache versions.
     fun revision(strict:Boolean)=if(strict)2 else 1
     private const val FAILURE="人像加速失败，照片未发布。请在设置中关闭「自动使用 NPU 加速人像」后重试。"

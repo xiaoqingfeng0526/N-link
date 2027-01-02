@@ -138,6 +138,8 @@ docs/
 /app/src/debug/jniLibs/arm64-v8a/libnlinkskin77.so
 /app/src/main/assets/MISANS-LICENSE.pdf
 /app/src/main/assets/aesdistill/aesdistill_predict.onnx
+/app/src/main/assets/lutformer/lutformer_five.onnx
+/app/src/main/assets/faceid282/face_recognition_sface_2021dec_int8.onnx
 /app/src/main/assets/lumen/grain-seed17031.f32le
 /app/src/main/assets/lumen/subject/u2netp.onnx
 /app/src/main/jniLibs/arm64-v8a/libnlink_adpf.so

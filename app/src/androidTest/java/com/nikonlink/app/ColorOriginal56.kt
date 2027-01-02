@@ -62,7 +62,6 @@ class ColorOriginal56:Instrumentation() {
             }
         }
         val color=ColorLayer(source=ColorSource.CUBE,cubePath=lut.path,cubeSha256=FinishJson.sha256(lut.readBytes()))
-        val names=listOf(AesStyle.FLUX,AesStyle.STEP,AesStyle.HUNYUAN,AesStyle.FIRERED)
         val width=1301;val height=979
         val src=File(dir,"source.jpg")
         val uri=FileProvider.getUriForFile(ctx,ctx.packageName+".fileprovider",src)
@@ -80,7 +79,7 @@ class ColorOriginal56:Instrumentation() {
             }
             src.outputStream().use{check(bitmap.compress(Bitmap.CompressFormat.JPEG,96,it))}
         }finally{bitmap.recycle()}
-        val before=AesStudent.analyses.get()
+        val before=LutFormer.analyses.get()
         var previousSha:String?=null
         var total=0;var errors=0;var sampledWrong=0;var rawErrors=0;var changes=0;var windows=0;var exports=0
         for(o in listOf(1,6,7,5,8,2,3,4)){
@@ -95,7 +94,7 @@ class ColorOriginal56:Instrumentation() {
                 check(runCatching{identity.requireCurrent(uri,old){}}.exceptionOrNull() is IllegalArgumentException)
             }
             previousSha=sha
-            val style=AesLook(names[(o-1)%4].wireId,.83f,.71f)
+            val style=AesLook.former(.83f)
             val r=FinishRecipe(color=color.copy(aes=style),export=ExportLayer(sizeMode=SizeMode.SOURCE,jpegQuality=94))
             // Bypass persistent proxy retention. Use the actual source decoder and actual content SHA.
             val d=io.previewSource(uri,src.name,r).copy(editorSourceSha=sha)
@@ -108,13 +107,13 @@ class ColorOriginal56:Instrumentation() {
                 if(raw!==original)raw.recycle()
                 check(original.width==w&&original.height==h)
                 val rawRgb=original.values()
-                val count0=AesStudent.analyses.get()
+                val count0=LutFormer.analyses.get()
                 val request=ColorOriginal55.Request(uri.toString(),sha,w,h,o,r)
-                val graded=request.resolve({request}){io.liveAes(d,r){}}
-                val count1=AesStudent.analyses.get()
-                val params=checkNotNull(io.liveAes(d,r){})
-                check(count1==count0+1&&AesStudent.analyses.get()==count1)
-                val reference=BaseColorRuntime.use(BaseColorRuntime.Prepared(null,params,{})){
+                val graded=request.resolve({request}){io.liveLut(d,r){}}
+                val count1=LutFormer.analyses.get()
+                val params=checkNotNull(io.liveLut(d,r){})
+                check(count1==count0+1&&LutFormer.analyses.get()==count1)
+                val reference=BaseColorRuntime.use(BaseColorRuntime.Prepared(null,null,{}).also{it.former=params}){
                     ColorPipeline.apply(original,r.color)
                 }
                 val rgb=reference.values()
@@ -132,7 +131,7 @@ class ColorOriginal56:Instrumentation() {
                         check(tile.fullWidth==w&&tile.fullHeight==h&&tile.plan.orientation==o)
                         val rect=tile.plan.uprightHalo
                         val pre=tile.bitmap.values()
-                        val fallback=BaseColorRuntime.use(BaseColorRuntime.Prepared(null,params,{})){
+                        val fallback=BaseColorRuntime.use(BaseColorRuntime.Prepared(null,null,{}).also{it.former=params}){
                             ColorPipeline.apply(tile.bitmap,r.color)
                         }
                         val wrongRgb=fallback.values()
@@ -152,7 +151,7 @@ class ColorOriginal56:Instrumentation() {
                         windows++
                     }
                 }
-                check(AesStudent.analyses.get()==count1)
+                check(LutFormer.analyses.get()==count1)
                 changes+=changed;total+=samples;errors+=localDiff;rawErrors+=rawDiff;sampledWrong+=wrong
                 result.putString("exif"+o,"count="+samples+" rawDiff="+rawDiff+" diff="+localDiff+" wrong="+wrong+" change="+changed+" style="+style.styleId)
                 check(changed>0&&wrong>0)
@@ -178,14 +177,14 @@ class ColorOriginal56:Instrumentation() {
                 }finally{
                     if(out.canonicalPath.startsWith(ctx.cacheDir.canonicalPath+File.separator)&&out.canonicalFile!=src.canonicalFile)check(out.delete())
                 }
-                check(AesStudent.analyses.get()==count1)
+                check(LutFormer.analyses.get()==count1)
                 identity.requireCurrent(uri,sha){}
             }finally{d.bitmap.recycle()}
         }
         result.putInt("windows",windows);result.putInt("pixels",total);result.putInt("changed",changes)
         result.putInt("rawDiff",rawErrors);result.putInt("diff",errors);result.putInt("wrongOrigin",sampledWrong)
-        result.putInt("exports",exports);result.putLong("studentCalls",AesStudent.analyses.get()-before)
-        check(rawErrors==0&&errors==0&&windows==32&&exports==8&&AesStudent.analyses.get()-before==8L)
+        result.putInt("exports",exports);result.putLong("studentCalls",LutFormer.analyses.get()-before)
+        check(rawErrors==0&&errors==0&&windows==32&&exports==8&&LutFormer.analyses.get()-before==8L)
     }
     private fun Bitmap.values()=IntArray(width*height).also{getPixels(it,0,width,0,0,width,height)}
 }

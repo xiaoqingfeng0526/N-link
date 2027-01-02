@@ -90,7 +90,8 @@ val offlineAi258 = file("src/main/assets/ai-default")
 val checkOfflineAi258 = tasks.register("checkOfflineAi258") {
     inputs.dir(offlineAi258)
     val fixed = mapOf(
-        file("src/main/assets/aesdistill/aesdistill_predict.onnx") to "5b056c996358fc05f9be08cda1b5308552a64292d1444aa70dcd9aef105d6c47",
+        file("src/main/assets/faceid282/face_recognition_sface_2021dec_int8.onnx") to "2b0e941e6f16cc048c20aee0c8e31f569118f65d702914540f7bfdc14048d78a",
+        file("src/main/assets/lutformer/lutformer_five.onnx") to "5661192963f19c47e90e14832d44a5a0ccf2f274756f19b2c9680edbefe6c466",
         file("src/main/assets/lumen/subject/u2netp.onnx") to "309c8469258dda742793dce0ebea8e6dd393174f89934733ecc8b14c76f4ddd8"
     )
     inputs.files(fixed.keys)
@@ -145,7 +146,7 @@ android {
         buildConfigField("boolean", "NLINK_GPU_CANDIDATE", "false")
         buildConfigField("boolean", "NLINK_RAW12_PRODUCT", "false")
         buildConfigField("boolean", "NLINK_RAW12_NATIVE_DEFAULT", "false")
-        buildConfigField("boolean", "NLINK_GPU_LOCAL_QUALIFIED", "false")
+        buildConfigField("boolean", "NLINK_GPU_LOCAL_QUALIFIED", "true")
         buildConfigField("boolean", "NLINK_GPU_LIVE_DEFAULT", "true")
         // Reuse the parsed, SHA-checked cube within one eligible JPEG export only.
         buildConfigField("boolean", "NLINK_JPEG_CUBE_ONE_READ", "true")
@@ -249,7 +250,7 @@ android {
             buildConfigField("boolean", "NLINK_GPU_CANDIDATE", "false")
             // initWith(debug) must never inherit any perf-lab properties in a mixed build.
             buildConfigField("boolean", "NLINK_GPU_DEFER_ADMISSION", "false")
-            buildConfigField("boolean", "NLINK_GPU_LOCAL_QUALIFIED", "false")
+            buildConfigField("boolean", "NLINK_GPU_LOCAL_QUALIFIED", "true")
             buildConfigField("boolean", "NLINK_GPU_LIVE_DEFAULT", "true")
             buildConfigField("boolean", "NLINK_JPEG_CUBE_ONE_READ", "true")
             buildConfigField("boolean", "NLINK_11_GPU_OWNER", "false")

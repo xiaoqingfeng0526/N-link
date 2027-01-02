@@ -19,7 +19,7 @@ import java.util.concurrent.CancellationException
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class PlainSpool187Test {
     @get:Rule val temp=TemporaryFolder()
-    private val color=ColorLayer(aes=AesLook("firered_edit_v1p1",.7f,.85f),
+    private val color=ColorLayer(aes=AesLook.former(.7f),
         adjust=Adjust(basic=BasicAdjust(exposure=.18f,temperature=14f,tint=-9f,shadows=28f,highlights=-38f)),
         develop=DevelopColor().with(MixerColor.BLUE,DevelopHsl(hue=16f,chroma=27f,light=-8f)))
     private val recipe=FinishRecipe(color=color,export=ExportLayer(sizeMode=SizeMode.SOURCE))
@@ -50,8 +50,10 @@ class PlainSpool187Test {
         val dir=object:File(temp.root.path){override fun getUsableSpace()=if(mode=="disk")0L else 8L shl 30}
         val c=color.afterRawExposureAndBalance()
         val w=519;val h=141;val rows=48
-        val params=AesCoefficients(FloatArray(99){(it%33)/32f},FloatArray(12){(it-5)*.037f},
-            FloatArray(12*8*16*16){(it%53-27)*.011f})
+        val params=com.nikonlink.app.camera.gallery.export.CubeLut.fromPlanarRgb(17,FloatArray(3*4913){ i->
+            val index=i%4913
+            when(i/4913){0->index%17*.55f;1->index/17%17*1f;else->index/289*.6f}/16f
+        })
         val ticket=if(mode=="legacy")null else RawSpool145(2)
         var reads=0L
         fun src(y:Int,end:Int):Bitmap {
@@ -61,7 +63,7 @@ class PlainSpool187Test {
         val pixels=IntArray(w*h)
         var reading=false
         val callback:()->Unit={ if(reading&&mode=="cancel")throw CancellationException("stop read") }
-        return BaseColorRuntime.use(BaseColorRuntime.Prepared(null,params,callback)){
+        return BaseColorRuntime.use(BaseColorRuntime.Prepared(null,null,callback).also{it.former=params}){
             GuidedBandTone(c,spoolDir=dir.takeIf{ticket!=null},rawSource=true,trial145=ticket).use{tone->
                 val guide=tone.prepare(w,h,rows,callback,::src)
                 if(mode=="bad"){

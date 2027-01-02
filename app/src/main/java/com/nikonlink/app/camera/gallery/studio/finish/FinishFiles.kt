@@ -118,11 +118,19 @@ class FinishFiles(private val context: Context, private val assets: File) {
         return file.name
     }
 
+    // A device-local lookup token or a resolved face assignment is never a portable preset.
+    private fun FinishRecipe.withoutPeople282():FinishRecipe {
+        if(peopleRevision282==null && color.portrait?.personBound282!=true)return this
+        return copy(peopleRevision282=null,color=color.copy(portrait=color.portrait?.takeUnless{it.personBound282}),
+            meta=meta.copy(fingerprint=""))
+    }
+
     fun export(uri: Uri, recipe: FinishRecipe) {
-        val c = recipe.color
-        val portable = recipe.copy(
+        val clean = recipe.withoutPeople282()
+        val c = clean.color
+        val portable = clean.copy(
             color = c.copy(cubePath = c.cubePath?.let { File(it).name }, np3 = c.np3?.copy(path = File(c.np3.path).name)),
-            meta = recipe.meta.copy(fingerprint = FinishJson.fingerprint(recipe)),
+            meta = clean.meta.copy(fingerprint = FinishJson.fingerprint(clean)),
         )
         checkNotNull(context.contentResolver.openOutputStream(uri, "wt")).bufferedWriter().use {
             it.write(FinishJson.toJson(portable).toString(2))
@@ -133,7 +141,7 @@ class FinishFiles(private val context: Context, private val assets: File) {
         resolve(JSONObject(read(uri, 512 shl 10).decodeToString()), current, scope)
 
     internal fun resolve(obj: JSONObject, current: FinishRecipe, scope: RecipeScope): FinishRecipe {
-        val merged = FinishJson.fromJson(obj).applyTo(current, scope)
+        val merged = FinishJson.fromJson(obj).withoutPeople282().applyTo(current, scope)
         merged.layout.frameSpec(merged.marks.exifPlate)
         if (scope == RecipeScope.ALL || scope == RecipeScope.MARKS_ONLY || scope == RecipeScope.STAMP_ONLY) {
             merged.marks.stamp?.let {

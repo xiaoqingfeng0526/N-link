@@ -17,6 +17,8 @@ data class PortraitLayer(
     // Only steps explicitly enabled in the new editor use the projected main face at 0%.
     // Legacy stored selections keep their original native export and fingerprint.
     val projectedMain243:Boolean=false,
+    /** Frozen per-photo amounts aligned with sorted selected IDs. No identity or template is stored here. */
+    val faceStrengths282:List<Float> = emptyList(),
 ) {
     init {
         require(minFacePercent in 0..30){"人脸最小占比必须在 0% 至 30% 之间"}
@@ -33,13 +35,32 @@ data class PortraitLayer(
             if(algorithm==org.nlink.portrait.Body257.ID)require(anchor183!=null){"请重新选择身体匀肤对象"}
             anchor183?.let { SkinFaceAnchor180.verify(it,selectedSource,selected) }
         }else require(selected.isEmpty()&&selectedSource.isEmpty()&&anchor183==null)
+        val people=faceStrengths282.isNotEmpty()
+        if(people){
+            require(target==Target.SELECTED_THIS_IMAGE && anchor183!=null && selected==selected.sorted() &&
+                strength==1f && !nativeTexture && slot(algorithm)<4 &&
+                faceStrengths282.size==selected.size && faceStrengths282.all{it>0f && it<=1f}){
+                "专属美颜必须使用当前照片已确认的人脸与有效的面部强度"
+            }
+        }
         if(additional.isNotEmpty()){
-            require(strength>0f&&additional.size<SLOT_COUNT)
-            var last=slot(algorithm)
+            require(strength>0f&&additional.size<(if(people) MAX_STEPS282 else SLOT_COUNT))
+            var last=this
             var owner=selectedSource
+            val used=if(people)selected.toMutableSet() else null
             for(step in additional){
-                require(!step.combined&&step.active&&slot(step.algorithm)>last){"无效的人像步骤顺序或重复效果"}
-                last=slot(step.algorithm)
+                require(!step.combined&&step.active&&people==step.faceStrengths282.isNotEmpty()){
+                    "请先移除本图专属美颜再调整普通美颜"
+                }
+                val same=slot(step.algorithm)==slot(last.algorithm)
+                require(slot(step.algorithm)>slot(last.algorithm) || (people && same && step.algorithm>last.algorithm)){
+                    "无效的人像步骤顺序或重复效果"
+                }
+                if(used!=null){
+                    if(!same)used.clear()
+                    require(step.selected.all{used.add(it)}){"同一张脸在同一个美颜项目中只能使用一种算法"}
+                }
+                last=step
                 if(step.selectedSource.isNotEmpty()){
                     require(owner.isEmpty()||owner==step.selectedSource){"人脸选择来自不同照片"}
                     owner=step.selectedSource
@@ -65,6 +86,7 @@ data class PortraitLayer(
     internal fun switchNative243():PortraitLayer =
         copy(nativeTexture=!nativeTexture,projectedMain243=!nativeTexture)
 
+    val personBound282:Boolean get()=faceStrengths282.isNotEmpty()
     val active:Boolean get()=strength>0f
     val combined:Boolean get()=additional.isNotEmpty()
     val steps:List<PortraitLayer> get()=if(combined)listOf(copy(additional=emptyList()))+
@@ -72,13 +94,20 @@ data class PortraitLayer(
         else listOf(this)
     fun forOtherPhoto():PortraitLayer?=if(!combined)takeUnless { target==Target.SELECTED_THIS_IMAGE }
         else combine(steps.filterNot{it.target==Target.SELECTED_THIS_IMAGE})
-    fun forAuto():PortraitLayer=mapSteps{
-        if(it.target==Target.SELECTED_THIS_IMAGE)it.copy(target=Target.MAIN_FACE,selectedSource="",selected=emptyList(),anchor183=null)else it
+    // Never promote a matched person's resolved settings to the next image's main face.
+    fun portableAuto282():PortraitLayer?=if(personBound282)null else forAuto()
+    fun forAuto():PortraitLayer{
+        require(!personBound282){"本图专属美颜不可直接应用到其他照片"}
+        return mapSteps{
+            if(it.target==Target.SELECTED_THIS_IMAGE)it.copy(target=Target.MAIN_FACE,selectedSource="",selected=emptyList(),anchor183=null)else it
+        }
     }
     fun atFullStrength():PortraitLayer=mapSteps{it.copy(strength=1f)}
     /** A field now contains only requested face patches. Strength alone is post-analysis.
      * Freeze the ID list so a mutable caller cannot mutate an already cached key. */
-    fun analysisKey():PortraitLayer=mapSteps{it.copy(strength=1f,selected=it.selected.toList())}
+    fun analysisKey():PortraitLayer=mapSteps{
+        it.copy(strength=1f,selected=it.selected.toList(),faceStrengths282=List(it.faceStrengths282.size){1f})
+    }
     /** Both operands are frozen analysis keys. A face-only subset can reuse the
      * exact same neutral fields. Body support depends on the entire selection. */
     internal fun covers256(requested:PortraitLayer):Boolean {
@@ -121,6 +150,7 @@ data class PortraitLayer(
     internal fun selects(a:Algorithm)=algorithm==a.id&&revision==a.revision&&models==a.modelPackSha256
     companion object {
         internal const val SLOT_COUNT=5
+        internal const val MAX_STEPS282=9 // 3 smoothing + 2 unifying + 2 wrinkle + 2 blemish variants
         internal fun slot(id:String)=when(id){
             "textured","neutral_gray","face_textured_smooth"->0
             "face_skin_unify","face_skin_affine187"->1
@@ -129,6 +159,29 @@ data class PortraitLayer(
             "body_skin_unify","body_skin_affine257"->4
             else->throw IllegalArgumentException("不支持的人像效果 $id")
         }
+        /** Collapse N matched presets to one sparse analysis for each algorithm.
+         * Per-photo source and geometry are captured *after* detector reconciliation.
+         * No new person can inherit an old image's local ordinal. */
+        internal fun bindPeople282(sha:String,faces:List<com.nikonlink.portrait.api.Face>,
+                                   byId:Map<Int,PortraitLayer>):PortraitLayer? {
+            if(byId.isEmpty())return null
+            val grouped=linkedMapOf<String,MutableList<Pair<Int,PortraitLayer>>>()
+            for((id,preset) in byId.toSortedMap()){
+                require(!preset.personBound282 && faces.getOrNull(id)?.id==id){"请重新确认本图的美颜对象"}
+                for(step in preset.steps.filter{it.active}){
+                    require(!step.nativeTexture && slot(step.algorithm)<4){"专属美颜只支持标准面部效果"}
+                    grouped.getOrPut(step.algorithm){mutableListOf()}.add(id to step)
+                }
+            }
+            return combine(grouped.values.map{group->
+                val first=group.first().second
+                require(group.all{(_,step)->step.revision==first.revision&&step.models==first.models}){
+                    "人物预设使用了不同版本的同一模型，请重新保存预设"
+                }
+                first.select183(sha,faces,group.map{it.first}).copy(
+                    strength=1f,faceStrengths282=group.map{it.second.strength})
+            })
+        }
         /** Editor operation. Persisted records are validated without this last-write-wins merge. */
         fun combine(steps:List<PortraitLayer>):PortraitLayer? {
             val slots=arrayOfNulls<PortraitLayer>(SLOT_COUNT)
@@ -136,7 +189,10 @@ data class PortraitLayer(
                 require(!step.combined){"请使用展开的人像步骤"}
                 slots[slot(step.algorithm)]=step.takeIf{it.active}
             }
-            val applied=slots.filterNotNull()
+            val applied=if(steps.any{it.personBound282}){
+                require(steps.all{it.personBound282}){"请先移除本图专属美颜再调整普通美颜"}
+                steps.sortedWith(compareBy<PortraitLayer>{slot(it.algorithm)}.thenBy{it.algorithm})
+            }else slots.filterNotNull()
             if(applied.isEmpty())return null
             // Existing sliders may append a new step or replace the only active slot.
             val percent=steps.firstOrNull{it.minFacePercent!=0}?.minFacePercent ?: 0

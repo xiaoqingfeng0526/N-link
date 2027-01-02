@@ -15,9 +15,11 @@ import kotlin.math.max
 internal data class VideoFrameStats(val backend:String,val hardware:Boolean,val source:String,val output:String,
     val bytes:Long,val framesIn:Long,val framesRendered:Long,val rejected:Long,val missing:Long,
     val errors:Long,val maximumGapMs:Double,val p50Ms:Double,val p95Ms:Double,val p99Ms:Double,
-    val decoded:Long=0,val minuteDelayAndGaps:String="",val gpuPreviewFrames:Long=0,val switches:Long=0,val failedLook94:Long?=null)
+    val decoded:Long=0,val minuteDelayAndGaps:String="",val gpuPreviewFrames:Long=0,val switches:Long=0,val failedLook94:Long?=null,
+    val lx:LxGenerationStats?=null)
 internal class VideoMetrics(val source:String,private val drawTick:(()->Unit)?=null) {
     // LX65 retires previews without a render callback. Lifetime totals cannot measure live work.
+    @Volatile var lxGeneration:LxGenerationMeter?=null
     private class LxLoad(val depth:Long,val oldestNs:Long)
     @Volatile private var lxLoad=LxLoad(0,0)
     fun publishLxLoad(depth:Int,oldestNs:Long){
@@ -74,7 +76,7 @@ internal class VideoMetrics(val source:String,private val drawTick:(()->Unit)?=n
         val t=delay.copyOf(minOf(samples,delay.size)).sorted()
         fun q(p:Double)=if(t.isEmpty())0.0 else t[((t.size-1)*p).toInt()]/1e6
         return VideoFrameStats(backend,hardware,source,output,bytes.get(),offered.get(),rendered.get(),
-            rejected.get(),missing.get(),errors.get(),worst/1e6,q(.5),q(.95),q(.99),decoded.get(),minutes.joinToString(";"){it.pack()},effectsDrawn.get(),switched.get(),failedLook94)
+            rejected.get(),missing.get(),errors.get(),worst/1e6,q(.5),q(.95),q(.99),decoded.get(),minutes.joinToString(";"){it.pack()},effectsDrawn.get(),switched.get(),failedLook94,lxGeneration?.snapshot())
     }
 }
 internal data class VideoOutputPolicy(val hdr:Boolean,val forceSdrTransfer:Boolean=true)

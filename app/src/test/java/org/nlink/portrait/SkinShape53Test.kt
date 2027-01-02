@@ -23,7 +23,7 @@ class SkinShape53Test {
     private val sha="c".repeat(64)
     private val shape="R48;$sha;2;-;0,0.23,0.33,0.1;0,70,60,0,0,0,0,0"
     private val right=SkinProtection(1f,SkinProtectionMode.RESTORE,Target.SELECTED_THIS_IMAGE,sha,listOf(1))
-    private val aes=AesLook(AesStyle.FLUX.wireId)
+    private val aes=AesLook.former()
     private val cube=ColorLayer(reshape=shape,skinGuard=right,source=ColorSource.CUBE,
         cubePath="photo.cube",cubeSha256="a".repeat(64))
     private val frame=FrameKey(sha,161,113,6,"optics-off",PortraitHost.ANALYSIS)

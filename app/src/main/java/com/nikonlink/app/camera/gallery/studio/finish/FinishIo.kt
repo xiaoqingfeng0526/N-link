@@ -409,10 +409,10 @@ class FinishIo(private val context: Context) {
         val precursorRevision:Int=1)
 
     internal companion object {
-        internal fun cachedAes139(sha:String,tail:FinishRecipe,look:AesLook):AesCoefficients? {
+        internal fun cachedAes139(sha:String,tail:FinishRecipe,look:AesLook):com.nikonlink.app.camera.gallery.export.CubeLut? {
             val key=AesAnalysisInput(RawDevelopMode.LINEAR,RawAes139.gains(tail.color.adjust.basic),
                 null,0L,tail.photoCrop,true)
-            return AesStudent.cached139(sha,key,look)
+            return if(look.isFormer)LutFormer.cached(sha,key) else null
         }
     }
 
@@ -445,20 +445,25 @@ class FinishIo(private val context: Context) {
             if(source!=null&&still.scope==StaticBaseScope.SOURCE&&PortraitHost.digest(context,source,checkpoint)!=still.sourceDigest)
                 throw BaseColorUnavailable(BaseColorUnavailable.Reason.SOURCE_MISMATCH,"历史色表不属于当前原片版本；票据已暂停。")
         }
-        if(aes!=null) AesStudent.verify(context,aes)
+        if(aes!=null) verifyLook(context,aes)
     }
 
     private val pickup198=Pickup198()
 
-    internal fun liveAes(input:Decoded,r:FinishRecipe,checkpoint:()->Unit):AesCoefficients? {
+    private fun verifyLook(context:android.content.Context,look:AesLook) {
+        look.requireSupported()
+        LutFormer.verify(context)
+    }
+
+    internal fun liveLut(input:Decoded,r:FinishRecipe,checkpoint:()->Unit):com.nikonlink.app.camera.gallery.export.CubeLut? {
         if(r.color.aes?.active!=true)return null
         val u=requireNotNull(input.sourceUri)
-        return prepareBase(u,input.photo.filename,r,input.editorSourceSha,checkpoint)?.prediction
+        return prepareBase(u,input.photo.filename,r,input.editorSourceSha,checkpoint)?.use { it.former }
     }
 
     internal fun analyzeAes(uri:Uri,name:String,r:FinishRecipe,checkpoint:()->Unit) {
         require(r.color.aes?.active==true)
-        prepareBase(uri,name,r,null,checkpoint)
+        prepareBase(uri,name,r,null,checkpoint)?.close()
     }
 
     // A fresh writer belongs to exactly one claimed StudioJob in the overlap drain.
@@ -474,7 +479,7 @@ class FinishIo(private val context: Context) {
         if(!job.automatic || job.destination.isNotBlank() || CaptureVersions11.quick(job.ticket))return skip("route")
         val r=job.value()
         val layer=r.color.portrait?.takeIf { it.active && !it.nativeTexture }?:return skip("layer")
-        if(r.color.aes?.active!=true || r.color.reshape!=null || r.color.skinGuard?.active==true ||
+        if(r.color.aes?.let{it.active&&it.isFormer}!=true || r.color.reshape!=null || r.color.skinGuard?.active==true ||
             r.automaticMasks.isNotEmpty() || !RenderMemory.plain(r) || r.export.ultraHdr ||
             r.export.sizeMode!=SizeMode.SOURCE || File(context.cacheDir,"portrait79-legacy").isFile ||
             File(context.cacheDir,"all-seg25").isFile)return skip("recipe")
@@ -533,7 +538,6 @@ class FinishIo(private val context: Context) {
                             previewOwner24:PreviewLayers?=null,
                             shapeSession52:PortraitHost.Session?=null,
                             shapeSkin53:SkinGrade44?=null,
-                            onSeed199:((Pickup198.Proof)->Unit)?=null,
                             onVerifiedNeutral12:((Int,Int)->Unit)?=null,
                             onHalfStage26:((NikonRaw.Info,Boolean)->Unit)?=null):BaseColorRuntime.Prepared? {
         val still=r.color.staticBase?.takeIf{it.active}
@@ -558,11 +562,11 @@ class FinishIo(private val context: Context) {
             return BaseColorRuntime.Prepared(verified,null,checkpoint).also { it.skin44=skin44 }
         }
         val look=requireNotNull(aes)
-        AesStudent.verify(context,look)
+        verifyLook(context,look)
         require(look.strength in 0f..1f&&look.localStrength in 0f..1f)
         val color=r.color
         val portrait=color.portrait?.takeIf{it.active}
-        // Aes predicts from the same neutral upright, retouched proxy as preview.
+        // LUTFormer predicts from the same neutral upright, retouched proxy as preview.
         // Native smoothing is applied separately on full-resolution source tiles.
         val nativeGuard52=portrait?.nativeTexture==true && (skin44!=null || r.color.reshape!=null) && r.export.sizeMode==SizeMode.SOURCE
         if(!r.photoLocal.optics.neutral||r.photoLocal.repairs.isNotEmpty()||
@@ -598,40 +602,20 @@ class FinishIo(private val context: Context) {
                     File(context.noBackupFilesDir,CaptureSourceJournal11.DIRECTORY)).pinSeed135(file,identity)
             } else null
         pickup198.checkPressure()
-        var offer198:Pickup198.Proof?=null
-        var predicted149=false
-        var loan158:RawJobSnapshot?=null
-        var emptyLoan236=false
         var retained:PortraitTicketField?=null
         val proof143=if(isExport12 && raw)FinishProgress47.current()?.proof143 else null
-        val parameters=try{AesStudent.prepare(context,identity,key,look,studentCheck190){
-            predicted149=true
+        val analysisImage:()->Bitmap={
             proof143?.supplier()
             // One deterministic, upright source analysis view shared by UI and export. No photographic look has been applied.
             val draftRecipe12=FinishRecipe(color=ColorLayer(rawDevelop=color.rawDevelop))
             // A plain captured NEF only. Do not stage, lock a producer or depend on a
-            // diagnostic build. The lookup lives inside the Aes cache-miss callback.
+            // diagnostic build. The lookup lives inside the LUT cache-miss callback.
             val capture135=pinCapture149(draftRecipe12)
             // Only on a prediction miss. A preview can outlive a source URI replacement.
             val stamp139=if(raw && sourceSha!=null && !isExport12 && uri.scheme=="content")
                 editorProxy.revisionToken138(uri) else null
-            // Only the fresh, exact worker may send its own verified neutral
-            // decode to both analysis consumers. Never consume the UI bitmap.
-            val id198=if(onSeed199!=null && previewOwner24!=null && epoch12!=null &&
-                !isExport12 && !reuseExportPortrait && ownedRaw12==null &&
-                raw && sourceSha!=null && uri.scheme=="content" && skin44==null &&
-                draftRecipe12==portraitNeutralRecipe12() &&
-                previewOwner24.canSeed199(uri,nameForDecode,identity,epoch12) &&
-                context.cacheDir.usableSpace >= ((560L + 256L) shl 20))
-                Pickup198.proof(context,uri.toString(),identity,r,epoch12) else null
-            val seed199=id198!=null
-            if(seed199)pickup198.discard()
-            val lease199=if(seed199)EditorRawStage(uri.toString(),identity)else null
-            val d=lease199.use{stage->
-                decode(uri,nameForDecode,draftRecipe12,true,null,checked12,
-                    onHalfStage26=if(isExport12&&ownedRaw12!=null&&portrait!=null)onHalfStage26 else null,
-                    editorStage=stage)
-            }
+            val d=decode(uri,nameForDecode,draftRecipe12,true,null,checked12,
+                onHalfStage26=if(isExport12&&ownedRaw12!=null&&portrait!=null)onHalfStage26 else null)
             var srgb:Bitmap?=null
             var delivered:Bitmap?=null
             var retainedDraft123=false
@@ -642,16 +626,7 @@ class FinishIo(private val context: Context) {
                     throw BaseColorUnavailable(BaseColorUnavailable.Reason.UNSUPPORTED,"智能底色需要已正常解码的 SDR sRGB；HDR 增益图不会被静默丢弃。")
                 // A cache miss opens the JPEG again. Reject a replacement before the
                 // supplier returns pixels and AesPredictionMemo12 stores them under the old SHA.
-                if(seed199){
-                    // Unlike a direct provider FD, this frame is from the very bytes
-                    // hashed against the active editor identity. Keep requireCurrent
-                    // below, after the independent PortraitHost hash and analysis.
-                    val frame=d.rawPreview
-                    if(frame==null || frame.camera!=null || d.sourceUri!=uri || d.editorSourceSha!=identity ||
-                        d.bitmap.isRecycled || frame.width!=d.bitmap.width || frame.height!=d.bitmap.height ||
-                        d.limit!=minOf(1280,maxOf(d.sourceWidth,d.sourceHeight)))
-                        throw EditorRawStage.SourceChanged()
-                }else if(!isExport12&&sourceSha!=null&&uri.scheme=="content"){
+                if(!isExport12&&sourceSha!=null&&uri.scheme=="content"){
                     editorProxy.requireCurrent(uri,sourceSha,checked12)
                     if(stamp139!=null && editorProxy.revisionToken138(uri)!=stamp139)
                         throw EditorRawStage.SourceChanged()
@@ -659,9 +634,8 @@ class FinishIo(private val context: Context) {
                     PortraitHost.digest(context,uri,checked12)!=identity)throw EditorRawStage.SourceChanged()
                 val before=d.rawPreview?.render(rawGains,checked12)?:d.bitmap
                 srgb=before
-                if(seed199 && d.bitmap===before)throw EditorRawStage.SourceChanged()
                 // NikonRaw.read preview returns bitmap=frame.render(BasicAdjust()) and the
-                // immutable RAW preview. Aes 'before' above may use different EV/WB and
+                // immutable RAW preview. the analysis image 'before' above may use different EV/WB and
                 // is explicitly not the portrait input. Do not borrow without identical
                 // develop recipe and live, checksum-attested private source.
                 // Only an already acquired, ticket-owned PublicRaw150 snapshot. Never turn
@@ -687,7 +661,7 @@ class FinishIo(private val context: Context) {
                 if(neutral12!=null)onVerifiedNeutral12?.invoke(d.sourceWidth,d.sourceHeight)
                 checked12()
                 // Editor only: hold neutral fields at the worker, never share previews,
-                // Aes coefficients, close rights or ticket ownership with another worker.
+                // LUT references, close rights or ticket ownership with another worker.
                 val borrowed24=if(shapeSession52!=null){
                     val frame=shapeSession52.frame
                     require(r.color.reshape!=null && !raw && portrait!=null && frame.sourceSha256==identity &&
@@ -695,11 +669,10 @@ class FinishIo(private val context: Context) {
                         frame.originalExifOrientation==d.originalOrientation){"智能底色与塑形使用的照片或方向不同"}
                     shapeSession52
                 }else if(portrait==null||isExport12||reuseExportPortrait||ownedRaw12!=null)null
-                    else previewOwner24?.borrowPortrait24(r,d,nameForDecode,identity,key.modelGeneration,checked12,
-                        if(seed199)d.bitmap else null)
-                if(borrowed24==null && (seed199 || portrait!=null && previewOwner24?.manual202!=null))
+                    else previewOwner24?.borrowPortrait24(r,d,nameForDecode,identity,key.modelGeneration,checked12,null)
+                if(borrowed24==null && portrait!=null && previewOwner24?.manual202!=null)
                     throw EditorRawStage.SourceChanged()
-                // The original neutral belongs exclusively to this decode. Aes renders
+                // The original neutral belongs exclusively to this decode. RAW processing renders
                 // gains to a separate Bitmap. PortraitHost owns and recycles only the
                 // neutral one, and still hashes the actual source before consuming it.
                 val transfer135=capture135!=null && d.sourceUri==uri && d.rawPreview!=null &&
@@ -715,18 +688,6 @@ class FinishIo(private val context: Context) {
                 owned24.use {
                     val session=borrowed24?:owned24
                     checked12()
-                    if(seed199){
-                        // PortraitHost consumed the neutral bitmap and owns its release.
-                        val frame=borrowed24?.frame
-                        if(frame==null || frame.sourceSha256!=identity || frame.width!=d.sourceWidth ||
-                            frame.height!=d.sourceHeight || frame.originalExifOrientation!=d.originalOrientation)
-                            throw EditorRawStage.SourceChanged()
-                        editorProxy.requireCurrent(uri,identity,checked12)
-                        if(stamp139!=null && editorProxy.revisionToken138(uri)!=stamp139)
-                            throw EditorRawStage.SourceChanged()
-                        checked12()
-                        try{Log.i("NLinkNikonRaw","SEED199 worker=1 neutral=1 checked=1")}catch(_:RuntimeException){/* log only */}
-                    }
                     if(owned24!=null)proof143?.seed()
                     if(transfer135){
                         if(!checkNotNull(capture135).matches(session?.frame?.sourceSha256))
@@ -754,13 +715,6 @@ class FinishIo(private val context: Context) {
                         val empty=session.copyNoFaceForTicket(key.modelGeneration,checked12)
                         if(empty!=null){
                             retained=PortraitTicketField(uri.toString(),requireNotNull(portrait),key.modelGeneration,empty)
-                            // The negative ticket still owns an authenticated NEF snapshot.
-                            // Never promote a public provider, journal, hot cache or guided output.
-                            if(publicField156 && publicOwner156?.private225==true && !capture140 &&
-                                !BasicTone.needsGuide(color.adjust.basic) && RawDirect229.enabled(context.cacheDir)){
-                                loan158=ownedRaw12
-                                emptyLoan236=true
-                            }
                             ExportPerf.current()?.count("portraitTicketNoFaceRetained",1)
                         }else if(RenderMemory.remainingHeap()>(64L shl 20)){
                             val sealedRaw=isExport12 && product12 && raw && ownedRaw12!=null &&
@@ -790,13 +744,11 @@ class FinishIo(private val context: Context) {
                             }
                             taken?.let { (value,bytes)->
                                 retained=PortraitTicketField(uri.toString(),layer,key.modelGeneration,value)
-                                if(publicField156)loan158=ownedRaw12
                                 ExportPerf.current()?.count("portraitTicketSparseRetainedBytes",bytes)
                             }
                         }else ExportPerf.current()?.count("miss120Heap",1)
                         if(capture140)retained?.capture140=checkNotNull(capture135)
                     }else if(session!=null && isExport12) ExportPerf.current()?.count("miss120Identity",1)
-                    if(seed199 && session===borrowed24)offer198=id198
                     delivered=posed
                     posed
                 }
@@ -805,52 +757,18 @@ class FinishIo(private val context: Context) {
                 srgb?.takeIf{it!==delivered&&!it.isRecycled}?.recycle()
                 if(srgb==null&&d.bitmap!==delivered&&!d.bitmap.isRecycled)d.bitmap.recycle()
             }
-        }.also{checked12()}}catch(t:Throwable){retained?.close();throw t}
-        offer198?.let { onSeed199?.invoke(it) }
-        return BaseColorRuntime.Prepared(null,parameters,checked12).also{ prep ->
-            prep.portraitField=retained;prep.skin44=skin44
-            val loan=loan158
-            val field=retained
-            // Keep the existing model/source fence through the last band for a private
-            // loan even without an adaptive guide. Public158.begin still declines spooling.
-            if(loan!=null && field!=null && predicted149 &&
-                (RawSpool145.hotEligible149(r,ExportPerf.current()!=null) || publicOwner156?.private225==true))
-                prep.public158=RawSpool145.Public158(uri,identity,color,field,parameters){loan.verifiedDigest(uri)}
-                    .also{if(emptyLoan236)it.privateEmpty236()}
-            // Only a memo hit lacks a seed. Pin the same private journal record before full decode.
-            if(!predicted149 && isExport12 && raw && epoch12!=null && retained==null &&
-                RawSpool145.hotEligible149(r,ExportPerf.current()!=null) && uri.scheme=="file" &&
-                PortraitHost.fits120(8L shl 20,RenderMemory.remainingHeap(),ExportPressure.packetPressure76())){
-                val stamp=pinCapture149(FinishRecipe(color=ColorLayer(rawDevelop=color.rawDevelop)))
-                if(stamp!=null)prep.hot149=RawSpool145.Hot149(uri,stamp,epoch12,color)
-                else if(publicOwner156!=null && ownedRaw12!=null && sourceSha==identity &&
-                    !product12 && !reuseExportPortrait && PortraitHost.reuse120()==PortraitHost.Reuse120.WARN &&
-                    RawSpool145.idle187(ExportPressure.packetPressure76(),RenderMemory.remainingHeap())){
-                    // Only this job's immutable private copy, never the live provider or a cached portrait.
-                    val proof=RawSpool145.PublicHot195(identity,parameters,r){ownedRaw12.verifiedDigest(uri)}
-                    prep.hot149=RawSpool145.Hot149(uri,proof,epoch12,color)
-                    val original=publicOwner156.editor198(identity)
-                    if(original!=null && portrait!=null && !strict190 &&
-                        !BuildConfig.NLINK_RGB_HTP190 && !BuildConfig.NLINK_HTP14){
-                        checked12()
-                        val id=Pickup198.proof(context,original,identity,r,epoch12)
-                        pickup198.take(id,parameters)?.let{owner->
-                            try{
-                                checked12()
-                                val claim=PortraitTicketField(uri.toString(),portrait,epoch12,owner)
-                                val public=RawSpool145.Public158(uri,identity,color,claim,parameters){
-                                    ownedRaw12.verifiedDigest(uri)
-                                }
-                                prep.hot149=null
-                                prep.portraitField=claim
-                                prep.public158=public
-                            }catch(t:Throwable){owner.close();throw t}
-                            try{Log.i("NLinkNikonRaw","TAKE198 one=1")}catch(_:RuntimeException){}
-                        }
-                    }
-                }
-            }
         }
+        try {
+            val lut=LutFormer.prepare(context,identity,key,studentCheck190,analysisImage)
+            checked12()
+            return BaseColorRuntime.Prepared(null,null,checked12).also {
+                it.former=lut
+                if(isExport12 && !r.export.ultraHdr && ExportPerf.current()?.aesForceCpu!=true)
+                    it.formerGpu=FormerGpu279(lut,look.strength)
+                it.skin44=skin44
+                it.portraitField=retained
+            }
+        } catch(t:Throwable){retained?.close();throw t}
     }
 
     private fun render(input: Decoded, recipe: FinishRecipe, warn:(String)->Unit={}, checkpoint:()->Unit={},
@@ -1233,8 +1151,8 @@ class FinishIo(private val context: Context) {
             // Only the confirmed exact, source-resident RAW + fixed photographic CUBE prefix.
             // Never prepare/store the result for a native-sized original or for a camera queue.
             // Disable when any competing monitor is active or the heap is under pressure.
-            val qualified=!P5PreviewExperiment.forceClassicRawPrefix&&BuildConfig.NLINK_GPU_CANDIDATE&&
-                context.packageName in setOf("com.nikonlink.app.p4lab","com.nikonlink.app.p12raw42051")&&raw===input.rawPreview&&source.bitmap===input.bitmap&&
+            val qualified=!P5PreviewExperiment.forceClassicRawPrefix&&
+                raw===input.rawPreview&&source.bitmap===input.bitmap&&
                 cells in 1..1280L*1280L&&source.bitmap.colorSpace?.isSrgb==true&&
                 RenderMemory.remainingHeap()>48L*1024*1024+cells*12&&
                 ExportPressure.queuedMonitorPressure()==QueuedMonitorPressure.PASSIVE&&
@@ -1370,143 +1288,18 @@ class FinishIo(private val context: Context) {
                 skin44=null
                 if(recipe.color.portrait?.active!=true)portraitInfo=null
             }
-            val trialKey=if(!protected44&&trial25&&colorize==null&&fit&&AesPreview25.enabled(context))
-                AesPreview25.key(input,recipe,PortraitHost.exportModelGeneration12()) else null
-            if(anchor25?.key!=trialKey)anchor25=null
             if(!BaseColorRuntime.needs(recipe.color))return renderPrepared(recipe,dragging,fit)
-            val held=anchor25?.takeIf{dragging&&portrait!=null&&
-                portraitKey==recipe.color.portrait?.analysisKey()&&portraitModelGeneration==it.key.epoch}
-            val mark25=if(trialKey!=null)System.nanoTime() else 0L
-            if(held!=null){
-                val look=requireNotNull(recipe.color.aes)
-                AesStudent.verify(context,look)
-                val checked=aesEpochCheckpoint12(held.key.epoch,::interrupt)
-                checked()
-                val m=AesPreview25.Measure(true)
-                measurement25=m
-                m.prepareNs=System.nanoTime()-mark25
-                val source25=full
-                if(sparseTrial25&&held.sparse!=null&&source25!=null&&!source25.isRecycled&&
-                    source25.generationId==held.fullGen&&AesPreview25.plain(recipe)){
-                    var packed30:IntArray?=null
-                    var spans30:IntArray?=null
-                    val borrow=held.scratch37?.Borrow()
-                    val posed=if(borrow==null)portraitBase(input.bitmap,recipe){pixels,rows->
-                        packed30=pixels
-                        spans30=rows
-                    } else portraitBase(input.bitmap,recipe,borrow).also{
-                        packed30=borrow.pixels
-                        spans30=borrow.spans
-                        m.readRows37=borrow.readRows
-                        m.rows37=if(borrow.reused)1 else 0
-                    }
-                    val patched=try {
-                        val time=System.nanoTime()
-                        held.sparse.patch(input.bitmap,posed,source25,held.prediction,look,checked,packed30,spans30){
-                            m.sparseCells=it
-                            m.cpuCells=it.toLong()
-                            m.cpuNs=System.nanoTime()-time
-                        }
-                    }finally{if(posed!==input.bitmap&&!posed.isRecycled)posed.recycle()}
-                    if(patched!=null){
-                        // AesPreview25.key + plain() enforce identity crop, no frame,
-                        // no optical/finishing effects and no marks. Ownership of the
-                        // private opaque copy goes to the caller; never publish full.
-                        var delivered=false
-                        try{
-                            checked()
-                            // patch() has its own private output. Only its input scratch is reusable.
-                            borrow?.release(RenderMemory.remainingHeap())
-                            lastRoute="aes25-sparse"
-                            if(!patched.hasAlpha() && patched.colorSpace?.isSrgb==true){
-                                val result=limit(patched,input.limit)
-                                delivered=true
-                                return result
-                            }
-                            return limit(PreviewShareExporter.renderLayers(patched,recipe,input.photo,assets,
-                                input.scale,input.bitmap),input.limit)
-                        }finally{if(!delivered&&!patched.isRecycled)patched.recycle()}
-                    }
-                }
-                val prepared=BaseColorRuntime.Prepared(null,held.prediction,checked)
-                prepared.preview25=m
-                prepared.exportRoute=AesColorRoute(gpu=true,ready=false,quantMilliCode=0)
-                return BaseColorRuntime.use(prepared){
-                    // Keep both key and full untouched. Even a release at the last
-                    // drag value must call prepareBase with the actual strength.
-                    val layer=develop(input,null,recipe)
-                    try {
-                        checked()
-                        lastRoute="aes25-held"
-                        limit(PreviewShareExporter.renderLayers(layer,recipe,input.photo,assets,
-                            input.scale,input.bitmap),input.limit)
-                    } finally {
-                        if(layer!==input.bitmap&&layer!==full&&!layer.isRecycled)layer.recycle()
-                    }
-                }
-            }
             val uri=requireNotNull(input.sourceUri)
             val still=recipe.color.staticBase?.takeIf{it.active}
             val cached=checkedStatic?.takeIf{!protected44&&it.second.skin44==null&&it.first==still&&!recipe.export.ultraHdr&&recipe.color.aes?.active!=true}
             if(baseSourceSha==null&&(protected44||recipe.color.aes?.active==true||still?.scope==StaticBaseScope.SOURCE))
                 baseSourceSha=PortraitHost.digest(context,uri,::interrupt)
-            var approved199:Pickup198.Proof?=null
             val base=cached?.second?:prepareBase(uri,input.photo.filename,recipe,baseSourceSha,::interrupt,
-                previewOwner24=this,onSeed199=if(dragging)null else { proof->approved199=proof }).also {
+                previewOwner24=this).also {
                 if(!protected44&&still!=null&&it!=null)checkedStatic=still to it
-            }
-            var snapshot25:SparseAes25?=null
-            if(trialKey!=null&&base?.prediction!=null){
-                if(sparseTrial25&&AesPreview25.plain(recipe)&&RenderMemory.remainingHeap()>(48L shl 20)){
-                    base.posed25={posed->snapshot25=SparseAes25.capture(input.bitmap,posed,base.checkpoint)}
-                }
-                val m=AesPreview25.Measure(false)
-                measurement25=m
-                m.prepareNs=System.nanoTime()-mark25
-                base.preview25=m
-                base.exportRoute=AesColorRoute(gpu=true,ready=false,quantMilliCode=12)
             }
             val result=BaseColorRuntime.use(base){renderPrepared(recipe,dragging,fit)}
             if(protected44)portraitInfo=requireNotNull(base?.skin44).info
-            if(trialKey!=null&&base?.prediction!=null&&
-                trialKey.epoch==PortraitHost.exportModelGeneration12()){
-                val reuse=anchor25?.takeIf { it.key==trialKey&&it.fullGen==full?.generationId&&
-                    it.prediction===base.prediction && measurement25?.let{m->m.gpuCells==0L&&m.cpuCells==0L}==true }
-                val sparse=snapshot25?:reuse?.sparse
-                // Owned solely by this exact anchor. A new analysis, changed key or clearDraft drops it.
-                val scratch37=if(sparse!=null&&File(context.cacheDir,"aes37-stack").isFile)
-                    com.nikonlink.portrait.pixelmaster.StackRows37() else null
-                anchor25=AesPreview25.Anchor(trialKey,base.prediction,sparse,full?.generationId,scratch37)
-            }
-            // No export rights are handed to another worker until the exact editor
-            // result succeeded. Copy immutable deltas, never detach the active session.
-            val proof=approved199
-            val layer199=recipe.color.portrait
-            val eligible205=handoff205 && manual202!=null && !dragging && fit &&
-                lastRoute=="full" && measurement25?.draft!=true && !input.editorOffline
-            if(proof==null && eligible205 && layer199!=null && base?.prediction!=null &&
-                portraitKey==layer199.analysisKey() && !Thread.currentThread().isInterrupted){
-                try{reissue205(result,recipe,layer199,base.prediction)}
-                catch(_:OutOfMemoryError){drop205()}
-                catch(e:Exception){
-                    if(e is InterruptedException || e is java.util.concurrent.CancellationException){
-                        if(result!==input.bitmap && result!==full && result!==fullBase && !result.isRecycled)result.recycle()
-                        throw e
-                    }
-                    drop205() // A denied optimization must not break the rendered preview.
-                }
-            }
-            if((!handoff205 || eligible205) && proof!=null && layer199!=null && base?.prediction!=null &&
-                !Thread.currentThread().isInterrupted && portraitKey==layer199.analysisKey() &&
-                proof==Pickup198.proof(context,uri.toString(),proof.sha,recipe,portraitModelGeneration)){
-                val copy=try{portrait?.copyEditor199(layer199,proof.sha,proof.epoch)}
-                    catch(_:OutOfMemoryError){null}
-                if(copy!=null && pickup198.offer(context,proof,base.prediction,copy.first,copy.second,
-                        if(eligible205)owner202 else null)){
-                    if(eligible205)stage205(result,recipe,proof)
-                    try{Log.i("NLinkNikonRaw","OFFER198 bytes="+copy.second)}catch(_:RuntimeException){}
-                }
-            }
             return result
         }
 
@@ -1581,9 +1374,15 @@ class FinishIo(private val context: Context) {
     }
 
 
-    private fun useStandaloneGpu(recipe:FinishRecipe)=ExportPerf.current()==null&&BuildConfig.NLINK_GPU_CANDIDATE&&
-        (recipe.export.sizeMode==SizeMode.SOURCE||recipe.color.aes?.active==true)&&!recipe.export.ultraHdr
-
+    // Select only the qualified local graph. Tracing every job suppresses the
+    // normal RAW spool, portrait reuse and HTP admission.
+    private fun useStandaloneGpu(uri:Uri,name:String,recipe:FinishRecipe):Boolean {
+        if(ExportPerf.current()!=null || recipe.export.ultraHdr)return false
+        if(BuildConfig.NLINK_GPU_CANDIDATE && (recipe.export.sizeMode==SizeMode.SOURCE||recipe.color.aes?.active==true))return true
+        return recipe.photoLocal.masks.any { it.affectsPixels && it.spatial } &&
+            (LocalBandGpu.enabled(context)||LocalBandGpu.cpuCandidate(context)) &&
+            JpegStreaming.ordinaryLocal279(resolveSourceName(uri,name),recipe)
+    }
 
     private fun aesExportRoute(recipe:FinishRecipe,observed:ExportPerf.Trace?):AesColorRoute {
         if(recipe.color.portrait?.nativeTexture==true && recipe.color.skinGuard?.active==true)
@@ -2021,7 +1820,7 @@ class FinishIo(private val context: Context) {
         AutoMaskResolver.requireRenderable178(request177)
         // Resolve only after publication recovery. Never alter persisted recipe or ticket identity.
         val recipe=LookProof177.bind(request177,context.filesDir,checkpoint).effective254()
-        if(useStandaloneGpu(recipe)){
+        if(useStandaloneGpu(uri,name,recipe)){
             val meter=standaloneExportTrace(recipe)
             try{return ExportPerf.record(meter){renderStill98(uri,name,recipe,captured,warn,checkpoint,png,gate150)}}
             finally{
@@ -2376,7 +2175,7 @@ class FinishIo(private val context: Context) {
         png:Boolean=false,
         draftOwner123:RawJobSnapshot?=null,
     ): File {
-        if(useStandaloneGpu(recipe)){
+        if(useStandaloneGpu(uri,name,recipe)){
             val trace=standaloneExportTrace(recipe)
             try { return ExportPerf.record(trace) { renderJpegInternal(uri,name,recipe,captured,warn,checkpoint,forceRawGraph,hdrComponent,rawAhead12,png,draftOwner123) } }
             finally { Log.i("NLinkGpuCandidate",trace.describe()) }
@@ -2881,7 +2680,7 @@ class FinishIo(private val context: Context) {
         measuredSize240:((Int,Int)->Unit)?=null,
     ): Uri {
         OutputHold154.guard(recipe)
-        if(useStandaloneGpu(recipe)){
+        if(useStandaloneGpu(uri,name,recipe)){
             val trace=standaloneExportTrace(recipe)
             try { return ExportPerf.record(trace) {
                 publishVersion(uri,name,recipe,captured,warn,checkpoint,ticket,reserved,renderReady,reserve,milestone,

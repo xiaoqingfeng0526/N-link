@@ -66,6 +66,7 @@ internal fun StudioSheet(
     page: Sheet, store: FinishStore, state: ProcessingUiState, callbacks: ProcessingCallbacks,
     auto: Boolean, setAuto: (Boolean) -> Unit, output: ExportLayer, setOutput: (ExportLayer) -> Unit,
     navigate: (Sheet?) -> Unit, publish: () -> Unit, gallery: () -> Unit, file: () -> Unit, sample: (() -> Unit)?,
+    hdrPeople282:Boolean=false,
 ) {
     var nef by remember { mutableStateOf(store.settings.includeNef) }
     var format by remember { mutableStateOf(AutoOutput.mode(store.settings.captureFormat)) }
@@ -94,14 +95,19 @@ internal fun StudioSheet(
                     }
                     Sheet.SOURCE -> {
                         var chooseFixed by rememberSaveable { mutableStateOf(false) }
-                        if (!chooseFixed) StudioSource.entries.forEach { source ->
+                        if(hdrPeople282) {
+                            Box(inset){ Hint("按人物美颜与 HDR 无法同时使用。请先关闭自动出片 HDR，或选择原图。") }
+                            NLinkListRow("前往出片设置",onClick={navigate(Sheet.OUTPUT)})
+                        }
+                        if (!chooseFixed || hdrPeople282) StudioSource.entries.forEach { source ->
+                            if(hdrPeople282 && source!=StudioSource.ORIGINAL)return@forEach
                             val selected = !config.unresolvedSource197 && config.source == source
                             NLinkListRow(source.label, value = if (selected) "当前使用" else "", onClick = {
                                 if (source == StudioSource.FIXED) chooseFixed = true
                                 else { store.pickStudioSource(source); navigate(null) }
                             })
                         }
-                        if (chooseFixed) {
+                        if (chooseFixed && !hdrPeople282) {
                             NLinkListRow("取消选择固定预设", onClick = { chooseFixed = false })
 
                             if (presets.isEmpty()) Box(inset) { Hint("尚无固定预设。先在样片页面存为预设。") }
@@ -174,6 +180,7 @@ internal fun StudioSheet(
                                     NLinkActionButton({ store.selectFormat217(config, StillFormat129.PNG) },
                                         enabled = conflict217 == null) { Text("改用 NEF 原尺寸 PNG") }
                                     Hint(conflict217 ?: "需要 NEF，仅支持 SDR，不支持塑形。快速副本仍为 JPEG。")
+                                    if (hdrPeople282) Hint("按人物美颜与 HDR 无法同时使用。请关闭自动出片 HDR，或关闭按人物模式。")
                                     if (output.ultraHdr) NLinkActionButton({
                                         store.editOutput217(config, output.copy(ultraHdr = false))
                                     }) { Text("关闭自动出片 HDR") }

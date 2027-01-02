@@ -23,16 +23,24 @@ data class StaticColorBase(
     fun forOtherPhoto()=takeIf{scope==StaticBaseScope.PORTABLE||retainedRecord!=null}
 }
 
-enum class AesStyle(val wireId:String,val label:String) {
-    FLUX("flux2_dev","FLUX.2 dev"),
-    FIRERED("firered_edit_v1p1","FireRed Edit 1.1"),
-    STEP("step1x_v1p2","Step1X 1.2"),
-    HUNYUAN("hunyuan3_distil","混元 3 Distil");
+// Read-only wire IDs for schema 1. Keep old jobs editable without silently changing their pixels.
+internal enum class AesStyle(val wireId:String) {
+    FLUX("flux2_dev"), FIRERED("firered_edit_v1p1"), STEP("step1x_v1p2"), HUNYUAN("hunyuan3_distil");
     companion object { fun fromWireId(id:String)=entries.firstOrNull{it.wireId==id} }
 }
 data class AesLook(val styleId:String,val strength:Float=1f,val localStrength:Float=1f) {
     val active get()=strength>0f
-    val style get()=AesStyle.fromWireId(styleId)
+    internal fun requireSupported() {
+        if(!isFormer)throw BaseColorUnavailable(BaseColorUnavailable.Reason.STYLE,RETIRED)
+        require(strength in 0f..1f && localStrength==1f){"智能调色参数无效"}
+    }
+    internal val style get()=AesStyle.fromWireId(styleId) // historical schema only
+    val isFormer get()=styleId==LUT_FORMER
+    companion object {
+        const val RETIRED="此配方使用的旧调色模型已移除。请应用 LUTFormer 或关闭智能底色，再重新出片。"
+        const val LUT_FORMER="lutformer_fivek_expert_c_v1"
+        fun former(strength:Float=1f)=AesLook(LUT_FORMER,strength)
+    }
 }
 
 internal class BaseColorUnavailable(val reason:Reason,message:String):IllegalStateException(message) {
@@ -117,6 +125,8 @@ internal class PortraitTicketField(val uri:String,val layer:PortraitLayer,val mo
 
 internal object BaseColorRuntime {
     class Prepared(val cube:CubeLut?,val prediction:AesCoefficients?,val checkpoint:()->Unit):AutoCloseable {
+        internal var former:CubeLut?=null
+        internal var formerGpu:FormerGpu279?=null
         internal var exportRoute=AesColorRoute()
         internal var guide147:RawAes147?=null
         internal var preview25:AesPreview25.Measure?=null
@@ -139,139 +149,34 @@ internal object BaseColorRuntime {
             hardware=null
             hardwareCube=null
         }
-        internal fun useCpuOnly(){try{hardware?.close()}finally{hardware=null;ticketCpuOnly=true}}
+        internal fun useCpuOnly(){try{releaseFormer();hardware?.close()}finally{hardware=null;ticketCpuOnly=true}}
         internal fun keepTailIfDenied(trace:ExportPerf.Trace?) {
             if(gpuCommitted&&!ticketCpuOnly&&exportRoute.ready){
                 trace?.count("aesReadyRetryToPreservePostLease",1)
                 throw AesRetryWholeImage()
             }
         }
-        override fun close(){try{hardware?.close()}finally{hardware=null;hot149=null;public158=null;portraitField?.close();portraitField=null}}
+        internal fun releaseFormer(){val g=formerGpu;formerGpu=null;g?.close()}
+        override fun close(){try{try{releaseFormer()}finally{hardware?.close()}}finally{hardware=null;hot149=null;public158=null;portraitField?.close();portraitField=null}}
         fun auditionGuide(src:Bitmap,top:Int,guide:BasicTone.Guide,a:BasicAdjust,trace:ExportPerf.Trace)=
             hardware?.auditGuide(src,top,guide,a,trace,checkpoint)
         fun auditionPackedGuide(src:IntArray,w:Int,n:Int,top:Int,guide:BasicTone.Guide,a:BasicAdjust,trace:ExportPerf.Trace)=
             hardware?.auditGuidePacked(src,w,n,top,guide,a,trace,checkpoint)
-        /** Exact packed-source experiment. A denied initial band returns control to ordinary
-         * Bitmap+CPU; after any GPU commit, the existing whole-image retry contract is unchanged. */
-        fun applyPacked18(color:ColorLayer,src:Raw12PrefixBand18,y:Int,w:Int,h:Int,postCube:CubeLut):Bitmap? {
-            if(cube!=null||color.staticBase?.active==true||!exportRoute.gpu||!exportRoute.ready||
-                exportRoute.quantMilliCode<=0||ticketCpuOnly||w!=src.width)return null
-            val aes=color.aes?.takeIf{it.active}?:return null
-            val coefficients=prediction?:return null
-            val trace=ExportPerf.current()
-            check(hardware==null||hardwareCube===postCube)
-            val gpu=hardware?:AesBandGpu.TicketSession(coefficients,exportRoute,
-                trace?.aes11OwnerOverride?:com.nikonlink.app.BuildConfig.NLINK_11_GPU_OWNER,postCube).also{
-                hardware=it;hardwareCube=postCube
-            }
-            val out=gpu.renderPacked18(src,aes,0,y,w,h,checkpoint,trace?.aesInjectGpuFailure==true)
-            if(out!=null){gpuCommitted=true;return out}
-            if(gpuCommitted)throw AesRetryWholeImage(gpu.exitedOnRealCadence)
-            trace?.count("aesTicketCpuBeforeGpuCommit",1)
-            useCpuOnly()
-            return null
-        }
-        /** The social/legacy renderer hands us one full bitmap. Keep global coordinates
-         * for the spatial grid. Only point transforms run here, before any neighbourhood pass. */
-        private fun renderStrips(src:Bitmap,look:AesLook,coeff:AesCoefficients,gpu:AesBandGpu.TicketSession,
-                                 x:Int,y:Int,w:Int,h:Int,lut:CubeLut?,t:ExportPerf.Trace?):Bitmap? {
-            val rows=ExportBandPlan.rows(src.width)
-            val buffer=IntArray(rows*src.width)
-            var out:Bitmap?=null
-            var complete=false
-            try {
-                for(top in 0 until src.height step rows){
-                    checkpoint()
-                    val n=minOf(rows,src.height-top)
-                    val band=Bitmap.createBitmap(src,0,top,src.width,n)
-                    var rendered:Bitmap?=null
-                    try{
-                        if(!ticketCpuOnly) rendered=gpu.render(band,look,x,y+top,w,h,checkpoint,t?.aesInjectGpuFailure==true)
-                        if(rendered==null){
-                            if(top==0)return null
-                            // An exact prefix is already committed to our private destination.
-                            // Repair only the remaining strips on withdrawal, keeping the same coefficients.
-                            if(!ticketCpuOnly)useCpuOnly()
-                            val adjusted=AesRender.apply(band,coeff,look,x,y+top,w,h,checkpoint)
-                            rendered=if(lut==null)adjusted else try{lut.apply(adjusted)}finally{
-                                if(adjusted!==band&&!adjusted.isRecycled)adjusted.recycle()
-                            }
-                            t?.count("aesCpuPixels",n.toLong()*src.width)
-                            t?.count("aesSplitCpuTail",1)
-                        }
-                        val target=out?:Bitmap.createBitmap(src.width,src.height,Bitmap.Config.ARGB_8888).also{it.setHasAlpha(src.hasAlpha());out=it}
-                        requireNotNull(rendered).getPixels(buffer,0,src.width,0,0,src.width,n)
-                        target.setPixels(buffer,0,src.width,0,top,src.width,n)
-                        t?.count("aesSplitStrips",1)
-                    }finally{
-                        rendered?.takeIf{it!==band&&it!==src&&!it.isRecycled}?.recycle()
-                        if(band!==src&&!band.isRecycled)band.recycle()
-                    }
-                }
-                complete=true
-                return out
-            }finally{if(!complete)out?.recycle()}
-        }
         fun apply(color:ColorLayer,bmp:Bitmap,x:Int,y:Int,width:Int,height:Int,postCube:CubeLut?=null):Bitmap {
-            val result=if(cube==null)bmp else cube.blend(bmp,requireNotNull(color.staticBase).amount)
-            val aes=color.aes?.takeIf{it.active}?:return result
-            val coefficients=requireNotNull(prediction)
-            var out:Bitmap?=null
-            val trial147=guide147
-            val start147=if(trial147!=null)System.nanoTime()else 0L
-            try{
-                val trace=ExportPerf.current()
-                posed25?.invoke(result)
-                if(guide147!=null && trace==null && !ticketCpuOnly && postCube==null && cube==null){
-                    guide147?.apply(result,coefficients,aes,x,y,width,height,checkpoint)?.let{
-                        out=it;return it
-                    }
-                }
-                if(exportRoute.gpu&&!ticketCpuOnly){
-                    val mark25=if(preview25!=null)System.nanoTime() else 0L
-                    check(hardware==null||hardwareCube===postCube) { "one GLES prefix contract per ticket" }
-                    val gpu=hardware?:AesBandGpu.TicketSession(coefficients,exportRoute,
-                        trace?.aes11OwnerOverride?:com.nikonlink.app.BuildConfig.NLINK_11_GPU_OWNER,postCube).also{
-                        hardware=it;hardwareCube=postCube
-                    }
-                    val rendered=if (exportRoute.bitmapExport && result.height>ExportBandPlan.rows(result.width)) {
-                        renderStrips(result,aes,coefficients,gpu,x,y,width,height,postCube,trace)
-                    } else gpu.render(result,aes,x,y,width,height,checkpoint,trace?.aesInjectGpuFailure==true)
-                    preview25?.let {
-                        it.gpuNs+=System.nanoTime()-mark25
-                        if(rendered!=null)it.gpuCells+=result.width.toLong()*result.height
-                    }
-                    rendered?.let{
-                        if(exportRoute.ready)gpuCommitted=true
-                        out=it;return it
-                    }
-                    if(exportRoute.ready){
-                        if(gpuCommitted)throw AesRetryWholeImage(gpu.exitedOnRealCadence)
-                        trace?.count("aesTicketCpuBeforeGpuCommit",1)
-                        useCpuOnly()
-                    }
-                }
-                trace?.count("aesCpuBands",1)
-                trace?.count("aesCpuPixels",result.width.toLong()*result.height)
-                trace?.count("aes"+(trace?.aesGpuPass?:"Standalone")+"CpuPixels",result.width.toLong()*result.height)
-                val cpuStart25=if(preview25!=null)System.nanoTime() else 0L
-                val aesCpu=ExportPerf.wallAndOwnerCpu(trace,"aesCpuBand"){
-                    AesRender.apply(result,coefficients,aes,x,y,width,height,checkpoint)
-                }
-                preview25?.let {
-                    it.cpuNs+=System.nanoTime()-cpuStart25
-                    it.cpuCells+=result.width.toLong()*result.height
-                }
-                if(postCube==null){out=aesCpu;return aesCpu}
-                try {
-                    return ExportPerf.wallAndOwnerCpu(trace,"raw12PrefixPhotographyFallbackCpu"){
-                        postCube.apply(aesCpu)
-                    }.also{out=it}
-                } finally {if(aesCpu!==result&&!aesCpu.isRecycled)aesCpu.recycle()}
-            }
-            finally{
-                if(trial147!=null)trial147.aesNs+=System.nanoTime()-start147
-                if(result!==bmp&&out!==result&&!result.isRecycled)result.recycle()
+            val look=color.aes?.takeIf{it.active}
+                ?:return if(cube==null)bmp else cube.blend(bmp,requireNotNull(color.staticBase).amount)
+            look.requireSupported()
+            check(cube==null && prediction==null)
+            checkpoint()
+            val adjusted=formerGpu?.blend(bmp,checkpoint)?:requireNotNull(former).blend(bmp,look.strength)
+            var returned=false
+            try {
+                checkpoint()
+                val result=postCube?.apply(adjusted)?:adjusted
+                returned=result===adjusted
+                return result
+            } finally {
+                if(!returned&&adjusted!==bmp&&!adjusted.isRecycled)adjusted.recycle()
             }
         }
     }

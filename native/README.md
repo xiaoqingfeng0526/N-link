@@ -30,13 +30,13 @@ Omit `--tests-out` for production libraries alone. The default builds both ABIs.
 | Both ABIs, `libnlinkraw.so` | `nlink_raw.cpp` with LibRaw |
 | Both ABIs, `libnlinkspatial.so` | `nlink_spatial.cpp` and included project headers with OpenCV photo, imgproc, core and SDK dependencies |
 | Both ABIs, `libnlinkjpeg.so`, `libnlink_adpf.so` | `nlink_jpeg.cpp` with libjpeg-turbo, `nlink_adpf.cpp` with Android NDK APIs |
-| ARM64, `libnlinkaesguard12.so` | `aes79/nlink-aes-exact-guard12.cpp` |
+| ARM64 androidTest only, `libnlinkaesguard12.so` | `aes79/nlink-aes-exact-guard12.cpp` |
 | ARM64, `libnlinkguard15.so`, `libnlinkguard65.so`, `libnlinkphoto19.so` | `nlink_guard15.c`, `nlink_guard65.c`, `nlink_photo19.c` |
 | ARM64, `libnlinkrawguide12.so`, `libnlinkrawprefix18.so` | `native/nlink-basic-guide-accum12.cpp`, `native/raw18-direct-prefix-native.cpp` |
 | Optional debug ARM64 | `nlink_guard23.c` and the separate Halide kernel described below |
 | Optional androidTest | `native/probes`, hardware buffer probe on both ABIs, raw ARGB and cooperative scheduling probes on ARM64 |
 
-For a local app build, stage only `JNI_OUT/<abi>/*.so` into `app/src/main/jniLibs/<abi>/`. Stage optional `PROBES_OUT/debug` and `PROBES_OUT/androidTest` by ABI in their respective `app/src/<variant>/jniLibs` folders. The instrumented ARM64 tests also use the identical main `libnlinkaesguard12.so`. The cooperative probe targets Android API 36 and the hardware-buffer probe API 34. Keep probes out of the main application.
+For a local app build, stage only `JNI_OUT/<abi>/*.so` into `app/src/main/jniLibs/<abi>/`. Stage optional `PROBES_OUT/debug` and `PROBES_OUT/androidTest` by ABI in their respective `app/src/<variant>/jniLibs` folders. Only the historical ARM64 instrumentation probes use `libnlinkaesguard12.so`. The cooperative probe targets Android API 36 and the hardware-buffer probe API 34. Keep probes out of the main application.
 
 For the optional debug ARM64 `libnlinkskin77.so` use the included `app/src/main/cpp/skin77/generate.py` on Windows with Python 3.12. Set `HALIDE_ROOT` to a staging folder containing Halide 22.1.0 Python packages, with `halide-bin` and `halide-runtime` installed under `bin` and `halide` under `tool`. Use an empty `HALIDE_OUT` directory. Only the resulting shared library goes into the debug ARM64 directory.
 

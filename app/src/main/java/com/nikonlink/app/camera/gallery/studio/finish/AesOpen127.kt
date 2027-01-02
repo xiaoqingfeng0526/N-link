@@ -4,7 +4,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.CancellationException
 
 /** Process-local, one optional student open. No ticket, photo, URI or prediction is stored.
- * Synchronous verification under AesStudent.loadLock remains authoritative. */
+ * Synchronous verification under the LUTFormer session lock remains authoritative. */
 internal class AesOpen127 {
     private val claimed = AtomicBoolean()
     @Volatile private var state = "idle"

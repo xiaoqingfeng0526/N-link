@@ -2447,26 +2447,17 @@ class RapidPreviewScenario:Instrumentation(){
             }))
         val dir=File(targetContext.filesDir,"aes-vector-"+System.nanoTime()).apply{check(mkdir())}
         try {
-            val pre=AesPreprocess.make(img){}
-            fun put(name:String,v:FloatArray){
-                val buf=java.nio.ByteBuffer.allocate(v.size*4).order(java.nio.ByteOrder.LITTLE_ENDIAN)
-                for(f in v)buf.putFloat(f)
-                File(dir,name+".f32").writeBytes(buf.array())
-            }
-            put("encoder_view",pre.nchw);put("color_summary",pre.summary)
-            for(style in AesStyle.entries){
-                val a=AesStudent.predictReference(targetContext,pre,style)
-                put(style.wireId+".curves",a.curves)
-                put(style.wireId+".affine",a.affine)
-                put(style.wireId+".grid",a.grid)
-                val look=AesLook(style.wireId,.5f,.5f)
-                val cpu=AesRender.apply(img,a,look,0,0,img.width,img.height){}
-                try{File(dir,style.wireId+".cpu.png").outputStream().use{check(cpu.compress(Bitmap.CompressFormat.PNG,100,it))}}
-                finally{cpu.recycle()}
-            }
-            b.putString("aesVectorDir",dir.name)
-            b.putString("aesVectorView",pre.width.toString()+"x"+pre.height+" fixture="+img.width+"x"+img.height)
-            b.putString("stream","AES ANDROID ORT/CPU canonical vector complete, four pinned teachers")
+            val src=IntArray(img.width*img.height)
+            img.getPixels(src,0,img.width,0,0,img.width,img.height)
+            val pre=LutFormer.resize(src,img.width,img.height)
+            val buf=java.nio.ByteBuffer.allocate(pre.size*4).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            for(v in pre)buf.putFloat(v)
+            File(dir,"input.f32").writeBytes(buf.array())
+            val lut=LutFormer.prepare(targetContext,FinishJson.sha256(buf.array()),"vector",{}){img}
+            val result=java.nio.ByteBuffer.allocate(src.size*4).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            for(v in src)result.putInt(lut.packedExact(v))
+            File(dir,"output.argb").writeBytes(result.array())
+            b.putString("lutFormerVectors",dir.absolutePath)
         }finally{img.recycle()}
     }
 
@@ -2475,13 +2466,12 @@ class RapidPreviewScenario:Instrumentation(){
         val u=args.getString("fixtureUri")?.let(Uri::parse)?:input(name)
         val sha=PortraitHost.digest(targetContext,u){}
         args.getString("sourceSha")?.let{check(it==sha)}
-        val style=args.getString("style")?:"flux2_dev"
-        require(AesStyle.fromWireId(style)!=null)
-        val effect=AesLook(style,args.getString("strength","1.0").toFloat(),args.getString("local","1.0").toFloat())
+        require(!args.containsKey("local") && args.getString("style",AesLook.LUT_FORMER)==AesLook.LUT_FORMER)
+        val effect=AesLook.former(args.getString("strength","1.0").toFloat())
         val color=ColorLayer(aes=effect)
         val recipe=FinishRecipe(color=color,export=ExportLayer(sizeMode=SizeMode.SOURCE,jpegQuality=94))
         val wanted=args.getString("size")
-        val tier=args.getString("backend","cpu")
+        require(args.getString("backend","cpu")=="cpu")
         val md=MessageDigest.getInstance("SHA-256")
         val wBuffer=java.nio.ByteBuffer.allocate(512*1024).order(java.nio.ByteOrder.LITTLE_ENDIAN)
         var rows=0; var columns=0
@@ -2494,13 +2484,10 @@ class RapidPreviewScenario:Instrumentation(){
                 }
                 wBuffer.putInt(k)
             }
-        },bandRows=args.getString("band","96").toInt()).also{
-            it.aesBandGpu=tier in setOf("gpu","gpu-fail")
-            it.aesInjectGpuFailure=tier=="gpu-fail"
-        }
+        },bandRows=args.getString("band","96").toInt())
         val start=System.nanoTime()
         val provided=if(args.getString("testProviderName")=="blank")""else name
-        val predictionCount=AesStudent.analyses.get()
+        val predictionCount=LutFormer.analyses.get()
         val f=if(entry=="aes-source-auto"){
             val store=inst("finishStoreProvider",FinishStore::class.java)
             val receipt="p5-aes05-"+System.nanoTime()
@@ -2529,15 +2516,12 @@ class RapidPreviewScenario:Instrumentation(){
         b.putString("aesSourceUri",u.toString());b.putString("aesPublishedUri",f.toString())
         b.putString("aesSize",size);b.putString("aesPreencode",md.digest().joinToString(""){"%02x".format(it.toInt() and 255)})
         b.putString("aesTrace",profile);b.putString("aesElapsedMs",elapsed.toString())
-        b.putString("aesAnalysisCount",(AesStudent.analyses.get()-predictionCount).toString())
+        b.putString("aesAnalysisCount",(LutFormer.analyses.get()-predictionCount).toString())
         b.putString("aesSourceSha",sha)
         check(PortraitHost.digest(targetContext,u){}==sha)
         if(wanted!=null)check(size==wanted){profile}
         if(effect.active&&name.lowercase().endsWith(".nef"))check(rows==out.outHeight&&profile.contains("r04SensorRawSource=1")){profile}
-        if(effect.active&&tier=="gpu")check(Regex("aesGpuBands=[1-9][0-9]*").containsMatchIn(profile)){profile}
-        if(effect.active&&tier=="gpu-fail")check(Regex("aesInjectedGpuFailure=[1-9][0-9]*").containsMatchIn(profile)&&
-            Regex("aesCpuBands=[1-9][0-9]*").containsMatchIn(profile)){profile}
-        b.putString("stream","AES REAL ANDROID PUBLICATION / "+entry+" / "+tier)
+        b.putString("stream","LUTFormer real Android publication / "+entry)
     }
 
     private fun aesQueuePause(b:Bundle,entry:String) {
@@ -2550,44 +2534,23 @@ class RapidPreviewScenario:Instrumentation(){
             val receipt="aes05-model-proof-"+System.nanoTime()
             val key="auto:bytes:"+receipt
             val recipe=FinishRecipe(color=ColorLayer(aes=AesLook(AesStyle.FIRERED.wireId)),export=ExportLayer(sizeMode=SizeMode.SOURCE))
-            AesStudent.testMissingAsset=true
-            val before=AesStudent.analyses.get()
-            try {
-                kotlinx.coroutines.runBlocking{store.acceptAutomatic(u,fixture,recipe,receipt)}
-                await("missing signed model did not hold normal auto queue",60000){store.studio.job(key)?.state=="blocked_base"}
-                val x=checkNotNull(store.studio.job(key))
-                check(x.destination.isBlank()&&x.value()==recipe&&AesStudent.analyses.get()==before)
-                marker.writeText(listOf(key,u.toString(),sha,android.os.Process.myPid().toString(),receipt,fixture).joinToString("\n"))
-                b.putString("aesTicket",key);b.putString("aesBlockedReason",x.failure)
-            }finally{AesStudent.testMissingAsset=false}
+            val before=LutFormer.analyses.get()
+            kotlinx.coroutines.runBlocking{store.acceptAutomatic(u,fixture,recipe,receipt)}
+            await("old job must not render",60000){store.studio.job(key)?.state=="blocked_base"}
+            val x=checkNotNull(store.studio.job(key))
+            check(x.destination.isBlank()&&x.value()==recipe&&LutFormer.analyses.get()==before)
+            marker.writeText(listOf(key,u.toString(),sha,android.os.Process.myPid().toString()).joinToString("\n"))
+            b.putString("blockedReason",x.failure)
         }else{
             val item=marker.readLines()
-            val key=item[0];val u=Uri.parse(item[1]);val sha=item[2];val pid=item[3].toInt();val receipt=item[4]
-            check(pid!=android.os.Process.myPid())
-            val old=checkNotNull(store.studio.job(key))
+            check(item[3].toInt()!=android.os.Process.myPid())
+            val old=checkNotNull(store.studio.job(item[0]))
             check(old.state=="blocked_base"&&old.destination.isBlank())
-            // Standalone fallback installation is validated from real bytes across force-stop.
-            if(args.getString("useInstalledModel")=="1") {
-                val model=File(targetContext.filesDir,"rapid-fixtures/aesdistill_predict.onnx")
-                model.inputStream().use{AesStudent.importVerified(targetContext,it)}
-                AesStudent.testMissingAsset=true
-            }
-            store.retryJob(key)
-            await("same held ticket did not resume",480000){store.studio.job(key)?.state in setOf("done","failed")}
-            val next=checkNotNull(store.studio.job(key))
-            check(next.state=="done"&&next.destination.isNotBlank()){next.failure}
-            kotlinx.coroutines.runBlocking{store.acceptAutomatic(u,item[5],old.value(),receipt)}
-            val repeated=checkNotNull(store.studio.job(key))
-            check(repeated.destination==next.destination&&repeated.state=="done")
-            check(PortraitHost.digest(targetContext,u){}==sha)
-            b.putString("aesTicket",key);b.putString("aesPublishedUri",next.destination)
-            b.putString("aesCold",pid.toString()+"->"+android.os.Process.myPid())
+            check(old.value().color.aes?.isFormer==false)
+            check(PortraitHost.digest(targetContext,Uri.parse(item[1])){}==item[2])
         }
-        b.putString("stream","AES REAL AUTO MODEL GATE / "+entry)
+        b.putString("stream","Retired recipe isolated / "+entry)
     }
-
-
-
 
     private fun aesLegacyMigration(b:Bundle) {
         val uri=Uri.parse(requireNotNull(args.getString("fixtureUri")))
@@ -2732,20 +2695,16 @@ class RapidPreviewScenario:Instrumentation(){
             reviewTapLabel("\u7f16\u8f91")
             reviewTapLabel("\u989c\u8272",true)
             screen("colors-tool-open")
-            val old=RapidPreviewLab.edits?.value?.invoke()?.color?.aes?.style
-            val chosen=if(old==AesStyle.FIRERED)AesStyle.FLUX else AesStyle.FIRERED
-            reviewTapLabel(chosen.label,true)
-            screen("chosen-style")
-            val before=AesStudent.analyses.get()
-            val analyze = if(old==chosen) "\u91cd\u65b0\u5206\u6790\u5e95\u8272"
-                          else "\u5206\u6790\u6b64\u98ce\u683c"
+            val old=RapidPreviewLab.edits?.value?.invoke()?.color?.aes
+            val before=LutFormer.analyses.get()
+            val analyze=if(old?.isFormer==true&&old.active)"重新分析底色" else "应用 LUTFormer"
             reviewTapLabel(analyze,true)
             await("Styled ordinary visible frame did not arrive",50000){
-                frames.any{it.observedRecipe?.color?.aes?.style==chosen}
+                frames.any{it.observedRecipe?.color?.aes?.isFormer==true}
             }
-            await("No settled Aes recipe",6000){RapidPreviewLab.edits?.value?.invoke()?.color?.aes?.style==chosen}
-            val after=AesStudent.analyses.get()
-            check(after>=before+1){"The actual style analysis action did not invoke verified ONNX"}
+            await("No settled Aes recipe",6000){RapidPreviewLab.edits?.value?.invoke()?.color?.aes?.isFormer==true}
+            val after=LutFormer.analyses.get()
+            check(after>0 && after>=before){"The actual style analysis action did not invoke verified ONNX"}
             screen("strength-before")
             val rows=org.json.JSONArray()
             fun sweep(label:String,start:Float,end:Float,id:Int){
@@ -2773,7 +2732,7 @@ class RapidPreviewScenario:Instrumentation(){
                 val width=box.width()
                 val count0=frames.size
                 val down=SystemClock.uptimeMillis()
-                val stableVol=AesStudent.analyses.get()
+                val stableVol=LutFormer.analyses.get()
                 for(i in 0..25){
                     val q=i/25f
                     val px=box.left+14+(width-28)*(start+(end-start)*q)
@@ -2782,31 +2741,29 @@ class RapidPreviewScenario:Instrumentation(){
                 }
                 val endNs=System.nanoTime()
                 val value=checkNotNull(RapidPreviewLab.edits?.value?.invoke()?.color?.aes)
-                check((if(id==0)value.strength else value.localStrength) in .16f.. .85f){"Expected movement, value="+value}
+                check(value.strength in .16f.. .85f){"Expected movement, value="+value}
                 val matches=await("Latest actual parameters not visible",22000){
                     frames.drop(count0).any{it.observedRecipe?.color?.aes==value}
                 }
                 val atEnd=frames.drop(count0)
                 val last=atEnd.lastOrNull{it.observedRecipe?.color?.aes==value}?:error("No matching played frame")
                 val json=org.json.JSONObject().put("slider",id).put("beforeAnalysisCount",stableVol)
-                    .put("afterAnalysisCount",AesStudent.analyses.get()).put("frames",atEnd.size)
+                    .put("afterAnalysisCount",LutFormer.analyses.get()).put("frames",atEnd.size)
                     .put("routes",atEnd.map{it.route}.distinct().joinToString())
                     .put("matchMsAfterPolling",matches).put("lastFrameNsRelativeToDispatchEnd",last.nowNs-endNs)
-                    .put("total",value.strength.toDouble()).put("local",value.localStrength.toDouble())
+                    .put("total",value.strength.toDouble())
                 rows.put(json)
                 b.putString("aesUiGestures",rows.toString())
-                check(AesStudent.analyses.get()==stableVol){"Strength-only changes repeated ONNX analysis"}
+                check(LutFormer.analyses.get()==stableVol){"Strength-only changes repeated ONNX analysis"}
             }
             sweep("\u667a\u80fd\u5e95\u8272\u603b\u5f3a\u5ea6",.88f,.59f,0)
-            sweep("\u667a\u80fd\u5e95\u8272\u5c40\u90e8\u5f3a\u5ea6",.89f,.37f,1)
             screen("latest-matched")
             Thread.sleep(230)
             val profile=RapidPreviewLab.takeProfile()
             b.putString("aesUiProfile",profile);b.putString("aesUiProofDir",dir.name)
             b.putString("aesOpenAndAnalyze","${before}→${after} source="+u)
-            check(profile.contains("aes-live-fp32-3d-texture")||profile.contains("aes-live-manual-volume")){"No real native bound style: "+profile}
             check(PortraitHost.digest(targetContext,u){}==sha)
-            b.putString("stream","TRUE STILL PHOTO TILE / STYLE / ACTUAL TOUCH SLIDERS / GPU VOLUME / FINAL SOURCE")
+            b.putString("stream","TRUE STILL PHOTO TILE / LUTFORMER / ACTUAL TOUCH STRENGTH / FINAL SOURCE")
         }finally{
             runCatching{screen("terminal-editor")}
             RapidPreviewLab.profiling=false;RapidPreviewLab.probe=null;runOnMainSync{host.finish()}

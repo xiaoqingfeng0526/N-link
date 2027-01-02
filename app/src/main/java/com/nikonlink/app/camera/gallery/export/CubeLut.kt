@@ -23,6 +23,13 @@ class CubeLut private constructor(
 ) {
 
     companion object {
+        /** Model output [1,3,B,G,R]. Copy to the renderer’s interleaved RGB order. */
+        internal fun fromPlanarRgb(size:Int,values:FloatArray):CubeLut {
+            require(size in 2..128 && values.size==size*size*size*3 && values.all { it.isFinite() })
+            val plane=values.size/3
+            return CubeLut(size,FloatArray(values.size){ i->values[(i%3)*plane+i/3] })
+        }
+
         private val SPACE = Regex("""\s+""")
         private const val EPS = 1e-6f
 

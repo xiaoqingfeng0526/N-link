@@ -26,27 +26,6 @@ internal object PortraitHost {
     }
     @Volatile private var trial117:Trial117?=null
 
-    // A bounded diagnostic. Read the tensors already produced by the automatic experiment.
-    // Never re-run inference, serialize the tensors, or substitute a prediction here.
-    internal fun tracePrediction119(source:String, view:AesPreprocess.View, v:AesCoefficients){
-        val t=trial117?:return
-        if(!com.nikonlink.app.BuildConfig.DEBUG || !source.matches(Regex("[0-9a-f]{64}")))return
-        fun sha119(arr:FloatArray):String {
-            val b=java.nio.ByteBuffer.allocate(8192).order(java.nio.ByteOrder.LITTLE_ENDIAN)
-            val h=java.security.MessageDigest.getInstance("SHA-256")
-            var i=0
-            while(i<arr.size){
-                val n=minOf(arr.size-i,b.capacity()/4)
-                b.asFloatBuffer().put(arr,i,n)
-                h.update(b.array(),0,n*4)
-                i+=n
-            }
-            return h.digest().joinToString(""){"%02x".format(it.toInt() and 255)}
-        }
-        Log.i("NLinkHTP117","AES119 src="+source.take(16)+" mode="+t.loaded+
-            " encoder="+sha119(view.nchw)+" summary="+sha119(view.summary)+
-            " curves="+sha119(v.curves)+" affine="+sha119(v.affine)+" grid="+sha119(v.grid))
-    }
     /** Instrumentation only. One explicit process lease; all inference scopes are synchronous
      * and owned by the actual export worker. Keep alive until the queue is drained. */
     // Only a test lease can opt into the larger, pressure-checked retention cap.
@@ -378,7 +357,8 @@ internal object PortraitHost {
 
         @Synchronized internal fun cachedRasters109(source:Bitmap,layer:PortraitLayer):
             List<org.nlink.portrait.StrengthRaster>? {
-            if(closed||detachedOwner!=null||engine==null||modelEpoch12==null||outcome!=Outcome.READY)return null
+            // The legacy rapid-preview renderer has one scalar per effect, not per face.
+            if(layer.personBound282||closed||detachedOwner!=null||engine==null||modelEpoch12==null||outcome!=Outcome.READY)return null
             requireModelEpoch12()
             val all=fields256(prepared?:return null,layer)
             return PortraitPass24.plan(frame,all,layer).map { pass->
@@ -596,7 +576,7 @@ internal object PortraitHost {
             }
             if(passes.isEmpty())return source
             val includesBody=passes.any{it.prepared is BodyStep46}
-            if(preview&&!includesBody&&(android.os.Build.VERSION.SDK_INT<34||!source.hasGainmap())) {
+            if(preview&&!layer.personBound282&&!includesBody&&(android.os.Build.VERSION.SDK_INT<34||!source.hasGainmap())) {
                 if(passes.size>1 && !PixelMasterEngine.previewStackDisabled30) {
                     checkpoint()
                     val out=PixelMasterEngine.trySdrStack30(source,rect,passes.map{it.prepared to it.selection},

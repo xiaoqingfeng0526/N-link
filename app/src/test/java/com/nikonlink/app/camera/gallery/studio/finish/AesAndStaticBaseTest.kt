@@ -73,14 +73,11 @@ class AesAndStaticBaseTest {
         AesRender.row(direct,neutral,AesLook(AesStyle.FLUX.wireId,1f,0f),0,0,3,1)
         assertArrayEquals(original,direct)
     }
-    @Test fun hostViewKeepsAspectAndHistogramPreNormalized() {
-        val v=AesPreprocess.make(7,3){_,row->row.fill(0xff804000.toInt())}
-        assertEquals(256,v.width);assertEquals(110,v.height)
-        assertEquals(128f/255,v.summary[0],.000002f)
-        assertEquals(64f/255,v.summary[1],.000002f)
-        assertEquals(1f,v.summary[6+8],0f)
-        assertEquals(1f,v.summary[6+16+4],0f)
-        assertEquals(1f,v.summary[6+32],0f)
+    @Test fun globalInputIsPlanarNormalizedRgb() {
+        val v=LutFormer.resize(IntArray(21){0xff804000.toInt()},7,3)
+        assertEquals(3*256*256,v.size)
+        assertEquals(128f/255,v[0],.000002f)
+        assertEquals(64f/255,v[65536],.000002f)
+        assertEquals(0f,v.last(),0f)
     }
 }
-

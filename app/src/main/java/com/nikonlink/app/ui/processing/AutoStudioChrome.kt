@@ -24,6 +24,7 @@ internal fun AutoStudioHeader(
     onOutput: () -> Unit, onQueue: () -> Unit,
     onDelivery: (AutoDelivery11)->Unit,
     intakeLabel:String, onIntake:(Boolean)->Unit,
+    peopleControl: @Composable () -> Unit = {},
 ) {
     val colors = NLinkTheme.colors
     val indicator = if (config.enabled) colors.stateSuccess else MaterialTheme.colorScheme.error
@@ -59,6 +60,8 @@ internal fun AutoStudioHeader(
             verticalAlignment=Alignment.CenterVertically) {
           FilterChip(selected=intakeLabel.isNotEmpty(), onClick={onIntake(intakeLabel.isEmpty())},
             label={ Text(if(intakeLabel.isEmpty()) "USB 仅联机收片" else "仅收片 · $intakeLabel") })
+          Spacer(Modifier.width(6.dp))
+          peopleControl()
           Box {
             TextButton(onClick={expanded=true}) { Text("交付："+config.delivery.label) }
             androidx.compose.material3.DropdownMenu(expanded,{expanded=false}){
@@ -82,12 +85,13 @@ internal fun AutoStudioHeader(
 }
 
 @Composable
-internal fun SaveStudioPreset(defaultName: String, rebindFaces:Boolean, onClose: () -> Unit, save: (String) -> Unit) {
+internal fun SaveStudioPreset(defaultName: String, rebindFaces:Boolean, onClose: () -> Unit, peopleSnapshot:Boolean=false, save: (String) -> Unit) {
     var name by remember { mutableStateOf(defaultName) }
     AlertDialog(onClose, title = { Text("存为预设") }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(name, { name = it.take(40) }, singleLine = true, label = { Text("预设名称") })
             if(rebindFaces) Text("点选的人脸只属于当前照片。预设将把这些效果应用到每张照片的主脸。")
+            if(peopleSnapshot) Text("本图按人物匹配的美颜不会写入通用预设。")
         }
     }, confirmButton = { TextButton(onClick = { save(name.trim()); onClose() }, enabled = name.isNotBlank()) { Text("保存") } },
         dismissButton = { TextButton(onClose) { Text("取消") } })

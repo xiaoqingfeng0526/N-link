@@ -23,7 +23,7 @@ internal data class AutoStudio(
             StudioSource.CURRENT -> current
             StudioSource.PREVIOUS -> previous
             StudioSource.ORIGINAL -> FinishRecipe()
-        }?.let { r->r.copy(export=output,color=r.color.portableColor44()) }
+        }?.let { r->r.copy(peopleRevision282=null,export=output,color=r.color.portableColor44()) }
 
     fun choose(next: StudioSource, preset: FinishRecipe? = null): AutoStudio =
         if (next == StudioSource.FIXED && preset == null) this
@@ -32,7 +32,7 @@ internal data class AutoStudio(
 
 /** A preset moves effects to another frame. Never copy a photo's identity or face IDs. */
 internal fun FinishRecipe.portablePreset24(name:String,now:Long):FinishRecipe =
-    copy(photoCrop=PhotoCrop(),photoLocal=PhotoLocal(),
+    copy(peopleRevision282=null,photoCrop=PhotoCrop(),photoLocal=PhotoLocal(),
         color=color.portableColor44(),
         meta=meta.copy(displayName=name,createdAt=now))
 
@@ -42,5 +42,5 @@ internal fun FinishRecipe.sameStudioEffect(other: FinishRecipe) =
 /** A photo-specific selection may only identify a face in its source frame. */
 internal fun ColorLayer.portableColor44()=copy(
     reshape=reshape?.let(ReshapeHistory48::forAuto),
-    portrait=portrait?.forAuto(),skinGuard=skinGuard?.forAuto(),staticBase=staticBase?.forOtherPhoto()
+    portrait=portrait?.portableAuto282(),skinGuard=skinGuard?.forAuto(),staticBase=staticBase?.forOtherPhoto()
 )

@@ -20,13 +20,13 @@ internal object ReshapeJpeg31 {
     private const val MiB=1L shl 20
 
     private val digest52=Regex("[0-9a-f]{64}")
-    /** Only the ordinary photograph CUBE and AesDistill paths have an exact full-frame
+    /** Only the photographic and predicted global LUT paths have an exact full-frame
      * colour operator here. Stray builtin slider fields are inert when source is CUBE.
      * File bytes and model availability are checked when preparing the actual operator. */
     internal fun acceptsColor52(c:ColorLayer):Boolean {
         if(c.portrait?.steps?.any{it.nativeTexture}==true)return false
         val aes=c.aes
-        if(aes!=null && (aes.style==null || aes.strength !in 0f..1f || aes.localStrength !in 0f..1f))return false
+        if(aes!=null && (!aes.isFormer || aes.strength !in 0f..1f || aes.localStrength !in 0f..1f))return false
         // Guard compares the corrected, ungraded pixels with an actual grade.
         // An empty colour path or zero-strength Aes cannot provide that second image.
         if(c.skinGuard?.active==true && c.source!=ColorSource.CUBE && aes?.active!=true)return false

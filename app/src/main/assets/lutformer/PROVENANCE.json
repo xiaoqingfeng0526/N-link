@@ -1,0 +1,11 @@
+{
+  "name": "LUTFormer FiveK Expert C",
+  "source": "https://github.com/Jinwon-Ko/LUTFormer",
+  "revision": "a493a98402fec7692ec0d95cf213b17d17b0ba7d",
+  "original": "LUTFormer_code/pretrained/Retouching_FiveK_expertC.pth",
+  "original_sha256": "ddc0225301472294bdd4ad6fe7918bc32e9dc406a8d5028712c52d3043b9d70a",
+  "converted": "lutformer_five.onnx",
+  "converted_sha256": "5661192963f19c47e90e14832d44a5a0ccf2f274756f19b2c9680edbefe6c466",
+  "opset": 17,
+  "redistribution": "Unconfirmed. Local evaluation build."
+}

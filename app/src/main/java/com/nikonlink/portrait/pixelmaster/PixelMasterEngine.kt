@@ -174,6 +174,15 @@ class PixelMasterEngine @JvmOverloads constructor(
         internal fun requireCoverage24(p:PreparedPortrait,requested:List<Face>){
             if(p is Prepared)require(requested.all{it.id in p.readyIds}){"人脸目标已变化，需要重新分析"}
         }
+        /** Personal amounts are applied after field preparation on each source strip.
+         * Only our own face fields support this. Never silently use a global scalar. */
+        internal fun renderPeople282(p:PreparedPortrait,request:RenderRequest,weights:FloatArray):Status {
+            require(request.selection.strategy==Target.SELECTED_THIS_IMAGE && weights.size==16 &&
+                request.selection.faceIds.isNotEmpty() && request.selection.faceIds.all{
+                    it in weights.indices && weights[it]>0f && weights[it]<=1f
+                }){"人物强度与人脸选择不符"}
+            return (p as? Prepared)?.renderField(request,weights) ?: Status(Outcome.UNSUPPORTED)
+        }
         // Do not create another grid or run another inference for the GL side channel.
         internal fun cachedRaster109(p:PreparedPortrait, source:Bitmap, ids:List<Int>):StrengthRaster? =
             if(sdrStrengthRasterDisabled||previewReferenceCopyDisabled||previewFieldMemoDisabled)null
@@ -330,7 +339,7 @@ class PixelMasterEngine @JvmOverloads constructor(
         require(min208 in 0..30)
         metrics12?.add("MinFacePercent208",min208.toLong())
         seed25=null
-        require(peers.isEmpty()&&others.size<=4)
+        require(peers.isEmpty()&&others.size<=8)
         if(request.cancel.isCanceled())return Preparation(Outcome.CANCELED)
         val effects=listOf(request.algorithm)+others
         require(targets.size==effects.size)
@@ -707,7 +716,8 @@ class PixelMasterEngine @JvmOverloads constructor(
             previousGrid=GridField(key,codes)
             return codes
         }
-        override fun render(request:RenderRequest):Status {
+        override fun render(request:RenderRequest):Status = renderField(request,null)
+        fun renderField(request:RenderRequest,weights:FloatArray?):Status {
             val f=field?:return Status(Outcome.FAILED,"prepared object closed")
             if(frame!=request.frame)return Status(Outcome.FAILED,"stale frame")
             if(request.cancel.isCanceled())return Status(Outcome.CANCELED)
@@ -724,7 +734,9 @@ class PixelMasterEngine @JvmOverloads constructor(
             // the support to keep numerical parity with the reference path.
             val sameGrid=!aligned&&!previewReferenceCopyDisabled&&ir==or&&
                 src.width==out.width&&src.height==out.height
-            val field=if(sameGrid&&request.strength>0f&&selected.isNotEmpty())gridField(request,out.width,out.height,selected,f)else null
+            // Strength rasters and the grid memo collapse all patches into a single delta.
+            // Personal settings need the source patch id until the final weighted sample.
+            val field=if(weights==null&&sameGrid&&request.strength>0f&&selected.isNotEmpty())gridField(request,out.width,out.height,selected,f)else null
             val stats77=Dx3Portrait77.current()
             if(stats77!=null)when{
                 request.strength==0f||selected.isEmpty()->stats77.bypass++
@@ -733,6 +745,7 @@ class PixelMasterEngine @JvmOverloads constructor(
                 else->stats77.aligned++
             }
             val use77=stats77?.enabled==true&&aligned&&selected.size==1&&request.strength>0f
+            val single=if(use77&&weights!=null)weights[selected[0].face.id]*request.strength else request.strength
             if(request.cancel.isCanceled())return Status(Outcome.CANCELED)
             for(y in 0 until out.height){
                 if(request.cancel.isCanceled())return Status(Outcome.CANCELED)
@@ -744,7 +757,7 @@ class PixelMasterEngine @JvmOverloads constructor(
                 val scan=selected.filter {fy>=it.face.rect.top && fy<=it.face.rect.bottom-1}
                 if((aligned||sameGrid)&&(scan.isEmpty()||request.strength==0f))continue
                 if(use77){
-                    stats77!!.row(scan[0],fy,f.w,frame.width,or.left,out.width,out.data,dst,request.strength)
+                    stats77!!.row(scan[0],fy,f.w,frame.width,or.left,out.width,out.data,dst,single)
                     continue
                 }
                 for(x in 0 until out.width){
@@ -763,7 +776,13 @@ class PixelMasterEngine @JvmOverloads constructor(
                        val base=if(aligned) (out.data[dst].toInt() and 255).toDouble() else
                          (sample(x0,y0)*(1-ux)+sample(x0+1,y0)*ux)*(1-uy)+(sample(x0,y0+1)*(1-ux)+sample(x0+1,y0+1)*ux)*uy
                        var delta=field?.get(at+c)?:0f
-                       if(field==null)for(q in scan){val d=PortraitCore.dx(q,fx,fy,c);if(abs(d)>abs(delta))delta=d}
+                       if(field==null)for(q in scan){
+                           // Faces.separateOwners53 already excludes neighbours (including
+                           // unmatched people). Retain the strongest absolute delta rule.
+                           val raw=PortraitCore.dx(q,fx,fy,c)
+                           val d=if(weights==null)raw else raw*weights[q.face.id]
+                           if(abs(d)>abs(delta))delta=d
+                       }
                        out.data[dst++]=(base+delta*request.strength).roundToInt().coerceIn(0,255).toByte()
                     }
                 }

@@ -93,7 +93,7 @@ internal object PortraitProof24 {
         val pin="11c4a2ade56d69df4891d02879979572b32a1c2ba62e80bd26fad3cae244aac1"
         check(hash(file)==pin)
         if(mode=="aesui"){
-            val initial=recipe.copy(color=recipe.color.copy(aes=AesLook("firered_edit_v1p1",.66f,.72f)))
+            val initial=recipe.copy(color=recipe.color.copy(aes=AesLook.former(.66f)))
             ActualAes27.run(host,store,args,result,file,initial)
             check(hash(file)==pin)
             result.putString("verified24",mode)
@@ -178,7 +178,7 @@ internal object PortraitProof24 {
         if(mode=="aes"){
             try {
                 val versions=listOf(.55f,.27f,.55f).map{
-                    r.copy(color=r.color.copy(portrait=group.copy(strength=it),aes=AesLook("firered_edit_v1p1",.66f,.72f)))
+                    r.copy(color=r.color.copy(portrait=group.copy(strength=it),aes=AesLook.former(.66f)))
                 }
                 val sparse=args.getString("aes25")=="2"
                 val enabled=sparse||args.getString("aes25")=="1"
@@ -188,11 +188,11 @@ internal object PortraitProof24 {
                     w.trial25=enabled
                     w.sparseTrial25=sparse
                     fun read(tag:String,v:FinishRecipe,drag:Boolean):IntArray {
-                        val analyses=AesStudent.analyses.get()
+                        val analyses=LutFormer.analyses.get()
                         val t=System.nanoTime()
                         val image=w.render(v,drag)
                         result.putLong(tag+"Ms",(System.nanoTime()-t)/1000000)
-                        result.putLong(tag+"Predictions",AesStudent.analyses.get()-analyses)
+                        result.putLong(tag+"Predictions",LutFormer.analyses.get()-analyses)
                         result.putString(tag+"Path",w.measurement25?.report()?:w.lastRoute)
                         return try{pixels(image)}finally{if(image!==decoded.bitmap)image.recycle()}
                     }
@@ -241,7 +241,7 @@ internal object PortraitProof24 {
                         check(back.contentEquals(exact[1]))
                         // A different look cannot reuse this anchor across an effect change.
                         val switched=versions[1].copy(color=versions[1].color.copy(
-                            aes=AesLook("firered_edit_v1p1",.50f,.72f)))
+                            aes=AesLook.former(.50f)))
                         read("switch",switched,true)
                         check(w.measurement25?.draft==false)
                     }

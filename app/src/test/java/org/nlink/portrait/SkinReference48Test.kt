@@ -19,7 +19,7 @@ import java.util.BitSet
 @Config(manifest=Config.NONE,sdk=[34],application=Application::class)
 class SkinReference48Test {
     @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
-    @Test fun restoreUsesRetouchedPixelsBeforeAesAndPhotographicLutEvenOnDragHit(){
+    @Test fun restoreUsesRetouchedPixelsBeforeLutFormerAndPhotographicLutEvenOnDragHit(){
         val frame=FrameKey("a".repeat(64),64,64,1,"optics-off",PortraitHost.ANALYSIS)
         val guard=SkinProtection(1f,SkinProtectionMode.RESTORE)
         val owner=SkinGuard44.Owner(frame,PortraitHost.exportModelGeneration12(),guard.selection())
@@ -28,13 +28,16 @@ class SkinReference48Test {
         val ctor=SkinGrade44::class.java.declaredConstructors.single{it.parameterCount==7}
         ctor.isAccessible=true
         val skin=ctor.newInstance(Uri.EMPTY,owner,64,64,listOf(region),BitSet(),field) as SkinGrade44
-        val aes=AesCoefficients(floatArrayOf(0f,.55f,0f,1f,0f,.6f),FloatArray(12),FloatArray(96),2,2,2,2)
+        val aes=com.nikonlink.app.camera.gallery.export.CubeLut.fromPlanarRgb(17,FloatArray(3*4913){ i->
+            val index=i%4913
+            when(i/4913){0->index%17*.55f;1->index/17%17*1f;else->index/289*.6f}/16f
+        })
         val color=ColorLayer(source=ColorSource.BUILTIN,filter=BuiltinFilter.WARM_FILM,
-            aes=AesLook(AesStyle.FLUX.wireId),skinGuard=guard)
+            aes=AesLook.former(),skinGuard=guard)
         val pixel=0xffac7652.toInt()
         val posed=Bitmap.createBitmap(64,64,Bitmap.Config.ARGB_8888).apply{eraseColor(pixel)}
         val memo=SkinPrefix45 { 128L shl 20 }
-        val prepared=BaseColorRuntime.Prepared(null,aes,{}).also{it.skin44=skin}
+        val prepared=BaseColorRuntime.Prepared(null,null,{}).also{it.former=aes}.also{it.skin44=skin}
         BaseColorRuntime.use(prepared){
             assertTrue(memo.bind(posed,color,prepared,null))
             prepared.prefix45=memo

@@ -51,31 +51,7 @@ internal class RawCompute194:RawGpu194.Driver {
         require(plan.cells in 1..2_000_000 && guide.w in 1..512 && guide.h in 1..512)
         require(guide.a.size==guide.w*guide.h && guide.b.size==guide.a.size && recipe.flags==1)
         w=guide.sourceWidth
-        check(display!=E.EGL_NO_DISPLAY && E.eglInitialize(display,IntArray(1),0,IntArray(1),0))
-        val configs=arrayOfNulls<EGLConfig>(1);val size=IntArray(1)
-        val attrs=intArrayOf(E.EGL_SURFACE_TYPE,E.EGL_PBUFFER_BIT,E.EGL_RENDERABLE_TYPE,0x40,E.EGL_NONE)
-        check(E.eglChooseConfig(display,attrs,0,configs,0,1,size,0)&&size[0]>0)
-        val conf=requireNotNull(configs[0])
-        ctx=E.eglCreateContext(display,conf,E.EGL_NO_CONTEXT,intArrayOf(E.EGL_CONTEXT_CLIENT_VERSION,3,E.EGL_NONE),0)
-        check(ctx!=E.EGL_NO_CONTEXT)
-        surface=E.eglCreatePbufferSurface(display,conf,intArrayOf(E.EGL_WIDTH,1,E.EGL_HEIGHT,1,E.EGL_NONE),0)
-        check(surface!=E.EGL_NO_SURFACE)
-        current {
-            check(value(G.GL_MAJOR_VERSION)*10+value(G.GL_MINOR_VERSION)>=31)
-            check(value(C.GL_MAX_COMPUTE_SHADER_STORAGE_BLOCKS)>=4)
-            val max=value(C.GL_MAX_SHADER_STORAGE_BLOCK_SIZE)
-            check(max>=maxOf(plan.cells*4,guide.a.size*8,(1024+1915)*4))
-            val shader=C.glCreateShader(C.GL_COMPUTE_SHADER)
-            try{
-                check(shader!=0);C.glShaderSource(shader,Shader);C.glCompileShader(shader)
-                val ok=IntArray(1)
-                C.glGetShaderiv(shader,C.GL_COMPILE_STATUS,ok,0)
-                check(ok[0]==C.GL_TRUE){C.glGetShaderInfoLog(shader)}
-                program=C.glCreateProgram();check(program!=0)
-                C.glAttachShader(program,shader);C.glLinkProgram(program)
-                C.glGetProgramiv(program,C.GL_LINK_STATUS,ok,0);check(ok[0]==C.GL_TRUE){C.glGetProgramInfoLog(program)}
-            }finally{C.glDeleteShader(shader)}
-            G.glUseProgram(program)
+        openProgram(plan.cells,maxOf(guide.a.size*8,(1024+1915)*4),Shader) {
             G.glUniform2i(loc("fullSize"),w,guide.sourceHeight);G.glUniform2i(loc("grid"),guide.w,guide.h)
             G.glUniform4f(loc("strengths"),adjust.shadows.coerceIn(-100f,100f)/65f,
                 adjust.highlights.coerceIn(-100f,100f)/65f,adjust.blacks.coerceIn(-100f,100f)/85f,adjust.whites.coerceIn(-100f,100f)/85f)
@@ -92,29 +68,89 @@ internal class RawCompute194:RawGpu194.Driver {
             post.put(basic);post.put(1024,recipe.flags.toFloat())
             post.position(1024+20);post.put(recipe.grade)
             post.position(1024+64);post.put(recipe.curve);post.put(recipe.mixer)
+            field to table
+        }
+    }
+
+    /** LUTFormer reuses only the isolated context, transfer buffers and fence handling.
+     * The predictor and the spatial tone shader have independent input contracts. */
+    fun openFormer(cells:Int,entries:FloatArray,strength:Float) {
+        require(cells in 1..2_000_000 && entries.size==17*17*17*3 && strength>0f && strength<=1f)
+        openProgram(cells,entries.size*4,FormerGpu279.SHADER) {
+            bandSize=loc("bandSize")
+            G.glUniform1f(loc("strength"),strength)
+            // Use identical FP32 lattice positions on every GPU, including 0 and 255.
+            val coords=bytes(256*4)
+            val grid=coords.asFloatBuffer()
+            for(code in 0..255)grid.put(code/255f*16f)
+            val rgb=bytes(entries.size*4)
+            rgb.asFloatBuffer().put(entries)
+            coords to rgb
+        }
+    }
+
+    private fun openProgram(cells:Int,tableBytes:Int,source:String,tables:()->Pair<ByteBuffer,ByteBuffer>) {
+        check(display!=E.EGL_NO_DISPLAY && E.eglInitialize(display,IntArray(1),0,IntArray(1),0))
+        val configs=arrayOfNulls<EGLConfig>(1);val size=IntArray(1)
+        val attrs=intArrayOf(E.EGL_SURFACE_TYPE,E.EGL_PBUFFER_BIT,E.EGL_RENDERABLE_TYPE,0x40,E.EGL_NONE)
+        check(E.eglChooseConfig(display,attrs,0,configs,0,1,size,0)&&size[0]>0)
+        val conf=requireNotNull(configs[0])
+        ctx=E.eglCreateContext(display,conf,E.EGL_NO_CONTEXT,intArrayOf(E.EGL_CONTEXT_CLIENT_VERSION,3,E.EGL_NONE),0)
+        check(ctx!=E.EGL_NO_CONTEXT)
+        surface=E.eglCreatePbufferSurface(display,conf,intArrayOf(E.EGL_WIDTH,1,E.EGL_HEIGHT,1,E.EGL_NONE),0)
+        check(surface!=E.EGL_NO_SURFACE)
+        current {
+            check(value(G.GL_MAJOR_VERSION)*10+value(G.GL_MINOR_VERSION)>=31)
+            check(value(C.GL_MAX_COMPUTE_SHADER_STORAGE_BLOCKS)>=4)
+            val max=value(C.GL_MAX_SHADER_STORAGE_BLOCK_SIZE)
+            check(max>=maxOf(cells*4,tableBytes))
+            val shader=C.glCreateShader(C.GL_COMPUTE_SHADER)
+            try{
+                check(shader!=0);C.glShaderSource(shader,source);C.glCompileShader(shader)
+                val ok=IntArray(1)
+                C.glGetShaderiv(shader,C.GL_COMPILE_STATUS,ok,0)
+                check(ok[0]==C.GL_TRUE){C.glGetShaderInfoLog(shader)}
+                program=C.glCreateProgram();check(program!=0)
+                C.glAttachShader(program,shader);C.glLinkProgram(program)
+                C.glGetProgramiv(program,C.GL_LINK_STATUS,ok,0);check(ok[0]==C.GL_TRUE){C.glGetProgramInfoLog(program)}
+            }finally{C.glDeleteShader(shader)}
+            G.glUseProgram(program)
+            val (field,table)=tables()
             G.glGenBuffers(4,names,0)
             fun attach(i:Int,b:ByteBuffer?){
                 check(names[i]!=0)
                 G.glBindBuffer(ss,names[i])
-                G.glBufferData(ss,b?.capacity()?:plan.cells*4,b,G.GL_DYNAMIC_DRAW)
+                G.glBufferData(ss,b?.capacity()?:cells*4,b,G.GL_DYNAMIC_DRAW)
                 G.glBindBufferBase(ss,i,names[i])
             }
             attach(0,null);attach(1,null);attach(2,field);attach(3,table)
-            upload=bytes(plan.cells*4)
+            upload=bytes(cells*4)
         }
     }
     override fun compute(input:IntArray,top:Int,n:Int,marks:IntArray,stats:RawGpu194.Stats,check:()->Unit){
-        val count=input.size;val length=count*4
+        dispatch(input,0,input.size,marks,0,stats,check) {
+            G.glUniform2i(origin,0,top);G.glUniform2i(bandSize,w,n)
+            C.glDispatchCompute((w+7)/8,(n+7)/8,1)
+        }
+    }
+    fun former(input:IntArray,out:IntArray,start:Int,count:Int,stats:RawGpu194.Stats,check:()->Unit) {
+        dispatch(input,start,count,out,start,stats,check) {
+            G.glUniform1i(bandSize,count)
+            C.glDispatchCompute((count+127)/128,1,1)
+        }
+    }
+    private fun dispatch(input:IntArray,offset:Int,count:Int,marks:IntArray,dst:Int,stats:RawGpu194.Stats,
+                         check:()->Unit,issue:()->Unit){
+        val length=count*4
         current{
             check()
             val t0=System.nanoTime()
             val packed=requireNotNull(upload)
-            packed.asIntBuffer().put(input)
+            packed.asIntBuffer().put(input,offset,count)
             G.glBindBuffer(ss,names[0]);G.glBufferSubData(ss,0,length,packed)
             val t1=System.nanoTime()
             stats.upload+=t1-t0
-            G.glUniform2i(origin,0,top);G.glUniform2i(bandSize,w,n)
-            C.glDispatchCompute((w+7)/8,(n+7)/8,1)
+            issue()
             C.glMemoryBarrier(C.GL_SHADER_STORAGE_BARRIER_BIT or C.GL_BUFFER_UPDATE_BARRIER_BIT)
             val fence=G.glFenceSync(G.GL_SYNC_GPU_COMMANDS_COMPLETE,0)
             if(fence==0L){errorFree();error("fence create")}
@@ -134,7 +170,7 @@ internal class RawCompute194:RawGpu194.Driver {
             G.glBindBuffer(ss,names[1])
             val buf=G.glMapBufferRange(ss,0,length,G.GL_MAP_READ_BIT) as? ByteBuffer
                 ?:run{errorFree();error("map")}
-            try{buf.order(ByteOrder.nativeOrder()).asIntBuffer().get(marks,0,count)}
+            try{buf.order(ByteOrder.nativeOrder()).asIntBuffer().get(marks,dst,count)}
             finally{if(!G.glUnmapBuffer(ss)){errorFree();error("unmap")}}
             stats.read+=System.nanoTime()-t3
         }

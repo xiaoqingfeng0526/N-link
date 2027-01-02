@@ -79,7 +79,8 @@ object FinishJson {
     private const val JPEG_TONE_TAG = "AUTO_V1"
     fun toJson(value: FinishRecipe): JSONObject = JSONObject().apply {
         require(value.version == FinishRecipe.CURRENT_VERSION)
-        put("version", JPEG_TONE_WIRE56)
+        put("version", if(value.peopleRevision282!=null) 3 else JPEG_TONE_WIRE56)
+        value.peopleRevision282?.let { put("peopleRevision282",it) }
         put("jpegTone", JPEG_TONE_TAG)
         put("color", toJson(value.color))
         put("layout", toJson(value.layout))
@@ -96,18 +97,21 @@ object FinishJson {
         val version = if(obj.has("version"))
             obj.opt("version") as? Int ?: throw UnsupportedVersionException(obj.optInt("version", -1))
         else FinishRecipe.CURRENT_VERSION
-        if (version != FinishRecipe.CURRENT_VERSION && version != JPEG_TONE_WIRE56)
+        if ((version==3)!=obj.has("peopleRevision282") ||
+            (version != FinishRecipe.CURRENT_VERSION && version != JPEG_TONE_WIRE56 && version!=3))
             throw UnsupportedVersionException(version)
         val defaults = FinishRecipe()
         val color = if(obj.has("color")) readColorLayer(obj.getJSONObject("color")) else defaults.color
-        if ((version==JPEG_TONE_WIRE56)!=obj.has("jpegTone") ||
+        if ((version==JPEG_TONE_WIRE56 || version==3)!=obj.has("jpegTone") ||
             (version==JPEG_TONE_WIRE56 && obj.opt("version")!=JPEG_TONE_WIRE56))
             throw UnsupportedVersionException(version)
-        if (version == JPEG_TONE_WIRE56) {
+        if (version == JPEG_TONE_WIRE56 || version==3) {
             require(obj.get("jpegTone") == JPEG_TONE_TAG) { "当前版本不支持此 JPEG 光影算法，请更新后导入。" }
         }
         return FinishRecipe(
             version = FinishRecipe.CURRENT_VERSION,
+            peopleRevision282 = if(version==3) obj.opt("peopleRevision282") as? String
+                ?: throw IllegalArgumentException("缺少人物档案版本") else null,
             color = color,
             layout = obj.optJSONObject("layout")?.let(::readLayoutLayer) ?: defaults.layout,
             marks = obj.optJSONObject("marks")?.let(::readMarksLayer) ?: defaults.marks,
@@ -247,7 +251,7 @@ object FinishJson {
     private fun portraitStep(p:PortraitLayer):JSONObject {
         require(!p.combined)
         // A legacy reader must fail closed rather than change the chosen person.
-        val schema=if(p.projectedMain243) { if(p.anchor183==null)5 else 6 }
+        val schema=if(p.faceStrengths282.isNotEmpty())7 else if(p.projectedMain243) { if(p.anchor183==null)5 else 6 }
             else if(p.anchor183==null)1 else 3
         return JSONObject().put("schema",schema).put("algorithm",p.algorithm)
             .put("revision",p.revision).put("models",p.models).put("strength",p.strength)
@@ -257,6 +261,7 @@ object FinishJson {
                     put("source",p.selectedSource)
                     put("selected",JSONArray(p.selected))
                     p.anchor183?.let { put("anchor183",it) }
+                    if(schema==7)put("faceStrengths282",JSONArray(p.faceStrengths282))
                 }
             }
     }
@@ -267,7 +272,16 @@ object FinishJson {
         require(p.opt("revision") is String && p.opt("models") is String && p.opt("strength") is Number &&
             (!p.has("source") || p.opt("source") is String) &&
             (!p.has("nativeTexture") || p.opt("nativeTexture") is Boolean)){"人像参数类型错误"}
-        val anchored=schema==3 || schema==6
+        val anchored=schema==3 || schema==6 || schema==7
+        require((schema==7)==p.has("faceStrengths282")){"缺少人物独立参数"}
+        val levels=if(schema==7) p.getJSONArray("faceStrengths282").let { values ->
+            require(values.length() in 1..16)
+            List(values.length()){ i ->
+                val n=values.opt(i) as? Number ?: throw IllegalArgumentException("人物强度无效")
+                require(n.toDouble()>0 && n.toDouble()<=1)
+                n.toFloat()
+            }
+        } else emptyList()
         require(!p.has("steps") && (((schema==1||schema==5)&&!p.has("anchor183")) ||
             (anchored && p.opt("anchor183") is String))){"不支持此人像配方版本"}
         val faces=if(p.has("selected"))p.getJSONArray("selected")else null
@@ -278,7 +292,7 @@ object FinishJson {
             strength.toFloat(),com.nikonlink.portrait.api.Target.valueOf(p.getString("target")),
             p.optString("source"),List(faces?.length()?:0){faces!!.opt(it) as? Int ?: throw IllegalArgumentException("人脸序号无效")},p.optBoolean("nativeTexture",false),
             anchor183=if(anchored)p.getString("anchor183") else null,
-            projectedMain243=schema==5||schema==6)
+            projectedMain243=schema==5||schema==6,faceStrengths282=levels)
     }
     private fun readPortrait(p:JSONObject):PortraitLayer {
         if(p.opt("schema")!=4)return readStack208(p)
@@ -291,8 +305,9 @@ object FinishJson {
         if(p.opt("schema")!=2)return readPortraitStep(p)
         require(p.keys().asSequence().all{it=="schema"||it=="steps"}){"不能混合单项和组合人像记录"}
         val a=p.getJSONArray("steps")
-        require(a.length() in 2..PortraitLayer.SLOT_COUNT){"人像组合必须包含两至五项"}
+        require(a.length() in 2..PortraitLayer.MAX_STEPS282){"人像组合项数无效"}
         val steps=List(a.length()){readPortraitStep(a.getJSONObject(it))}
+        require(steps.size<=PortraitLayer.SLOT_COUNT || steps.all { it.personBound282 })
         // Reject corrupt or duplicate slots. Never silently remove the conflicting effect.
         return steps.first().copy(additional=steps.drop(1))
     }
@@ -314,7 +329,11 @@ object FinishJson {
                 .put("migratedDomain",a.migratedDomain).put("retainedRecord",a.retainedRecord))
         }
         value.aes?.let{a->
-            put("aes",JSONObject().put("schema",1).put("style",a.styleId)
+            // Keep schema 1 byte-identical. Older readers reject schema 2 instead of dropping a layer.
+            if(a.isFormer)a.requireSupported()
+            if(a.isFormer)put("aes",JSONObject().put("schema",2).put("model",AesLook.LUT_FORMER)
+                .put("strength",a.strength))
+            else put("aes",JSONObject().put("schema",1).put("style",a.styleId)
                 .put("strength",a.strength).put("localStrength",a.localStrength))
         }
         value.reshape?.let { put("reshape48",it) }
@@ -373,13 +392,19 @@ object FinishJson {
         if(!obj.has("aes"))return null
         val a=obj.getJSONObject("aes")
         val id=a.opt("style") as? String
-        require(a.opt("schema")==1 && id!=null && AesStyle.fromWireId(id)!=null){"此自动调色配方已失效，请重新选择风格。"}
         fun strength(key:String):Float {
             if(!a.has(key))return 1f
             val value=(a.opt(key) as? Number)?.toDouble()
             require(value!=null && value in 0.0..1.0){"自动调色强度无效"}
             return value.toFloat()
         }
+        if(a.opt("schema")==2) {
+            require(a.opt("model")==AesLook.LUT_FORMER && !a.has("style") && !a.has("localStrength")){
+                "无法识别智能调色模型或参数。"
+            }
+            return AesLook.former(strength("strength"))
+        }
+        require(a.opt("schema")==1 && !a.has("model") && id!=null && AesStyle.fromWireId(id)!=null){"此自动调色配方已失效，请重新选择智能调色。"}
         return AesLook(id,strength("strength"),strength("localStrength"))
     }
 

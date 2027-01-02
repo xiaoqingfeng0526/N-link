@@ -39,7 +39,6 @@ internal object LiveColorPreview {
     private external fun nativeClose(handle:Long)
     private external fun nativeFirst123(handle:Long):Boolean
     private external fun nativePortrait109(handle:Long,words:IntArray?,counts:IntArray?,gains:FloatArray?):Boolean
-    private external fun nativeAes(handle:Long,params:FloatArray?,validation:IntArray?,strength:Float,local:Float):Int
 
     /** Integer-aligned, compositor-only crop/quarter-turn. Exact export implementation remains independent. */
     fun liveGeometry(c:PhotoCrop)=c.straighten==0f&&c.perspective.isIdentity
@@ -60,11 +59,7 @@ internal object LiveColorPreview {
     }
     fun supported(d:FinishIo.Decoded,r:FinishRecipe):Boolean{
         if(r.color.reshape!=null||r.color.portrait?.active==true||r.color.staticBase?.active==true||r.color.skinGuard?.active==true)return false
-        val predicts=r.color.aes?.active==true
-        // The resident global guide requires the styled prefix. Until that exact GPU path
-        // is qualified, use the absolute-coordinate preview worker for these combinations.
-        if(predicts&&(BasicTone.needsGuide(r.color.adjust.basic)||d.bitmap.hasAlpha()||
-            d.bitmap.width.toLong()*d.bitmap.height>1_500_000L))return false
+        if(r.color.aes?.active==true)return false
         val c=r.color
         val detail=c.detail
         val masks=r.photoLocal.masks.filter{it.affectsPixels&&(!it.kind.requiresRaster||it.raster!=null)}
@@ -141,9 +136,6 @@ internal object LiveColorPreview {
         private var liveGuideEpoch=0L
         private var lastResidentGuide:GuideKey?=null
         private var lastGuideGpu=false
-        private var lastAes:AesCoefficients?=null
-        private var aesLease:AutoCloseable?=null
-        private var lastAesSettings:AesLook?=null
         private var field109:PortraitLive109?=null
         private var lease109:AutoCloseable?=null
         internal fun dropPortrait109():Boolean {
@@ -173,46 +165,9 @@ internal object LiveColorPreview {
             return ok
         }
 
-        private fun configureAes(style:AesLook?,encoded:AesCoefficients?):Boolean{
-            val active=style?.takeIf{it.active}
-            if(active==null&&lastAesSettings==null)return true
-            if(active!=null&&encoded==null)return false
-            if(active==lastAesSettings&&(active==null||lastAes===encoded))return true
-            if(active!=null&&aesLease==null)
-                aesLease=ExportPressure.reserveGraph(ExportPressure.RenderBudget(1024L*1024,previewAesBytes()))?:return false
-            val change=active!=null&&encoded!==lastAes
-            val config=if(change){
-                val a=requireNotNull(encoded)
-                require(a.knots==33&&a.depth==8&&a.width==16&&a.height==16)
-                a.curves+a.affine+a.grid
-            }else null
-            val proof=if(change){
-                val a=requireNotNull(encoded)
-                val sample=IntArray(35){i->
-                    0xff000000.toInt() or (((i*47+11)%256) shl 16) or (((i*97+55)%256) shl 8) or ((i*37+1)%256)
-                }
-                for(j in 0..4){
-                    val row=sample.copyOfRange(j*7,(j+1)*7)
-                    AesRender.row(row,a,requireNotNull(active).copy(strength=.57f,localStrength=.83f),2,3+j,19,13)
-                    row.copyInto(sample,j*7)
-                }
-                sample
-            }else null
-            val path=try{nativeAes(token,config,proof,active?.strength?:0f,active?.localStrength?:0f)}
-                catch(_:UnsatisfiedLinkError){0}
-            if(path==0)return false
-            if(change){
-                lastAes=encoded
-                RapidPreviewLab.record(if(path==2)"aes-live-fp32-3d-texture" else "aes-live-manual-volume",0)
-            }else if(active!=null)RapidPreviewLab.record("aes-live-strength-uniform",0)
-            lastAesSettings=active
-            return true
-        }
-        private fun previewAesBytes()=width.toLong()*height*4L+4L*1024*1024
-
-        fun draw(recipe:FinishRecipe,frameNs:Long,dragging:Boolean=false,aes:AesCoefficients?=null,
+        fun draw(recipe:FinishRecipe,frameNs:Long,dragging:Boolean=false,
                  display18:Pair<Float,Float>?=null, timing91:LongArray?=null,portrait109:PortraitLive109?=null):Boolean{
-            if(token==0L||!configureAes(recipe.color.aes,aes))return false
+            if(token==0L||recipe.color.aes?.active==true)return false
             if((portrait109!=null&&!dragging)||!configure109(recipe,portrait109))return false
             val trace=RapidPreviewLab.profiling
             val begin=if(trace)System.nanoTime() else 0L
@@ -338,7 +293,7 @@ internal object LiveColorPreview {
         override fun close(){
             val x=token;token=0L
             try{if(x!=0L)nativeClose(x)}catch(_:UnsatisfiedLinkError){/* CPU fallback */}
-            finally{lease109?.close();lease109=null;field109=null;aesLease?.close();aesLease=null;lastAes=null}
+            finally{lease109?.close();lease109=null;field109=null}
         }
     }
 }

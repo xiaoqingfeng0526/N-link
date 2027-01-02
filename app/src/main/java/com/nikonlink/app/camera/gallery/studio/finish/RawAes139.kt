@@ -11,7 +11,7 @@ internal object RawAes139 {
     internal fun display(r:FinishRecipe):FinishRecipe? {
         val c=r.color
         val a=c.aes?:return null
-        if(!a.active || a.style==null || a.strength !in 0f..1f || a.localStrength !in 0f..1f)return null
+        if(!a.active || !a.isFormer || a.strength !in 0f..1f || a.localStrength!=1f)return null
         val tail=r.copy(color=c.copy(aes=null))
         return tail.takeIf{RawPoint138.acceptsTail139(it,true)}
     }
@@ -19,7 +19,7 @@ internal object RawAes139 {
 
     /** Owned, opaque sRGB raster. Same point kernel as full CPU export, before
      * the photographic transform. Avoid a second full tile allocation. */
-    internal fun applyOwned(b:Bitmap,x:Int,y:Int,w:Int,h:Int,coeff:AesCoefficients,
+    internal fun applyOwned(b:Bitmap,x:Int,y:Int,w:Int,h:Int,coeff:com.nikonlink.app.camera.gallery.export.CubeLut,
                             style:AesLook,checkpoint:()->Unit){
         require(b.isMutable && b.config==Bitmap.Config.ARGB_8888 && !b.hasAlpha() && b.colorSpace?.isSrgb==true)
         require(x>=0 && y>=0 && x<=w-b.width && y<=h-b.height)
@@ -28,7 +28,7 @@ internal object RawAes139 {
             checkpoint()
             if(Thread.currentThread().isInterrupted)throw InterruptedException()
             b.getPixels(line,0,line.size,0,row,line.size,1)
-            AesRender.row(line,coeff,style,x,y+row,w,h)
+            for(i in line.indices)line[i]=coeff.packedExact(line[i],style.strength)
             b.setPixels(line,0,line.size,0,row,line.size,1)
         }
     }

@@ -38,7 +38,7 @@ internal class LxLive87 private constructor(
         if(current() && LxDiscovery87.inspect(port)==route && current())
             port.side.reply(p.response(false))
     }
-    private fun activate(wire:Lx65Wire) {
+    private fun activate(wire:Lx65Wire, onReady:(Long)->Unit) {
         val p=checkNotNull(pending)
         remaining()
         check(port.side.isolated(p.generation)) { "旧监看数据未完成隔离" }
@@ -52,8 +52,9 @@ internal class LxLive87 private constructor(
         check(port.side.reply(p.response(true))) { "监看 READY 未获确认" }
         remaining()
         previous=p.generation
+        onReady(previous)
     }
-    fun receive(wire:Lx65Wire, tick:()->Unit) {
+    fun receive(wire:Lx65Wire, onReady:(Long)->Unit = {}, tick:()->Unit) {
         check(!used && !closed.get())
         used=true
         require(wire.matches87(binding,mode.maxAu) && wire.maxRecordBytes==recordBytes)
@@ -61,14 +62,14 @@ internal class LxLive87 private constructor(
         // an AU buffer. A 1024-byte record limit never truncates a larger AU.
         val data=ByteArray(recordBytes)
         try {
-            activate(wire)
+            activate(wire, onReady)
             while(!stopped() && !closed.get()) {
                 check(valid) { "监看连接已更换" }
                 val offer=port.side.poll()
                 if(offer!=null) {
                     check(valid)
                     take(offer)
-                    activate(wire)
+                    activate(wire, onReady)
                 }
                 if(stopped() || closed.get()) break
                 check(valid)
@@ -78,7 +79,7 @@ internal class LxLive87 private constructor(
                 if(n==0) {
                     val next=port.side.poll() ?: throw IOException("专用监看无数据，需重新协商")
                     take(next)
-                    activate(wire)
+                    activate(wire, onReady)
                     continue
                 }
                 if(n !in 1..data.size) throw IOException("专用监看读取失败")

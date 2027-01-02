@@ -122,7 +122,7 @@ internal object OriginalPixelsLab {
                         val request=requireNotNull(request55)
                         request.requireSource(owner.toString(),d.editorSourceSha,baseReader.width,baseReader.height,d.originalOrientation)
                         val grade=request.resolve({latest55}) {
-                            requireNotNull(io55).liveAes(d,colorRecipe55,check)
+                            requireNotNull(io55).liveLut(d,colorRecipe55,check)
                         }
                         // Reject a source replaced during initial region open or whole-photo analysis.
                         EditorProxyStore(context).requireCurrent(owner,requireNotNull(d.editorSourceSha),check)

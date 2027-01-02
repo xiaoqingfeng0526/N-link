@@ -1071,13 +1071,8 @@ internal fun rememberPreview(store: FinishStore, photo: Uri?, recipe: FinishReci
                             candidate && target!=null && target.display.width in 1 until input.bitmap.width &&
                                 target.display.height in 1 until input.bitmap.height
                         }
-                        val requiresAes=next.color.aes?.active==true
-                        val aes=if(candidate&&requiresAes)try {
-                            withContext(store.editDispatcher){store.io.liveAes(input,next){ensureActive()}}
-                        }catch(e:CancellationException){throw e}catch(_:BaseColorUnavailable){null}
-                        else null
                         if(image.previewRequest!=request)return@collect
-                        val eligible=candidate&&(!requiresAes||aes!=null)
+                        val eligible=candidate&&next.color.aes?.active!=true
                         if(releaseExact&&image.previewEpoch==epoch)fallback.trySend(CpuPreviewRequest(next,false,viewFit,t0,epoch))
                         val route=if(portrait109!=null)"gpu-portrait109" else if(fast)"gpu-live" else if(releaseExact)"gpu-release" else "full"
                         if(gpu!=null&&(opened!==target||trim.getAndSet(false))){
@@ -1119,7 +1114,7 @@ internal fun rememberPreview(store: FinishStore, photo: Uri?, recipe: FinishReci
                                     // Same full-resolution source and exact GPU kernels in both
                                     // phases: an unchanged release re-presents a resident result.
                                     if(timing91!=null)timing91[0]=System.nanoTime()
-                                    val drawn=gpu?.draw(next,pts,fast||releaseExact,aes,sample18,timing91,portrait109)==true
+                                    val drawn=gpu?.draw(next,pts,fast||releaseExact,sample18,timing91,portrait109)==true
                                     // Begin the consumer check without waiting for main coroutine resumption.
                                     // This is the only cross-thread operation: View.post, not view state or a latch.
                                     if(drawn && (portrait109!=null || confirm250) && lane117?.commit==true)
@@ -1172,7 +1167,7 @@ internal fun rememberPreview(store: FinishStore, photo: Uri?, recipe: FinishReci
                                             image.waiting[retry]=LiveFrame(RapidPreviewLab.Frame(kind,uri.toString(),
                                                 route,input.bitmap.width,input.bitmap.height,t0,retry),next,epoch,true)
                                             withContext(LiveColorPreview.owner){
-                                                if(opened===target)gpu?.draw(next,retry,releaseExact,aes,sample18)
+                                                if(opened===target)gpu?.draw(next,retry,releaseExact,sample18)
                                             }
                                             target.display.postInvalidateOnAnimation()
                                             delay(150)

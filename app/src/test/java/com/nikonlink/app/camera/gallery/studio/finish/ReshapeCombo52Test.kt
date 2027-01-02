@@ -6,7 +6,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ReshapeCombo52Test {
-    private val aes=AesLook(AesStyle.FLUX.wireId,.82f,.67f)
+    private val aes=AesLook.former(.82f)
     private val cube=ColorLayer(source=ColorSource.CUBE,cubePath="photo.cube",cubeSha256="a".repeat(64))
     private val both=cube.copy(aes=aes)
     private val output=ExportLayer(sizeMode=SizeMode.SOURCE)

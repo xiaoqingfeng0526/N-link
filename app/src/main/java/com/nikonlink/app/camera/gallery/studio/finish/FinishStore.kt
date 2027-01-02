@@ -601,9 +601,15 @@ class FinishStore @Inject constructor(
         val profile244=if(job.automatic)ShotProfile244().also{meter47.shot244=it} else null
         val portraitEpoch48=portraitEpoch53()
         var outputCommitted=false
+        var personEdit282:FinishRecipe?=null
         suspend fun finishOutput(output:Uri){
             withContext(editDispatcher){
-                studio.finish(job,sourceUri(output.toString()))
+                val applied=personEdit282
+                if(applied==null) studio.finish(job,sourceUri(output.toString()))
+                else database.runInTransaction(Runnable {
+                    studio.finish(job,sourceUri(output.toString()))
+                    PeopleEdit282.retain(studio,job,applied)
+                })
                 outputCommitted=true
                 if(job.automatic) {
                     previous45.published(job.value())
@@ -641,6 +647,9 @@ class FinishStore @Inject constructor(
                     return
                 }
             }
+            check(job.automatic || snapshot.peopleRevision282==null) {
+                "这张照片的专属美颜尚未保存，请先完成自动出片，或重新选择手动配方。"
+            }
             // A recovered visible copy went through the original publication seal above.
             // A fresh render, including one with a pending reservation, must prove the source.
             val capture170=if(job.automatic && original.uri.scheme=="file") {
@@ -669,8 +678,8 @@ class FinishStore @Inject constructor(
             val before126=if(head126)System.nanoTime()else 0L
             writer.checkBaseAdmission(snapshot,original.uri){ensureActive()}
             val after126=if(head126)System.nanoTime()else 0L
-            val receipt127=if(head126 && snapshot.color.aes?.active==true)AesStudent.openReceipt127()else null
-            val photo=if(quick&&original.name.endsWith(".nef",true)){
+            val receipt127=if(head126 && snapshot.color.aes?.let{it.active&&it.isFormer}==true)LutFormer.openReceipt127()else null
+            val photo=if(quick&&snapshot.peopleRevision282==null&&original.name.endsWith(".nef",true)){
                 val taken=original.uri.path?.let{java.io.File(it)}?.takeIf{original.uri.scheme=="file"}
                 val embedded=taken?.let { f->java.io.FileInputStream(f).use{
                     NefEmbeddedPreview.completePreview(it.channel,f.length())
@@ -700,7 +709,7 @@ class FinishStore @Inject constructor(
             }==true)error("自动出片不能复用上一张照片的人脸编号，请重新选择自动人像配方。")
             var maskLease12:MaskEpochGuard12.Lease?=null
             if(job.automatic&&snapshot.automaticMasks.isNotEmpty())meter47.stage("生成 AI 蒙版")
-            val p=if(job.automatic&&snapshot.automaticMasks.isNotEmpty())
+            val masks282=if(job.automatic&&snapshot.automaticMasks.isNotEmpty())
                 AutoMaskResolver.resolve(context,writer,photo,snapshot,::onWarning,
                     requireRaw47 = !quick && job.name.endsWith(".nef", true) &&
                         snapshot.export.sizeMode == SizeMode.SOURCE){maskLease12=it}
@@ -708,8 +717,13 @@ class FinishStore @Inject constructor(
             if(watch&&maskLease12!=null)stamp(job.ticket,"mask_resolved_ns")
             if(maskLease12!=null)withContext(editDispatcher){
                 AutoMaskResolver.checkLease12(maskLease12)
-                rawLinks47.retainApplied(job,snapshot,p)
+                rawLinks47.retainApplied(job,snapshot,masks282)
             }
+            val p=if(job.automatic && snapshot.peopleRevision282!=null){
+                meter47.stage("匹配人物美颜预设")
+                PeopleMatch282.resolve(context,writer,photo,masks282,::onWarning){ensureActive()}
+                    .also{ personEdit282=it }
+            }else masks282
             val p5Local=job.automatic&&job.destination.isBlank()&&p.export.sizeMode==SizeMode.SOURCE&&
                 trace?.variant=="F-local-gpu"&&p.photoLocal.masks.any{it.affectsPixels&&it.spatial}&&
                 context.packageName in setOf("com.nikonlink.app.p4lab","com.nikonlink.app.p12raw42051")
@@ -733,9 +747,10 @@ class FinishStore @Inject constructor(
                 job.ticket,reserved,
                 renderReady={
                     capture170?.invoke()
+                    if(job.automatic)snapshot.peopleRevision282?.let{PeopleMatch282.current(context,it)}
                     if (capture170 != null && maskLease12 != null && !quick && job.name.endsWith(".nef", true)) {
                         AutoMaskResolver.checkLease12(maskLease12)
-                        RawMask180.retain(database, studio, job, snapshot, p)
+                        RawMask180.retain(database, studio, job, snapshot, masks282)
                     }
                     release()
                 },reserve={studio.publishing(job.ticket,it.toString())},
@@ -750,7 +765,7 @@ class FinishStore @Inject constructor(
             release()
             finishOutput(output)
             // Only completed renders count. Neither receipt replay nor a failed publication is a sample.
-            if(job.automatic && width240>0 && height240>0) {
+            if(job.automatic && snapshot.peopleRevision282==null && width240>0 && height240>0) {
                 val elapsed240=android.os.SystemClock.elapsedRealtime()-started240
                 editorScope.launch {
                     try { shotTime240.saved(snapshot,quick,job.name,width240,height240,elapsed240,embedded=quickInput!=null,profile244=profile244) }
@@ -903,7 +918,7 @@ class FinishStore @Inject constructor(
         }
         val current=recipe.value
         val next=current.copy(color=current.color.copy(
-            portrait=source?.portrait?.takeIf { it.active }?.forAuto(),
+            portrait=source?.portrait?.takeIf { it.active }?.portableAuto282(),
             skinGuard=source?.skinGuard?.takeIf { it.active }?.forAuto(),
             reshape=source?.reshape?.let(ReshapeHistory48::forAuto)))
         val ticket=next.copy(export=autoStudio.value.output)
@@ -975,7 +990,17 @@ class FinishStore @Inject constructor(
             onWarning(recipeWarning196)
             return null
         }
-        return config.recipe(recipe.value,previous)
+        val base=config.recipe(recipe.value,previous)?:return null
+        if(config.source==StudioSource.ORIGINAL)return base
+        val generation=try { People282.revision(context) } catch(_:Exception) {
+            onWarning("本机人物档案暂时不可用，仅保留原片。请检查人物管理。")
+            return null
+        }
+        if(generation!=null && base.export.ultraHdr){
+            onWarning("按人物美颜与 HDR 不兼容，仅保留原片。请改用 SDR 或关闭按人物美颜。")
+            return null
+        }
+        return PeopleMatch282.freeze(base,config.source,generation)
     }
 
     internal fun captureSnapshot11():Pair<com.nikonlink.app.camera.gallery.StudioIntakeActivation,Pair<FinishRecipe?,AutoDelivery11>?> {
@@ -1101,7 +1126,7 @@ class FinishStore @Inject constructor(
                 (config.source==StudioSource.CURRENT && unreadableCurrent196))return null
             result
         }
-        if (config.enabled && next == null) onWarning(if (config.source == StudioSource.FIXED)
+        if (config.enabled && next == null && config.recipe(recipe.value,previous)==null) onWarning(if (config.source == StudioSource.FIXED)
             "尚未选择固定预设，保留已接收照片。" else "没有此前成功应用的效果，保留已接收照片。")
         return next
     }
@@ -1125,16 +1150,16 @@ class FinishStore @Inject constructor(
         catch(_:LinkageError){android.util.Log.w("NLinkHTP14","capturePrefetch33 unavailable")}
     }
 
-    /** Separate from the portrait prefetch. Only the small student graph is opened.
+    /** Separate from portrait prefetch. Only the bundled LUT predictor is opened.
      * The foreground always re-enters checkBaseAdmission, even on a successful load. */
     internal fun prewarmAes127(snapshot:FinishRecipe) {
         if(!com.nikonlink.app.BuildConfig.DEBUG || !com.nikonlink.app.BuildConfig.NLINK_HTP14)return
-        val style=snapshot.color.aes?.takeIf{it.active}?:return
+        if(snapshot.color.aes?.let{it.active&&it.isFormer}!=true)return
         if(snapshot.export.ultraHdr || snapshot.color.staticBase?.active==true)return
         try {
             if(!java.io.File(context.cacheDir,"clock124").isFile ||
                !java.io.File(context.cacheDir,"warm127").isFile)return
-            AesStudent.request127(context,style,{
+            LutFormer.request127(context,{
                 val p=ExportPressure.packetPressure76()
                 RenderMemory.remainingHeap()>=(96L shl 20) && !p.low && p.thermal in 0..1 &&
                     p.held>=0 && p.available>=p.held && p.available-p.held>=(768L shl 20) &&

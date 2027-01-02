@@ -26,7 +26,7 @@ class SkinNative52Test {
     private val layer=PortraitLayer("textured","v1","b".repeat(64),1f,Target.SELECTED_THIS_IMAGE,
         sha,listOf(1),nativeTexture=true)
     private val look=ColorLayer(source=ColorSource.CUBE,portrait=layer,skinGuard=guard,
-        aes=AesLook(AesStyle.FLUX.wireId))
+        aes=AesLook.former())
     private val source=FinishRecipe(color=look,export=ExportLayer(sizeMode=SizeMode.SOURCE))
 
     @Test fun nativeNeedsSourceAndValidatedGeometry() {
@@ -69,7 +69,7 @@ class SkinNative52Test {
     }
 
     @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    fun nativeBandThenAesAndCubeRestoresOnlySelectedRetouchAcrossStripBoundary() {
+    fun nativeBandThenLutFormerAndCubeRestoresOnlySelectedRetouchAcrossStripBoundary() {
         val frame=FrameKey(sha,160,96,6,"optics-off",PortraitHost.ANALYSIS)
         val owner=SkinGuard44.Owner(frame,PortraitHost.exportModelGeneration12(),guard.selection(),sha)
         val faces=listOf(4,44).mapIndexed { id,x ->
@@ -84,10 +84,13 @@ class SkinNative52Test {
         assertSame(faces,skin.borrow(frame,owner.modelGeneration,80,48))
         assertThrows(IllegalArgumentException::class.java) { skin.borrow(frame,owner.modelGeneration+1,80,48) }
         assertThrows(IllegalArgumentException::class.java) { skin.borrow(frame,owner.modelGeneration,80,47) }
-        val aes=AesCoefficients(floatArrayOf(0f,.55f,0f,1f,0f,.6f),FloatArray(12),FloatArray(96),2,2,2,2)
+        val aes=com.nikonlink.app.camera.gallery.export.CubeLut.fromPlanarRgb(17,FloatArray(3*4913){ i->
+            val index=i%4913
+            when(i/4913){0->index%17*.55f;1->index/17%17*1f;else->index/289*.6f}/16f
+        })
         val cube=requireNotNull(CubeLut.parse("LUT_3D_SIZE 2\n"+listOf(
             "0 0 0","0 0 1","0 1 0","0 1 1","1 0 0","1 0 1","1 1 0","1 1 1").joinToString("\n")))
-        val prepared=BaseColorRuntime.Prepared(null,aes,{}).also{it.skin44=skin}
+        val prepared=BaseColorRuntime.Prepared(null,null,{}).also{it.former=aes}.also{it.skin44=skin}
         val original=0xffac7652.toInt()
         val retouched=0xffb07a56.toInt()
         val delta=NativePhoto.Field().apply {

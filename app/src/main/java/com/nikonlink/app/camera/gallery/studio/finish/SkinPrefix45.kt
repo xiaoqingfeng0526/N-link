@@ -11,7 +11,7 @@ import com.nikonlink.app.camera.gallery.export.CubeLut
 internal class SkinPrefix45(private val available:()->Long = { RenderMemory.remainingHeap() }) {
     private data class Key(
         val neutral: Bitmap, val generation:Int, val skin:SkinGrade44, val epoch:Long,
-        val pose:ColorLayer, val prediction:AesCoefficients?, val cube:CubeLut?
+        val pose:ColorLayer, val prediction:CubeLut?, val cube:CubeLut?
     )
     internal class Pair45(val before:Bitmap, private val after:Bitmap) {
         fun thaw()=requireNotNull(after.copy(Bitmap.Config.ARGB_8888,true))
@@ -46,7 +46,7 @@ internal class SkinPrefix45(private val available:()->Long = { RenderMemory.rema
                 additional=layer.additional.map { it.copy(selected=it.selected.toList()) })
         }
         val key=Key(source,source.generationId,requireNotNull(skin),PortraitHost.exportModelGeneration12(),
-            color.copy(skinGuard=null,portrait=frozen),p.prediction,cube)
+            color.copy(skinGuard=null,portrait=frozen),p.former,cube)
         if(sub!=key){clear();sub=key}
         return true
     }

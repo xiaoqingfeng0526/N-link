@@ -49,6 +49,9 @@ internal fun FinishEditor(
     val saved by store.sampleDraft.collectAsStateWithLifecycle()
     val applied by store.recipe.collectAsStateWithLifecycle()
     val config by store.autoStudio.collectAsStateWithLifecycle()
+    val people282=if(source==null)rememberPeople282(store) else RegistryRead282()
+    val perPerson282=people282.state?.enabled==true && config.source!=StudioSource.ORIGINAL
+    val hdrPeople282=source==null && config.output.ultraHdr && people282.state?.enabled!=false
     val presets by store.presets.collectAsStateWithLifecycle()
     val lastJob = remember(store) { store.latestAutomatic }
     val previous by lastJob.collectAsStateWithLifecycle(initialValue = null)
@@ -348,7 +351,8 @@ internal fun FinishEditor(
     }
 
     if (savePreset) SaveStudioPreset(recipe.meta.displayName,
-        rebindFaces = recipe.color.portrait?.steps?.any { it.selectedSource.isNotEmpty() }==true, onClose = { savePreset = false }) { name ->
+        rebindFaces = recipe.color.portrait?.let { !it.personBound282 && it.steps.any { s -> s.selectedSource.isNotEmpty() } }==true,
+        peopleSnapshot = recipe.color.portrait?.personBound282==true, onClose = { savePreset = false }) { name ->
         store.savePreset(name, recipe)
     }
     sheet?.let { page ->
@@ -357,7 +361,10 @@ internal fun FinishEditor(
             auto = it
             if (!it) store.pipeline.cancel()
         }, if (source == null) config.output else recipe.export,
-            { if (source == null) store.configureAuto(config.copy(output = it)) else edit(recipe.copy(export = it), "output") },
+            { if (source != null) edit(recipe.copy(export = it), "output")
+              else if (it.ultraHdr && !config.output.ultraHdr && people282.state?.enabled!=false)
+                  store.onWarning("请先确认按人物模式已关闭，再开启自动出片 HDR。")
+              else store.configureAuto(config.copy(output = it)) },
             { sheet = it }, ::publish,
             gallery = {
                 sheet = null
@@ -365,7 +372,8 @@ internal fun FinishEditor(
                     .onFailure { pick(Pick.PHOTO) }
             },
             file = { sheet = null; pick(Pick.PHOTO) },
-            sample = if (samplePhoto == null) null else { { sheet = null; setSample(null) } })
+            sample = if (samplePhoto == null) null else { { sheet = null; setSample(null) } },
+            hdrPeople282=hdrPeople282)
     }
     if (!state.visible) return
     val c = NLinkTheme.colors
@@ -1426,11 +1434,17 @@ internal fun FinishEditor(
             AutoStudioHeader(config, folded && canFold, canFold, state.autoDownload, status, onSettings = {
                 host?.switchToTab(com.nikonlink.app.MainActivity.TAB_SETTINGS)
             }, onFold = { folded = !folded }, onPower = {
-                store.configureAuto(config.copy(enabled = !config.enabled))
+                if(!config.enabled && hdrPeople282 && config.source!=StudioSource.ORIGINAL)
+                    sheet=Sheet.OUTPUT
+                else store.configureAuto(config.copy(enabled = !config.enabled))
             }, onSource = { sheet = Sheet.SOURCE }, onOutput = { sheet = Sheet.OUTPUT }, onQueue = { sheet = Sheet.QUEUE },
                 onDelivery={ store.configureAuto(config.copy(delivery=it)) },
-                intakeLabel=state.intakeLabel, onIntake=callbacks.onIntake)
-            if(!(folded && canFold) && effective!=null && !effective.export.pendingOutput154 &&
+                intakeLabel=state.intakeLabel, onIntake=callbacks.onIntake,
+                peopleControl={ People282Entry(store, recipe.color.portrait, autoPage=true,read=people282) })
+            if(perPerson282 && config.output.ultraHdr)
+                Text("按人物美颜与 HDR 冲突，请在出片设置关闭 HDR 或关闭按人物模式。",
+                    Modifier.padding(horizontal=12.dp),color=MaterialTheme.colorScheme.error)
+            if(!(folded && canFold) && people282.state?.enabled==false && effective!=null && !effective.export.pendingOutput154 &&
                 (config.source!=StudioSource.CURRENT || store.unreadableRecipe196()==null)) {
                 val revision240 by store.shotTime240.changes.collectAsStateWithLifecycle()
                 key(effective,config.delivery) {
@@ -1453,9 +1467,10 @@ internal fun FinishEditor(
             val sourceLabel = if (config.source == StudioSource.FIXED) config.fixed?.meta?.displayName
                 ?: config.source.label else config.source.label
             val label = when {
-                showingDraft && saved != null -> "草稿预览 · 未应用"
+                showingDraft && saved != null -> if(perPerson282) "草稿 · 未应用，未模拟专属美颜" else "草稿预览 · 未应用"
                 config.unresolvedSource197 -> "预览原图 · 请重新选择效果来源"
                 effective == null -> "预览原图 · 尚无$sourceLabel"
+                perPerson282 -> "样片预览 · 未模拟专属美颜"
                 else -> "生效来源预览 · $sourceLabel"
             }
             Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1551,6 +1566,10 @@ internal fun FinishEditor(
                             if (!busy) when (panel) {
                                 null -> Unit
                                 Panel.COLOR -> {
+                                    photo?.let { uri->key(uri){
+                                        AesLookControls(StudioPhoto(uri),store,recipe,
+                                            {c->edit(recipe.copy(color=c),"aes-base")},::gesture,autoDraft=true)
+                                    }} ?: Hint("选择一张样片后可设置智能调色模型。")
                                     Colors(preview.input, recipe.color, files, ::pick, store.library, {
                                         runCatching { tree.launch(null) }.onFailure { message = "无法打开系统文件夹选择器" }
                                     }, looks, { item, existing ->

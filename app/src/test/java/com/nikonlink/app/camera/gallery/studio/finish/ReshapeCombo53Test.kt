@@ -10,7 +10,7 @@ class ReshapeCombo53Test {
     private val sha="a".repeat(64)
     private val shape=ReshapeHistory48.capture(listOf(Reshape24.Edit(slim=45,chin=100)),listOf(face),null,sha)
     private val guard=SkinProtection(.65f)
-    private val look=AesLook(AesStyle.FLUX.wireId,.7f,.8f)
+    private val look=AesLook.former(.7f)
     private val cube=ColorLayer(ColorSource.CUBE,cubePath="film.cube",cubeSha256="b".repeat(64),reshape=shape,skinGuard=guard)
     private val aes=ColorLayer(reshape=shape,skinGuard=guard,aes=look)
     private val output=ExportLayer(sizeMode=SizeMode.SOURCE)

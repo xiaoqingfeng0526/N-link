@@ -20,11 +20,13 @@ import java.io.File
 class ShapeColorPipeline52Test {
     private val sha="a".repeat(64)
     private val shape="R48;$sha;1;-;0,0.5,0.23,0.16;0,80,85,0,0,0,0,0"
-    private val look=AesLook(AesStyle.FLUX.wireId,.8f,.75f)
+    private val look=AesLook.former(.8f)
     private val text="LUT_3D_SIZE 2\n0 0 0\n0 0 1\n0 1 0\n0 1 1\n1 0 0\n1 0 1\n1 1 0\n1 1 1\n"
     private val digest=FinishJson.sha256(text.toByteArray())
-    private val aes=AesCoefficients(floatArrayOf(0f,.74f,0f,.95f,0f,.59f),
-        FloatArray(12),FloatArray(96){ i->if(i/8==3)if(i%4<2)-1.2f else 1.2f else 0f },2,2,2,2)
+    private val aes=com.nikonlink.app.camera.gallery.export.CubeLut.fromPlanarRgb(17,FloatArray(3*4913){ i->
+            val index=i%4913
+            when(i/4913){0->index%17*.55f;1->index/17%17*1f;else->index/289*.6f}/16f
+        })
     private val w=288
     private val h=269
     private val frame=FrameKey(sha,w,h,6,"optics-off",PortraitHost.ANALYSIS)
@@ -61,7 +63,7 @@ class ShapeColorPipeline52Test {
                     val r=recipe(file,cube,ai)
                     val round=FinishJson.fromJson(FinishJson.toJson(r))
                     assertEquals(r,round)
-                    val runtime=if(ai)BaseColorRuntime.Prepared(null,aes,{})else null
+                    val runtime=if(ai)BaseColorRuntime.Prepared(null,null,{}).also{it.former=aes}else null
                     BaseColorRuntime.use(runtime){
                         val posed=session.render(src,frame.bounds,layer){}
                         assertNotEquals(src.getPixel(130,98),posed.getPixel(130,98))
@@ -131,7 +133,7 @@ class ShapeColorPipeline52Test {
                     assertEquals(r,FinishJson.fromJson(FinishJson.toJson(r)))
                     val preview=skin(false)
                     val source=skin(true)
-                    fun prepared(s:SkinGrade44)=BaseColorRuntime.Prepared(null,aes.takeIf{ai},{}).also{it.skin44=s}
+                    fun prepared(s:SkinGrade44)=BaseColorRuntime.Prepared(null,null,{}).also{it.former=aes.takeIf{ai}}.also{it.skin44=s}
                     val expected=BaseColorRuntime.use(prepared(preview)){
                         val posed=session.render(src,frame.bounds,layer){}
                         val graded=ColorPipeline.apply(posed,r.color.copy(reshape=null,portrait=null))
@@ -188,7 +190,7 @@ class ShapeColorPipeline52Test {
                 val r=base.copy(color=base.color.copy(portrait=native,skinGuard=guard.takeIf{protected}))
                 assertTrue(ReshapeJpeg31.acceptsNative54(r))
                 assertEquals(shape,ShapeRender48.validate(r))
-                fun prep(rows:Boolean)=if(!protected)null else BaseColorRuntime.Prepared(null,aes,{}).also {
+                fun prep(rows:Boolean)=if(!protected)null else BaseColorRuntime.Prepared(null,null,{}).also{it.former=aes}.also {
                     it.skin44=SkinGrade44.fromRegions53(android.net.Uri.EMPTY,frame,
                         PortraitHost.exportModelGeneration12(),w,h,regions,java.util.BitSet(),guard,
                         com.nikonlink.portrait.api.CancelSignal{false},rows)

@@ -51,7 +51,7 @@ internal class PortraitDelta25 private constructor(
               infer:(Algorithm,List<Faces.Region>)->PortraitCore.Field):Result? {
         check()
         if(frame!=owner||mode!=policy||free<RESERVE)return null
-        require(steps.size in 1..4 && steps.map{it.first.id}.distinct().size==steps.size)
+        require(steps.size in 1..9 && steps.map{it.first.id}.distinct().size==steps.size)
         val requested=steps.map{PixelMasterEngine.targets24(catalog,regions,it.second)}
         val pending=steps.mapIndexed { i,(algorithm,_) ->
             val prior=old[algorithm]

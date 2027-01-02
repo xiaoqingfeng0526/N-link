@@ -15,7 +15,7 @@ internal class RawSpool145 internal constructor(private val arm:Int) {
             val p=BaseColorRuntime.current(color)?:return null
             val field=p.portraitField?:return null
             return if(field.capture140!=null && field.session.frame===face.frame &&
-                field.layer==color.portrait && p.prediction!=null)RawSpool145(ARM) else null
+                field.layer==color.portrait && (p.prediction!=null || p.former!=null))RawSpool145(ARM) else null
         }
 
         /** Fresh streamFullGraph P6 only. No cross-call source, face or prediction ownership.
@@ -32,7 +32,7 @@ internal class RawSpool145 internal constructor(private val arm:Int) {
                 !java.nio.file.Files.isRegularFile(graph.file.toPath(),java.nio.file.LinkOption.NOFOLLOW_LINKS) ||
                 graph.file.length()!=graph.layout.bytes)return null
             val p=BaseColorRuntime.current(controls.color)?:return null
-            if(p.prediction==null || p.portraitField!=null || p.hot149!=null || p.public158!=null ||
+            if((p.prediction==null && p.former==null) || p.portraitField!=null || p.hot149!=null || p.public158!=null ||
                 !supports(recipe,true,p.exportRoute) || !supports(controls,true,p.exportRoute))return null
             if(!idle187(ExportPressure.packetPressure76(),RenderMemory.remainingHeap()))return null
             return RawSpool145(ARM).also {
@@ -45,7 +45,7 @@ internal class RawSpool145 internal constructor(private val arm:Int) {
             fun plain(r:FinishRecipe):Boolean {
                 val look=r.color.aes?:return false
                 return r.export.format==StillFormat129.JPEG && r.export.sizeMode==SizeMode.SOURCE &&
-                    !r.export.ultraHdr && r.color.portrait==null && look.style!=null && look.active &&
+                    !r.export.ultraHdr && r.color.portrait==null && (look.style!=null || look.isFormer) && look.active &&
                     look.strength in 0f..1f && look.localStrength in 0f..1f &&
                     BasicTone.needsGuide(r.color.adjust.basic)
             }

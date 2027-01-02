@@ -1389,7 +1389,7 @@ void main(){
                 }
                 if(inject){
                     trace?.count("aesInjectedGpuFailure",1)
-                    throw IllegalStateException("AesDistill lab fault after own GLES initialization")
+                    throw IllegalStateException("Band renderer lab fault after own GLES initialization")
                 }
                 if(!qualified&&!checking) {
                     checking=true

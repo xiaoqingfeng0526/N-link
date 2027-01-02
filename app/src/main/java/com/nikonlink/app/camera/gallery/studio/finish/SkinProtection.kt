@@ -83,7 +83,7 @@ data class SkinProtection(
             if (c.portrait?.nativeTexture==true && size!=SizeMode.SOURCE)
                 return "原尺度磨皮与塑形需要原图尺寸输出"
             val aes = c.aes
-            if (aes != null && (aes.style == null || aes.strength !in 0f..1f || aes.localStrength !in 0f..1f))
+            if (aes != null && (!aes.isFormer || aes.strength !in 0f..1f || aes.localStrength !in 0f..1f))
                 return "智能底色参数无效，请重新选择"
             if (c.source == ColorSource.CUBE) {
                 if (c.cubePath.isNullOrBlank() || !c.cubeSha256.matches(Regex("[a-f0-9]{64}")))

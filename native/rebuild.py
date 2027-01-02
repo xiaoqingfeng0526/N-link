@@ -83,8 +83,11 @@ def build(a, abi):
         for name, src in [("aesguard12", cpp / "aes79/nlink-aes-exact-guard12.cpp"),
                           ("rawguide12", HERE / "nlink-basic-guide-accum12.cpp"),
                           ("rawprefix18", HERE / "raw18-direct-prefix-native.cpp")]:
+            if name == "aesguard12" and not a.tests_out:
+                continue
             extra = ld(name) if name == "rawprefix18" else []
-            link(name, ["-O3", "-std=c++17", *precise, "-static-libstdc++", *extra, src])
+            link(name, ["-O3", "-std=c++17", *precise, "-static-libstdc++", *extra, src],
+                 variant="androidTest" if name == "aesguard12" else None)
         for name in ("guard15", "guard65", "photo19"):
             src = cpp / ("nlink_" + name + ".c")
             libs = ["-lm"]

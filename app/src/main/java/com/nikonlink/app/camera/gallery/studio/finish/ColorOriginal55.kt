@@ -3,9 +3,9 @@ package com.nikonlink.app.camera.gallery.studio.finish
 import android.graphics.Bitmap
 import com.nikonlink.app.camera.gallery.export.CubeLut
 
-/** One immutable prediction for the upright source. Never run the student on a viewport. */
+/** One immutable prediction for the upright source. Never run the model on a viewport. */
 internal class ColorOriginal55 private constructor(
-    private val aes:AesLook?,private val params:AesCoefficients?,private val lut:CubeLut?,
+    private val aes:AesLook?,private val params:CubeLut?,private val lut:CubeLut?,
     private val curveGrade:OriginalCurveGradeP1?=null
 ) {
     /** Request identities are intentionally referential. Re-entering identical settings
@@ -22,7 +22,7 @@ internal class ColorOriginal55 private constructor(
         fun requireCurrent(current:Request?){
             if(this!==current)throw java.util.concurrent.CancellationException("old original color request")
         }
-        fun resolve(current:()->Request?,predict:()->AesCoefficients?):ColorOriginal55 {
+        fun resolve(current:()->Request?,predict:()->CubeLut?):ColorOriginal55 {
             requireCurrent(current())
             return prepare(recipe,predict).also { requireCurrent(current()) }
         }
@@ -35,7 +35,7 @@ internal class ColorOriginal55 private constructor(
             val c=r.color
             if(r.version==FinishRecipe.CURRENT_VERSION && OriginalCurveGradeP1.accepts(c))return true
             if(c.copy(source=ColorSource.NONE,cubePath=null,cubeSha256="",crossModel=false,aes=null)!=ColorLayer())return false
-            if(c.aes!=null&&(c.aes.style==null||c.aes.strength !in 0f..1f||c.aes.localStrength !in 0f..1f))return false
+            if(c.aes!=null&&(!c.aes.isFormer||c.aes.strength !in 0f..1f||c.aes.localStrength!=1f))return false
             return when(c.source){
                 ColorSource.NONE -> c.aes?.active==true
                 ColorSource.CUBE -> !c.cubePath.isNullOrBlank()&&digest.matches(c.cubeSha256)
@@ -51,7 +51,7 @@ internal class ColorOriginal55 private constructor(
                 (android.os.Build.VERSION.SDK_INT<34||!d.bitmap.hasGainmap())&&accepts(r)
         }
 
-        fun prepare(r:FinishRecipe,predict:()->AesCoefficients?):ColorOriginal55 {
+        fun prepare(r:FinishRecipe,predict:()->CubeLut?):ColorOriginal55 {
             require(accepts(r))
             val c=r.color
             if(OriginalCurveGradeP1.accepts(c))return ColorOriginal55(null,null,null,OriginalCurveGradeP1.prepare(c))
@@ -72,7 +72,6 @@ internal class ColorOriginal55 private constructor(
         require(src.width==box.width&&src.height==box.height&&box.r<=w&&box.b<=h)
         require(src.colorSpace?.isSrgb==true&&src.config==Bitmap.Config.ARGB_8888)
         val row=IntArray(box.width)
-        val exact=if(aes!=null)AesRender.QuantizedBoundaryRepair(requireNotNull(params),aes,box.l,w,h,row.size)else null
         val dst=Bitmap.createBitmap(box.width,box.height,Bitmap.Config.ARGB_8888)
         try {
             dst.setHasAlpha(false)
@@ -80,7 +79,7 @@ internal class ColorOriginal55 private constructor(
                 check()
                 src.getPixels(row,0,row.size,0,y,row.size,1)
                 for(x in row.indices){
-                    val code=exact?.pixelAt(row[x],x,box.t+y)?:row[x]
+                    val code=params?.packedExact(row[x],requireNotNull(aes).strength)?:row[x]
                     row[x]=curveGrade?.pixel(code)?:lut?.packedExact(code)?:code
                 }
                 dst.setPixels(row,0,row.size,0,y,row.size,1)

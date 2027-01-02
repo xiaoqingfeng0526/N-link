@@ -199,7 +199,7 @@ internal object ActualAes27 {
                     waitSettled(seed,start)
                 }
                 sweep=i
-                log.add("start\t"+System.nanoTime()+"\t"+sweep+"\t"+period+"\t"+AesStudent.analyses.get())
+                log.add("start\t"+System.nanoTime()+"\t"+sweep+"\t"+period+"\t"+LutFormer.analyses.get())
                 dispatch(MotionEvent.ACTION_DOWN,-1)
                 Thread.sleep(36)
                 dispatch(MotionEvent.ACTION_MOVE,0)
@@ -211,7 +211,7 @@ internal object ActualAes27 {
                     val left=period*1_000_000L-(System.nanoTime()-start)
                     if(left>0)Thread.sleep(left/1_000_000,(left%1_000_000).toInt())
                 }
-                log.add("drain\t"+System.nanoTime()+"\t"+sweep+"\t"+AesStudent.analyses.get())
+                log.add("drain\t"+System.nanoTime()+"\t"+sweep+"\t"+LutFormer.analyses.get())
                 Thread.sleep(360)
                 dispatch(MotionEvent.ACTION_UP,steps)
                 var final:FinishRecipe?=null
@@ -222,7 +222,7 @@ internal object ActualAes27 {
                     }
                 }
                 waitSettled(requireNotNull(final),press)
-                log.add("end\t"+System.nanoTime()+"\t"+sweep+"\t"+AesStudent.analyses.get())
+                log.add("end\t"+System.nanoTime()+"\t"+sweep+"\t"+LutFormer.analyses.get())
             }
             check(log.none{it.startsWith("bad")})
             if(sparse){

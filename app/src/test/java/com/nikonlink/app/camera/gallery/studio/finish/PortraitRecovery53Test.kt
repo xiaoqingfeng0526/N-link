@@ -91,7 +91,7 @@ class PortraitRecovery53Test {
         try{
             val shape="R48;auto;1;-;;0,28,11,2,0,8,4,0"
             val body="R48;"+"a".repeat(64)+";1;0.50,0.65;;0,0,0,0,18,0,0,0"
-            val skin=ColorLayer(aes=AesLook(AesStyle.STEP.wireId,.8f,.9f),skinGuard=SkinProtection(.5f))
+            val skin=ColorLayer(aes=AesLook.former(.8f),skinGuard=SkinProtection(.5f))
             val layers=listOf(ColorLayer(reshape=shape),skin,ColorLayer(reshape=body),
                 recipe.color.copy(reshape=shape),skin.copy(portrait=recipe.color.portrait))
             val items=layers.mapIndexed{i,layer->

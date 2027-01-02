@@ -218,7 +218,7 @@ internal object PerfQueueScenarios {
                 }))
                 return FinishRecipe(color=ColorLayer(source=ColorSource.CUBE,cubePath=photography.absolutePath,
                     cubeSha256="d846f24a0ce3affbeaa5f3969b0dde5b54018a9aedf7e46614bf963fffbf4738",
-                    portrait=stack,aes=AesLook("firered_edit_v1p1",.7f,.85f),
+                    portrait=stack,aes=AesLook.former(.7f),
                     adjust=Adjust(basic=BasicAdjust(exposure=.18f,temperature=14f,tint=-9f,shadows=28f,highlights=-38f)),
                     develop=DevelopColor().with(MixerColor.BLUE,DevelopHsl(hue=16f,chroma=27f,light=-8f))),
                     export=ExportLayer(sizeMode=SizeMode.SOURCE,jpegQuality=94))
@@ -241,10 +241,9 @@ internal object PerfQueueScenarios {
                 export=ExportLayer(sizeMode=SizeMode.SOURCE,jpegQuality=92))
             if(aesJpeg)return FinishRecipe(color=ColorLayer(source=ColorSource.CUBE,cubePath=photography.path,
                     cubeSha256=sha(photography.inputStream()),adjust=Adjust(basic=BasicAdjust(exposure=ev)),
-                    aes=AesLook("firered_edit_v1p1",.66f,.72f)),export=ExportLayer(sizeMode=SizeMode.SOURCE,jpegQuality=92))
+                    aes=AesLook.former(.66f)),export=ExportLayer(sizeMode=SizeMode.SOURCE,jpegQuality=92))
             if(aesCorpus){
-                val a=AesLook(args.getString("aesStyle","flux2_dev"),args.getString("aesStrength","0.65").toFloat(),
-                    args.getString("aesLocal","0.5").toFloat())
+                val a=AesLook.former(args.getString("aesStrength","0.65").toFloat())
                 val p=if(args.getString("aesPortrait")=="1"){
                     val spec=PortraitHost.algorithms.single{it.id=="textured"}
                     PortraitLayer(spec.id,spec.revision,spec.modelPackSha256,.8f,com.nikonlink.portrait.api.Target.MAIN_FACE)
@@ -267,7 +266,7 @@ internal object PerfQueueScenarios {
                     val p=PortraitHost.algorithms.single{it.id=="textured"}
                     PortraitLayer(p.id,p.revision,p.modelPackSha256,.65f,com.nikonlink.portrait.api.Target.MAIN_FACE)
                 }else null
-                val aes=if(aesCombo)AesLook("firered_edit_v1p1",.7f,.85f)else null
+                val aes=if(aesCombo)AesLook.former(.7f)else null
                 val c=ColorLayer(source=ColorSource.CUBE,cubePath=photoLut.absolutePath,portrait=portrait,aes=aes,
                     cubeSha256=sha(photoLut.inputStream()),adjust=Adjust(basic=BasicAdjust(
                     exposure=.18f,temperature=14f,tint=-9f,shadows=28f,highlights=-38f)),

@@ -86,6 +86,12 @@ internal object JpegStreaming {
     // straight boundary of each cached piece. Decode with context, then crop.
     private const val JPEG_COLOR_CONTEXT=32
     data class Size(val width:Int,val height:Int)
+    internal fun ordinaryLocal279(name:String,r:FinishRecipe):Boolean =
+        (name.endsWith(".jpg",true)||name.endsWith(".jpeg",true)) && ordinaryLocalRecipe(r)
+    internal fun ordinaryLocalRecipe(r:FinishRecipe):Boolean =
+        r.export.sizeMode==SizeMode.SOURCE && !r.export.ultraHdr && r.export.format==StillFormat129.JPEG &&
+        r.color.portrait==null && r.color.reshape==null && !BaseColorRuntime.needs(r.color) &&
+        r.photoLocal.masks.any{it.affectsPixels && it.spatial} && spatialLocalCandidate(r,"F-local-gpu")
     private fun spatialLocalCandidate(recipe:FinishRecipe,variant:String?=ExportPerf.current()?.variant):Boolean {
         if(variant !in setOf("F-local","F-local-nomemo","F-local-gpu","F-local-gpu-fail")||!SpatialNative.available||!recipe.color.detail.neutral||
             recipe.color.finishing.optical||adaptiveTone(recipe))return false
@@ -97,7 +103,7 @@ internal object JpegStreaming {
         recipe.color.detail.margin(min(w,h),1f)+if(spatialLocalCandidate(recipe,variant))
             recipe.photoLocal.masks.filter{it.affectsPixels&&(!it.kind.requiresRaster||it.raster!=null)}
                 .sumOf{it.detail().margin(min(w,h),1f)} else 0
-    fun unsupported(recipe:FinishRecipe):String? = when {
+    fun unsupported(recipe:FinishRecipe,variant:String?=ExportPerf.current()?.variant):String? = when {
         recipe.layout.formatId !in setOf("NONE","CLEAN_CANVAS","WHITE_BORDER","CLASSIC_PRINT","PARAM_BAR") ||
             recipe.layout.ratio!=OutputRatio.ORIGINAL || recipe.layout.rounded ||
             recipe.layout.privateParams.isNotEmpty() ||
@@ -107,7 +113,7 @@ internal object JpegStreaming {
         !recipe.photoLocal.optics.neutral -> "镜头光学校正当前需要完整变换画布"
         recipe.photoLocal.repairs.any { it.opacity>0f } -> "克隆或修复会跨条带采样"
         recipe.photoLocal.masks.any { it.affectsPixels&&it.dehaze>0f } -> "局部去朦胧需要整图大气统计，原尺寸分带暂不支持"
-        recipe.photoLocal.masks.any { it.affectsPixels&&it.spatial } && !spatialLocalCandidate(recipe) -> "局部纹理、降噪和其他细节滤波尚不能跨带"
+        recipe.photoLocal.masks.any { it.affectsPixels&&it.spatial } && !spatialLocalCandidate(recipe,variant) -> "局部纹理、降噪和其他细节滤波尚不能跨带"
         recipe.color.detail.dehaze>0f -> "去朦胧需要保持原算法的全图大气统计"
         else -> null
     }
@@ -200,7 +206,7 @@ internal object JpegStreaming {
             photo?.text(recipe.layout.infoLevel) ?: com.nikonlink.app.camera.gallery.studio.PhotoText())
     private fun framed(recipe:FinishRecipe) =
         recipe.layout.formatId !in setOf("NONE","CLEAN_CANVAS") || recipe.marks.exifPlate
-    fun restriction(w:Int,h:Int,recipe:FinishRecipe):String? = unsupported(recipe) ?: run {
+    fun restriction(w:Int,h:Int,recipe:FinishRecipe,variant:String?=ExportPerf.current()?.variant):String? = unsupported(recipe,variant) ?: run {
         if(!framed(recipe)) null else {
             val b=recipe.photoCrop.bounds(w,h);val p=plan(b.width,b.height,recipe)
             if(!ExportRaster.output(p.width,p.height)) "版式画布超出安全编码尺寸" else null
@@ -212,19 +218,22 @@ internal object JpegStreaming {
         (min(w,h)>=64 && r.color.portrait?.let{it.active && it.nativeTexture}==true &&
             r.color.skinGuard?.active==true && r.export.sizeMode==SizeMode.SOURCE && !r.export.ultraHdr)
 
-    fun eligible(w:Int,h:Int,recipe:FinishRecipe,heap:Long,orientation:Int=1):Boolean =
-        w>0&&h>0&&needsStrips52(w,h,recipe)&&ExportRaster.source(w,h)&&extendedIssue(w,h,recipe,false)==null&&
+    fun eligible(w:Int,h:Int,recipe:FinishRecipe,heap:Long,orientation:Int=1,variant:String?=ExportPerf.current()?.variant):Boolean =
+        w>0&&h>0&&needsStrips52(w,h,recipe)&&ExportRaster.source(w,h)&&extendedIssue(w,h,recipe,false,variant)==null&&
             recipe.export.sizeMode==SizeMode.SOURCE&&
-            restriction(w,h,recipe)==null&&planned(w,h,recipe,heap-
-                (if(wholeJpegGuide(w,h,recipe,orientation))GuidedBandTone.WORKING_BYTES+jpegGuideDecoderContext(w,h) else 0L))!=null&&ScanlineJpeg.available&&
+            restriction(w,h,recipe,variant)==null&&planned(w,h,recipe,heap-
+                (if(wholeJpegGuide(w,h,recipe,orientation))GuidedBandTone.WORKING_BYTES+jpegGuideDecoderContext(w,h) else 0L),variant=variant)!=null&&ScanlineJpeg.available&&
             (recipe.color.detail.neutral||SpatialNative.available)
 
-    internal fun extendedIssue(w:Int,h:Int,recipe:FinishRecipe,raw:Boolean):String?=when{
+    internal fun extendedIssue(w:Int,h:Int,recipe:FinishRecipe,raw:Boolean,variant:String?=ExportPerf.current()?.variant):String?=when{
         !ExportRaster.source(w,h)->"输入像素数或单边尺寸超出分带能力"
         raw&&ExportRaster.beyondRaw(w,h)->"此格式的原尺寸 RAW 显影内存路径尚未验证"
+        // The local stream operates in bounded windows, not a full bitmap. Use
+        // the existing 65 MP/12k spatial envelope plus baseline/byte/heap checks.
         // The 8256 edge was only the legacy JPEG region guard. RAW uses the fully
         // validated LibRaw P6 and separately bounded RAW/spatial native admission.
-        !raw&&ExportRaster.beyondJpeg(w,h)&&(!recipe.color.detail.neutral||spatialLocalCandidate(recipe)||
+        !raw&&ExportRaster.beyondJpeg(w,h)&&(!recipe.color.detail.neutral||
+            (spatialLocalCandidate(recipe,variant)&&ExportRaster.beyondRaw(w,h))||
             recipe.color.portrait?.nativeTexture==true||recipe.color.finishing.optical)->
             "当前超大图组合包含尚未验证的空间效果；不会降尺寸或自动关闭效果"
         else->null
@@ -762,6 +771,11 @@ internal object JpegStreaming {
             }
         }
         trial145?.span192?.guided()
+        // Only one independent graph may own the export budget at once. Once
+        // the prefix is staged the HSL tail must be able to acquire its lease.
+        // A failed read replays the exact CPU lookup from the retained table.
+        if(preparedGuide!=null && trial145?.used==true)
+            BaseColorRuntime.current(recipe.color)?.releaseFormer()
         var fitted15:((Bitmap,Int)->Bitmap)?=null
         var spooled17:((Int,Int)->Bitmap?)?=null
         var repair20:StripRepair54<Bitmap>?=null

@@ -116,6 +116,9 @@ internal object PortraitLocalInstall {
     }
 }
 
+internal val portraitLabels282=mapOf("textured" to "保留纹理磨皮","neutral_gray" to "中性灰磨皮","face_skin_unify" to "面部匀肤","face_skin_affine187" to "均衡匀肤（实验）","wrinkles_v2" to "面部祛皱","blemish_multihead" to "面部祛瑕",Blemish231.ID to "新版面部祛瑕","body_skin_unify" to "身体匀肤（实验）",
+        "face_textured_smooth" to "新版质感磨皮","face_wrinkles" to "新版祛皱","body_skin_affine257" to "新版身体匀肤")
+
 @Composable
 internal fun PortraitControls(source:String?,store:FinishStore,recipe:FinishRecipe,
     info:Pair<String,List<Face>>?,status:String?,edit:(PortraitLayer?)->Unit,gesture:(Boolean)->Unit,preview:StudioImage?=null,
@@ -123,8 +126,7 @@ internal fun PortraitControls(source:String?,store:FinishStore,recipe:FinishReci
     val context=store.context
     val scope=rememberCoroutineScope()
     val algorithms=remember { PortraitHost.algorithms }
-    val labels=mapOf("textured" to "保留纹理磨皮","neutral_gray" to "中性灰磨皮","face_skin_unify" to "面部匀肤","face_skin_affine187" to "均衡匀肤（实验）","wrinkles_v2" to "面部祛皱","blemish_multihead" to "面部祛瑕",Blemish231.ID to "新版面部祛瑕","body_skin_unify" to "身体匀肤（实验）",
-        "face_textured_smooth" to "新版质感磨皮","face_wrinkles" to "新版祛皱","body_skin_affine257" to "新版身体匀肤")
+    val labels=portraitLabels282
     var notice by remember(source){mutableStateOf("")}
     var installing by remember {mutableStateOf(false)}
     var report257 by remember {mutableStateOf<PortraitModelUpdates.Report?>(null)}
@@ -168,6 +170,14 @@ internal fun PortraitControls(source:String?,store:FinishStore,recipe:FinishReci
     val current=selected?:dragStart?.copy(strength=0f)?:muted?:layer?.takeUnless{it.active}?:steps.firstOrNull()
     val settingUp by BundledModels258.preparing.collectAsState()
     val ready=!installing&&!checking&&!moving&&!settingUp
+    // A resolved group can have two algorithms in the same slot and separate strengths.
+    // The ordinary controls would merge those slots, so require an explicit local reset.
+    if (source!=null) People282Entry(store,layer,enabled=ready)
+    if (layer?.personBound282==true) {
+        BoundPortrait282(layer,ready,info,clear={edit(null)})
+        status?.let{Text(it)}
+        return
+    }
     fun applyStep(step:PortraitLayer){
         if(latest?.incompatible199(algorithms)!=null)return
         latestEdit(PortraitLayer.combine(latest?.steps.orEmpty()+step))
@@ -315,7 +325,7 @@ internal fun PortraitControls(source:String?,store:FinishStore,recipe:FinishReci
     val configured=store.recipe.collectAsState().value.color
     if(layer?.active==true || recipe.color.skinGuard?.active==true || recipe.color.reshape!=null){
         if(recipe.color.reshape!=null)Text("自动塑形仅支持单人面部，每张照片将重新检测。")
-        if(steps.any{it.target==Target.SELECTED_THIS_IMAGE} || recipe.color.skinGuard?.target==Target.SELECTED_THIS_IMAGE)Text("自动出片会将点选的人脸改为每张照片的主脸。")
+        if(steps.any{it.target==Target.SELECTED_THIS_IMAGE} || recipe.color.skinGuard?.target==Target.SELECTED_THIS_IMAGE)Text("常规自动出片会改选每张照片的主脸。开启按人物套用后，面部美颜改用人物档案。")
         TextButton({
             notice=store.updateAutoPortrait(recipe.color) ?:
                 store.autoStudio.value.syncNotice83("已同步人像，保留当前效果的调色和自动输出设置")
@@ -324,7 +334,7 @@ internal fun PortraitControls(source:String?,store:FinishStore,recipe:FinishReci
     if(auto.source==StudioSource.CURRENT&&(configured.portrait?.active==true || configured.skinGuard?.active==true || configured.reshape!=null))TextButton({
         notice=store.updateAutoPortrait(null) ?:
             store.autoStudio.value.syncNotice83("已从当前效果移除人像调整，保留本图调整")
-    },enabled=ready){Text("关闭自动人像")}
+    },enabled=ready){Text("移除当前效果的人像调整")}
     Row(Modifier.horizontalScroll(rememberScrollState())){
         TextButton(onClick={
             scope.launch{

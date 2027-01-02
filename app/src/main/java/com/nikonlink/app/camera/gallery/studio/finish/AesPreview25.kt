@@ -21,7 +21,7 @@ internal object AesPreview25 {
     fun plain(r:FinishRecipe)=r.color.copy(aes=null,portrait=null)==ColorLayer()
     fun key(input:FinishIo.Decoded,r:FinishRecipe,epoch:Long):Key? {
         val p=r.color.portrait?.takeIf{it.active&&!it.nativeTexture}?:return null
-        if(r.color.aes?.active!=true||r.color.skinGuard?.active==true||r.color.staticBase!=null||r.export.ultraHdr||
+        if(r.color.aes?.isFormer==true||r.color.aes?.active!=true||r.color.skinGuard?.active==true||r.color.staticBase!=null||r.export.ultraHdr||
             input.rawPreview!=null||input.rawDeveloped||input.editorOffline||input.sourceUri==null||
             !r.photoCrop.isIdentity||!r.photoLocal.neutral||r.automaticMasks.isNotEmpty()||
             r.color.finishing!=DevelopFinish()||r.layout!=LayoutLayer()||r.marks!=MarksLayer())return null

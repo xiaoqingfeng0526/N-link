@@ -59,7 +59,7 @@ abstract class StudioDao {
 
     @Transaction
     open fun sync(sources: List<String>, recipe: FinishRecipe, scope: RecipeScope) {
-        val portable = recipe.copy(color=recipe.color.portableColor44())
+        val portable = recipe.copy(peopleRevision282=null,color=recipe.color.portableColor44())
         sources.distinct().forEach { source ->
             val existing = get(source)
             val target = existing.editorRecipe63()
@@ -83,8 +83,8 @@ abstract class StudioDao {
         "HAVING MAX(automatic)=1 AND MIN(CASE WHEN state='done' AND destination<>'' THEN 1 ELSE 0 END)=1")
     abstract fun completedCaptureSources(): List<String>
 
-    @Query("UPDATE studio_jobs SET source=:source,name=:name,revision=:revision WHERE ticket=:ticket AND state='queued' AND destination=''")
-    protected abstract fun adoptPendingSource11(ticket:String,source:String,name:String,revision:Long):Int
+    @Query("UPDATE studio_jobs SET source=:source,name=:name,revision=:revision,recipe=:recipe WHERE ticket=:ticket AND state='queued' AND destination=''")
+    protected abstract fun adoptPendingSource11(ticket:String,source:String,name:String,revision:Long,recipe:String):Int
 
     @Query("SELECT * FROM studio_jobs WHERE destination=:destination AND state='done' LIMIT 1")
     abstract fun result(destination: String): StudioJob?
@@ -298,14 +298,16 @@ abstract class StudioDao {
             if(existing!=null&&sharedPair&&!fallback11&&existing.source!=source){
                 val preferred=if(quick) !name.endsWith(".nef",true) else name.endsWith(".nef",true)
                 val oldPreferred=if(quick) !existing.name.endsWith(".nef",true) else existing.name.endsWith(".nef",true)
-                if(preferred&&!oldPreferred&&adoptPendingSource11(id,source,name,revision)==1) {
+                val adopted=if(snapshot.peopleRevision282!=null && !waiting)
+                    PeopleEdit282.derived(id,source,snapshot,edit,revision) else existing.recipe
+                if(preferred&&!oldPreferred&&adoptPendingSource11(id,source,name,revision,adopted)==1) {
                     return@map checkNotNull(job(id)).also { RawMask180.seed(this, it, edit) }
                 }
             }
             existing?:run {
                 val record=if(waiting) OutputHold154.park(id,source,name,recipe,now)
                     else StudioJob(id,source,name,revision,
-                    FinishJson.toJson(snapshot).toString(),true,now)
+                    PeopleEdit282.derived(id,source,snapshot,edit,revision),true,now)
                 check(insert(record)!=-1L)
                 RawMask180.seed(this, record, edit)
                 record

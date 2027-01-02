@@ -49,8 +49,13 @@ internal class PortraitPass24(
                 if(cancel.isCanceled())failed(Outcome.CANCELED)
                 if(p.filtered208 && p.faces.isEmpty())continue
                 val dest=free?:Rgb8(ByteArray(input.data.size),input.width,input.height,input.rowStride,input.offset)
-                val result=p.prepared.render(RenderRequest(frame,MappedRgb8(current,rect),rect,dest,
-                    p.layer.strength,p.selection,cancel))
+                val request=RenderRequest(frame,MappedRgb8(current,rect),rect,dest,p.layer.strength,p.selection,cancel)
+                val result=if(!p.layer.personBound282)p.prepared.render(request) else {
+                    // The minimum-size filter may remove faces but must never shift strengths by ordinal.
+                    val weights=FloatArray(16)
+                    p.layer.selected.forEachIndexed { index,id->weights[id]=p.layer.faceStrengths282[index] }
+                    PixelMasterEngine.renderPeople282(p.prepared,request,weights)
+                }
                 // Timed render never opts in. Only re-rendered prepared fields are audited.
                 if(com.nikonlink.app.BuildConfig.DEBUG && com.nikonlink.app.BuildConfig.NLINK_HTP14){
                     val audit=ExportPerf.current()

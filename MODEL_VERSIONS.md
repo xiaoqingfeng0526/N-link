@@ -1,6 +1,10 @@
 # Android 模型核对
 
-核对时间为 2026-12-30。这里的「支持」表示代码中存在对应的模型身份和推理分支。默认 APK 随附当前功能和旧配方所需的 21 份 ONNX 文件。首次启动在本机校验并准备人像及蒙版文件，主体和自动调色直接从应用资源读取。手动删除的模型可离线恢复。
+核对时间为 2026-12-30。这里的「支持」表示代码中存在对应的模型身份和推理分支。2027-01-02 本地 ARM64 完整构建仅保留 LUTFormer 作为智能调色模型，共需 22 份 ONNX 文件。首次启动在本机校验并准备人像及蒙版文件，主体和自动调色直接从应用资源读取。手动删除的模型可离线恢复。
+
+## 本机人物匹配
+
+[OpenCV Zoo SFace INT8](https://github.com/opencv/opencv_zoo/tree/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_recognition_sface) 9,896,933 字节，SHA-256 前缀 2b0e941e6f16。权重、来源、NOTICE 和 Apache 2.0 许可位于 `assets/faceid282`。沿用 YuNet 五点，112×112 RGB 输入，128 维归一化输出。双向唯一匹配，余弦至少 0.50，竞争差距至少 0.10。这是本应用的保守阈值，无法保证不会漏选或误选。版本变化须重新录入，不自动复用旧特征。
 
 ## 人像精修
 
@@ -17,7 +21,7 @@
 
 ## 其他模块
 
-- AesDistill 学生文件在 [项目固定版本](https://github.com/LouckXu/AesDistill/blob/314f59fab44aa6c4306afa68fc61997e9b48db16/weights/aesdistill_student.pt) 和 [核对时的上游版本](https://github.com/LouckXu/AesDistill/blob/edaa0922504c484457958ac6fa195e579fce0fee/weights/aesdistill_student.pt) 的 Git blob 均为 `c56a7c1b9eb84e5ebf53cb219b304e5cade4f539`。随包使用项目转换过的 ONNX，转换摘要在 assets/aesdistill/PROVENANCE.json。授权变化另见 [分发说明](OPEN_SOURCE_REVIEW.md)。
+- LUTFormer 通用版使用 [Retouching_FiveK_expertC.pth](https://github.com/Jinwon-Ko/LUTFormer/tree/a493a98402fec7692ec0d95cf213b17d17b0ba7d/LUTFormer_code/pretrained) 的本地 ONNX 转换。应用直接读取 assets/lutformer/lutformer_five.onnx，输入 256×256 RGB，每图生成一张 17³ 全局色表。仅总强度可调，为唯一智能调色模型。转换记录见同目录 PROVENANCE.json。未确认权重再分发许可，本地包未对外发布。
 - [OpenCV YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) 支持 2026may 动态输入和 2023mar 固定输入，前者为动态尺寸重新导出。优先选择已安装的新版。
 - [SegFormer-B0](https://github.com/yakhyo/face-parsing/releases/tag/weights) 发布件与本项目指纹相同。身体解析为 [MediaPipe Selfie Multiclass](https://ai.google.dev/edge/mediapipe/solutions/vision/image_segmenter) 的本地转换版本，官方 latest 与 v1 来源的长度和 MD5 一致。
 - [LUMEN RAW 的 ai-models](https://github.com/hety0211/lumen-raw/releases/tag/ai-models) 中，主体、物体编码器和解码器与本项目指纹一致。背景复用主体。人物和天空为同一来源的量化版本，不能与原浮点版本互换。主体、物体双模型、人物和天空均随包。

@@ -8,13 +8,13 @@ import java.util.concurrent.CancellationException
 class ColorOriginal55Test {
     private val sha="7f".repeat(32)
     private val uri="content://local.fixture/a.jpg"
-    private val aes=AesLook(AesStyle.FLUX.wireId,.7f,.53f)
+    private val aes=AesLook.former(.7f)
     private val recipe=FinishRecipe(color=ColorLayer(aes=aes))
     private fun request(r:FinishRecipe=recipe)=ColorOriginal55.Request(uri,sha,751,997,7,r)
 
     @Test fun cannotReusePreviousWindowAfterAtoBtoA(){
         val a=request()
-        val b=request(recipe.copy(color=ColorLayer(aes=aes.copy(localStrength=.07f))))
+        val b=request(recipe.copy(color=ColorLayer(aes=aes.copy(strength=.07f))))
         val back=request()
         a.requireCurrent(a)
         listOf(b,back,null).forEach { newer ->
@@ -24,7 +24,7 @@ class ColorOriginal55Test {
         assertThrows(CancellationException::class.java){
             a.resolve({active}){
                 active=back
-                AesCoefficients(FloatArray(99),FloatArray(12),FloatArray(96),33,2,2,2)
+                com.nikonlink.app.camera.gallery.export.CubeLut.fromPlanarRgb(17,FloatArray(3*4913))
             }
         }
     }

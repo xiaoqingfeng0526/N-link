@@ -54,7 +54,7 @@ internal object RawSnapshotLifecycle09 {
             val spec=PortraitHost.algorithms.single{it.id=="textured"}
             val recipe=FinishRecipe(color=ColorLayer(source=ColorSource.CUBE,cubePath=cube.absolutePath,cubeSha256=CUBE_SHA,
                 portrait=PortraitLayer(spec.id,spec.revision,spec.modelPackSha256,.65f,Target.MAIN_FACE),
-                aes=AesLook("firered_edit_v1p1",.7f,.85f),
+                aes=AesLook.former(.7f),
                 adjust=Adjust(basic=BasicAdjust(exposure=.18f,temperature=14f,tint=-9f,shadows=28f,highlights=-38f)),
                 develop=DevelopColor().with(MixerColor.BLUE,DevelopHsl(hue=16f,chroma=27f,light=-8f))),
                 export=ExportLayer(sizeMode=SizeMode.SOURCE,jpegQuality=94))

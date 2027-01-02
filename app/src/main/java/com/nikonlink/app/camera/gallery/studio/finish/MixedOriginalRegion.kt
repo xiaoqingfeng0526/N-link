@@ -16,7 +16,7 @@ internal object MixedOriginalRegion {
     }
 
     fun supports(recipe: FinishRecipe): Boolean {
-        val p=recipe.color.portrait?.takeIf{it.active&&!it.combined&&!it.nativeTexture&&it.algorithm=="textured"}?:return false
+        val p=recipe.color.portrait?.takeIf{it.active&&!it.combined&&!it.personBound282&&!it.nativeTexture&&it.algorithm=="textured"}?:return false
         val local=recipe.photoLocal
         val m=local.masks.singleOrNull()?:return false
         return p.target==Target.SELECTED_THIS_IMAGE&&p.selected.size==1&&
